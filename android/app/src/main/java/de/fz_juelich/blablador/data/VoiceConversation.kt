@@ -15,17 +15,31 @@ object Talk {
 
     fun joined(first: String, second: String) = listOf(first, second).filter { it.isNotEmpty() }.joinToString(" ")
 
-    /** Words heard over the reply that weren't in what was spoken (its echo). */
-    fun fresh(heard: String, spoken: Set<String>) = words(heard).filter { it !in spoken }
+    /** The reply said this word, or one the recogniser could have heard it as through the room ("equation"/"equations"). */
+    private fun said(word: String, spoken: Set<String>) =
+        word in spoken || word.length >= 4 && spoken.any { it.length >= 4 && it.take(5) == word.take(5) }
 
-    /** Two new words, or a stop word at the end, interrupt the reply. */
+    /** Words heard over the reply that weren't in what was spoken (its echo). */
+    fun fresh(heard: String, spoken: Set<String>) = words(heard).filter { !said(it, spoken) }
+
+    /**
+     * Three new words that are also most of what was heard, or a stop word at the end, interrupt the reply. The
+     * recogniser never hears the echo word for word, so a couple of new words alone cut the reply off with its own
+     * voice (the same rule as bla's `voice::is_barge_in`, the desktop app and the Mac and iPhone).
+     */
     fun interrupts(heard: String, spoken: Set<String>): Boolean {
         val last = words(heard).lastOrNull()
-        return fresh(heard, spoken).size >= 2 || (last != null && last in stopWords && last !in spoken)
+        return cutsIn(heard, spoken) || (last != null && last in stopWords && last !in spoken)
+    }
+
+    /** A person talking over the reply rather than its echo: three new words that are also most of what was heard. */
+    private fun cutsIn(heard: String, spoken: Set<String>): Boolean {
+        val new = fresh(heard, spoken).size
+        return new >= 3 && new >= words(heard).size * 0.6
     }
 
     /** Whether the interruption was only a stop word (nothing to carry into the next turn). */
-    fun onlyStopWord(heard: String, spoken: Set<String>): Boolean = fresh(heard, spoken).size < 2
+    fun onlyStopWord(heard: String, spoken: Set<String>): Boolean = !cutsIn(heard, spoken)
 
     /**
      * The next piece of [text] to speak after [consumed] characters, or null to wait for more.

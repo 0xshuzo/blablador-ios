@@ -476,8 +476,23 @@ pub fn is_echo(heard: &[String], spoken: &[String]) -> bool {
     if heard.is_empty() {
         return true;
     }
-    let known = heard.iter().filter(|w| spoken.contains(w)).count();
+    let known = heard.iter().filter(|w| said(w, spoken)).count();
     known as f32 / heard.len() as f32 >= ECHO_SHARE
+}
+
+/// Whether we said this word, or one Whisper could have heard it as through the room (the same start:
+/// "equation"/"equations").
+fn said(word: &str, spoken: &[String]) -> bool {
+    let stem = |w: &str| w.chars().take(5).collect::<String>();
+    spoken.iter().any(|s| s == word || (word.chars().count() >= 4 && s.chars().count() >= 4 && stem(s) == stem(word)))
+}
+
+/// Whether a turn heard while the answer is read aloud is a person cutting in rather than the loudspeaker:
+/// three words we did not say that are also most of the turn. Whisper never writes the echo back word for
+/// word, so a few new words alone sent our own sentence back as the next question (bla's `voice::is_barge_in`).
+pub fn is_barge_in(heard: &[String], spoken: &[String]) -> bool {
+    let new = heard.iter().filter(|w| !said(w, spoken)).count();
+    new >= 3 && new as f32 >= heard.len() as f32 * 0.6
 }
 
 // ── what is said ─────────────────────────────────────────────────────────────
@@ -703,5 +718,11 @@ mod tests {
         let said = words("The weather in Jülich is sunny today");
         assert!(is_echo(&words("weather in Jülich is sunny"), &said));
         assert!(!is_echo(&words("what about tomorrow in Berlin"), &said));
+        // Our sentence misheard through the room is neither a question nor someone cutting in.
+        let long: Vec<String> = words("the heat equation describes how temperature spreads through a rod over time and it smooths every sharp corner");
+        let echo = words("the heat equations describe how temperatures spread through the road over time and smooth every sharp corners");
+        assert!(is_echo(&echo, &long));
+        assert!(!is_barge_in(&echo, &long));
+        assert!(is_barge_in(&words("wait can you explain the boundary conditions please"), &long));
     }
 }

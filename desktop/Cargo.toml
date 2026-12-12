@@ -1,6 +1,6 @@
 [package]
 name = "blablador"
-version = "3.21.9"
+version = "3.21.10"
 edition = "2021"
 description = "Blablador chat client for Windows and Linux"
 license = "MIT"

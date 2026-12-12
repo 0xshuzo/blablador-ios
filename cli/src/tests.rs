@@ -272,6 +272,24 @@ fn our_own_voice_is_not_a_question() {
     assert!(voice::is_echo(&[], &spoken));
 }
 
+/// While bla talks, Whisper writes its echo back a little wrong: a few words that differ are not
+/// someone cutting in, but a turn that is mostly new words is.
+#[test]
+fn an_echo_heard_a_little_wrong_does_not_interrupt() {
+    let said = "the heat equation describes how temperature spreads through a rod over time and it smooths every sharp corner";
+    let spoken: VecDeque<String> = said.split(' ').filter(|w| w.len() > 1).map(String::from).collect();
+    let heard = |t: &str| t.split(' ').filter(|w| w.len() > 1).map(|w| w.to_lowercase()).collect::<Vec<_>>();
+    // Whisper's version of our own sentence through the room: four words differ, plurals and all.
+    let echo = heard("the heat equations describe how temperatures spread through the road over time and smooth every sharp corners");
+    assert!(voice::is_echo(&echo, &spoken));
+    assert!(!voice::is_barge_in(&echo, &spoken));
+    // An echo full of mishearings: plenty of new words, still mostly ours.
+    let garbled = heard("he heat creation describes cow temperature spreads threw rod over thyme and it smooths every sharp corner");
+    assert!(!voice::is_barge_in(&garbled, &spoken));
+    // A person talking over it.
+    assert!(voice::is_barge_in(&heard("wait can you explain the boundary conditions please"), &spoken));
+}
+
 /// "Stop" on its own means be quiet; it is never sent to the model as a question.
 #[test]
 fn stop_is_only_a_stop() {

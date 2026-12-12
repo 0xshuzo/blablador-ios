@@ -24,6 +24,11 @@ class TalkTest {
         assertTrue(Talk.interrupts("is sunny stop", spoken))
         assertTrue(Talk.onlyStopWord("is sunny stop", spoken))
         assertEquals(listOf("what", "about", "tomorrow"), Talk.fresh("sunny what about tomorrow", spoken))
+        // The reply's own sentence misheard through the speaker is not the user cutting in.
+        val long = Talk.words("The heat equation describes how temperature spreads through a rod over time and it smooths every sharp corner").toSet()
+        assertFalse(Talk.interrupts("the heat equations describe how temperatures spread through the road over time and smooth every sharp corners", long))
+        assertFalse(Talk.interrupts("he heat creation describes cow temperature spreads threw rod over thyme", long))
+        assertTrue(Talk.interrupts("wait can you explain the boundary conditions please", long))
     }
 
     @Test

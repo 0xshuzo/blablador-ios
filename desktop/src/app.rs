@@ -1120,6 +1120,10 @@ impl App {
         if self.current.is_some_and(|id| self.running.contains_key(&id)) {
             return;
         }
+        // While the answer is read aloud, only a person cutting in stops it, not the loudspeaker misheard.
+        if self.player.is_some() && !audio::is_barge_in(&words, &self.talk_said) {
+            return;
+        }
         self.stop_playing();
         self.mode = Mode::Text;
         self.input = text;

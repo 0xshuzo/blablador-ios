@@ -5,8 +5,11 @@
 //! ends from loudness alone, another speaks the reply sentence by sentence while it still streams.
 //! The terminal has no echo cancellation, so the microphone hears the loudspeaker: a turn that
 //! arrives less than `AFTER_SPEAKING` after we stopped, or whose words are mostly words we just
-//! said, is our own voice coming back and is dropped. Interrupting on purpose takes a stop word or
-//! three words we did not say, which is why even barge-in goes through Whisper first.
+//! said, is our own voice coming back and is dropped. Interrupting on purpose takes a stop word, or
+//! three words we did not say that are also most of what was heard, which is why even barge-in goes
+//! through Whisper first. Whisper never writes our voice back word for word after it has come through
+//! the room, so "three new words" alone let a long echoed sentence cut its own answer off and be sent
+//! as the next question; a turn counts as heard while speaking if bla spoke at any moment of it.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde_json::json;
@@ -32,6 +35,8 @@ const AFTER_SPEAKING: Duration = Duration::from_millis(1200);
 const ECHO_SHARE: f32 = 0.6;
 /// Words we did not say that it takes to cut the reply off.
 const BARGE_WORDS: usize = 3;
+/// ...and the share of what was heard they must be: the echo under a real interruption is the rest.
+const BARGE_SHARE: f32 = 0.6;
 /// How much of what we said is kept for the echo test.
 const SPOKEN_MEMORY: usize = 400;
 /// One frame of sound for the loudness test.
@@ -358,8 +363,22 @@ pub fn is_echo(heard: &[String], spoken: &VecDeque<String>) -> bool {
     if heard.is_empty() {
         return true;
     }
-    let known = heard.iter().filter(|w| spoken.contains(w)).count();
+    let known = heard.iter().filter(|w| said(w, spoken)).count();
     known as f32 / heard.len() as f32 >= ECHO_SHARE
+}
+
+/// Whether we said this word lately, or one Whisper could have heard it as (the same start:
+/// "angstrom"/"angstroms", "colour"/"color" don't count as new words from a person).
+fn said(word: &str, spoken: &VecDeque<String>) -> bool {
+    let stem = |w: &str| w.chars().take(5).collect::<String>();
+    spoken.iter().any(|s| s == word || (word.chars().count() >= 4 && s.chars().count() >= 4 && stem(s) == stem(word)))
+}
+
+/// Whether what was heard while bla was talking is a person cutting in rather than the loudspeaker:
+/// enough words we did not say, and most of the turn.
+pub fn is_barge_in(heard: &[String], spoken: &VecDeque<String>) -> bool {
+    let new = heard.iter().filter(|w| !said(w, spoken)).count();
+    new >= BARGE_WORDS && new as f32 >= heard.len() as f32 * BARGE_SHARE
 }
 
 /// Said by itself while bla is talking, this means be quiet and nothing else.
@@ -394,6 +413,8 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, language: Option<String>, sink: 
     let mut floor = 0.01f32;
     let mut last_voiced = Instant::now();
     let mut started: Option<Instant> = None;
+    // bla spoke at some moment of the turn being heard (it may have stopped by the time it ends).
+    let mut over_speech = false;
 
     loop {
         if shared.lock().unwrap_or_else(|e| e.into_inner()).stop {
@@ -415,6 +436,10 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, language: Option<String>, sink: 
                 let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
                 s.level = (rms / threshold.max(1e-6) / 3.0).clamp(0.0, 1.0);
             }
+            if started.is_some() || rms > threshold {
+                let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                over_speech |= s.speaking || Instant::now() < s.quiet_until;
+            }
             if rms > threshold {
                 if started.is_none() {
                     started = Some(Instant::now());
@@ -431,9 +456,12 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, language: Option<String>, sink: 
                         let turn = std::mem::take(&mut speech);
                         started = None;
                         preroll.clear();
+                        let heard_over_speech = over_speech;
+                        over_speech = false;
+                        let over_speech = heard_over_speech;
                         let seconds = turn.len() as f32 / WHISPER_RATE as f32;
                         if Duration::from_secs_f32(seconds) >= MIN_SPEECH {
-                            turn_heard(&shared, &api, language.as_deref(), &sink, &cancel, turn);
+                            turn_heard(&shared, &api, language.as_deref(), &sink, &cancel, turn, over_speech);
                         } else {
                             shared.lock().unwrap_or_else(|e| e.into_inner()).set(Mode::Listening);
                         }
@@ -453,13 +481,14 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, language: Option<String>, sink: 
 }
 
 /// One turn: Whisper, then the guards, then the chat.
-fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, language: Option<&str>, sink: &Sender<Option<String>>, cancel: &AtomicBool, turn: Vec<f32>) {
+fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, language: Option<&str>, sink: &Sender<Option<String>>, cancel: &AtomicBool, turn: Vec<f32>, over_speech: bool) {
     // The tail of our own speech still in the room.
-    let (quiet_until, speaking) = {
+    let (quiet_until, speaking_now) = {
         let s = shared.lock().unwrap_or_else(|e| e.into_inner());
         (s.quiet_until, s.speaking)
     };
-    if Instant::now() < quiet_until {
+    let speaking = speaking_now || over_speech;
+    if !speaking_now && Instant::now() < quiet_until {
         shared.lock().unwrap_or_else(|e| e.into_inner()).set(Mode::Listening);
         return;
     }
@@ -486,8 +515,7 @@ fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, language: Option<&str>, si
             s.hush = true;
             return;
         }
-        let new = heard.iter().filter(|w| !s.spoken.contains(w)).count();
-        if new < BARGE_WORDS {
+        if !is_barge_in(&heard, &s.spoken) {
             return;
         }
         s.hush = true;

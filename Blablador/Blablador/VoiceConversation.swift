@@ -386,8 +386,14 @@ final class VoiceConversation: ObservableObject {
     func isEcho(_ text: String) -> Bool {
         let words = Self.words(text)
         guard !words.isEmpty, !spokenWords.isEmpty else { return false }
-        let own = words.filter(spokenWords.contains).count
+        let own = words.filter(said).count
         return Double(own) / Double(words.count) >= 0.6
+    }
+
+    /// The reply said this word, or one the recogniser could have heard it as through the room (the same start:
+    /// "equation"/"equations"), the same test as bla's and the desktop app's.
+    func said(_ word: String) -> Bool {
+        spokenWords.contains(word) || word.count >= 4 && spokenWords.contains { $0.count >= 4 && $0.prefix(5) == word.prefix(5) }
     }
 
     /// A fresh recognition request; what was heard before is dropped.
@@ -560,7 +566,7 @@ final class VoiceConversation: ObservableObject {
                 return
             }
             let words = Self.words(transcript)
-            let fresh = words.filter { !spokenWords.contains($0) }
+            let fresh = words.filter { !said($0) }
             let stopWord = words.last.map { Self.stopWords.contains($0) && !spokenWords.contains($0) } ?? false
             // Over speakers the recogniser mishears the reply's echo, so it takes three new words.
             if (fresh.count >= 3 && !isEcho(transcript)) || stopWord {
