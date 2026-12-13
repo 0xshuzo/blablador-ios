@@ -4,6 +4,9 @@
 
 ## Where a command goes
 
+Use the [command map](../commands.md) to compare spellings, UI alternatives and missing commands.
+Use the sources below to trace what happens after pressing Enter.
+
 A slash command belongs to the program that reads the input. A **tool** is an operation the model can request
 during a turn. A **subprocess** is a program the host launches explicitly. These three paths have different
 registries and permission checks.

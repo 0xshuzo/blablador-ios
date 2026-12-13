@@ -28,6 +28,8 @@ the Rust clients where they support the feature. A shared product name does not 
 
 ## Composer and message changes
 
+- Update the [command map](../../docs/commands.md) when a spelling, platform gate, action or UI
+  equivalent changes. Compare the actual result and permission scope, even for identical names.
 - Keep panel actions, slash suggestions and dispatch consistent within each client. Match whole names. Test a
   valid argument, a partial name, unknown input such as `/etc/hosts` and cancellation.
 - Enter sends. Modified Enter inserts a line break where the keyboard exposes it. Preserve Shift or Cmd/Ctrl

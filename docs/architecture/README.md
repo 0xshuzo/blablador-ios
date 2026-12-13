@@ -76,7 +76,7 @@ flowchart LR
 
 | Question | Follow |
 | --- | --- |
-| Why does a slash command only work in Terminal? | [Command dispatch, tools and subprocesses](agent-engine.md) |
+| Why does a slash command only work in Terminal? | [Command map](../commands.md) and [dispatch paths](agent-engine.md) |
 | What happens to a queued message, edit, goal or side question? | [Conversation lifecycle](conversations.md) |
 | Who holds the key, history, memories and indexes? | [Storage and external data](storage.md) |
 | Where do documents, media, jobs and device actions run? | [Service and device integrations](integrations.md) |

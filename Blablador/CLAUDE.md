@@ -22,6 +22,8 @@ an owned store and derive control state with modifiers like `.disabled(!store.ca
 
 ## Where changes belong
 
+Compare [the Apple composer, Swift CLI fallback and Rust terminal](../docs/commands.md) before changing commands.
+
 - [ChatStore.swift](Blablador/ChatStore.swift) owns turns per chat. Route background updates by conversation
   and reply IDs. `isStreaming` describes the open chat, `isBusy` covers all of them. Preserve
   [replay, queue and disappearing-chat behavior](../docs/architecture/conversations.md).
