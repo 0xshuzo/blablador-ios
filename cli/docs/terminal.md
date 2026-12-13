@@ -1,0 +1,118 @@
+# Using the terminal
+
+[Back to bla](../README.md)
+
+## Command-line options
+
+| Option | Effect |
+|---|---|
+| `-m, --model ID` | model (default `deepseek-v4.1-flash-at-hzdr`; `/model` in a chat lists the provider's models; `/model ID [effort]` switches, saves a new default and says its context size, worked out as Hermes does: `src/context.rs`) |
+| `-e, --effort LEVEL` | thinking: off, low, medium, high, max |
+| `-s, --system TEXT` | extra instructions |
+| `-t, --thinking` | show the thinking in one-shot mode (a chat always shows it, dimmed) |
+| `-c` / `-r [ID or search terms]` | Continue the last session here or resume by ID. Use `bla -r` for the picker. On Mac it also lists [app chats](../../docs/architecture/storage.md#interactive-cli-history-on-mac). |
+| `--mode MODE` | default, careful, plan, yolo |
+| `-y, --yes` | approve everything that would ask |
+| `--no-tools` | just answer |
+| `--no-plugin NAME` | turn a plugin off for this run |
+| `--json` | events as JSON lines: text, thinking, tool_start, tool_end, usage, error |
+| `--quiet` | no update of bla at the start of a chat |
+| `-l, --models` | list the models |
+| `-v, --version` | the version, and whether a newer one is out (fast: it uses an answer less than six hours old) |
+| `--update` | install a newer bla now (same as `bla update`) |
+
+In one-shot mode only the answer goes to stdout; tool lines and questions go to stderr, so `bla … > file` works.
+
+## Keyboard and output
+
+| Action | Input |
+| --- | --- |
+| Move through the transcript | Mouse wheel, scroll bar or Page Up and Page Down |
+| Select and copy | Drag over text |
+| Expand a tool call or thinking | Click it, or use Ctrl-O for all |
+| Complete a path | Type `@` and part of the path, then Tab |
+| Insert a newline | Shift-Enter or a backslash followed by Enter |
+| Recall an earlier message | Up or Down |
+| Move by a word | Option-Left/Right, Ctrl-Left/Right or Alt-b/f |
+| Delete one word | Option-Delete |
+| Jump to the start or end of the line | Ctrl-A or Ctrl-E |
+
+The status line shows the model, effort, folder, input tokens for the last request and output tokens
+for the session. The commercial cost estimate is a comparison, not a bill.
+
+## Inside a chat
+
+Use `/help` to list commands available in this session. A plugin can add commands or be disabled.
+The [command map](../../docs/commands.md) shows which spellings work in graphical clients.
+
+| To… | Use |
+| --- | --- |
+| Start fresh or return to a conversation | `/new`, `/sessions`, `/resume ID` |
+| Inspect or change the model | `/models`, `/model ID`, `/effort high` |
+| Change credentials without quitting | `/login` |
+| Attach a file or run a command yourself | `@path` or `!command`, whose output goes to the model |
+| View or change approval settings | `/mode` or `/mode careful`. See [permissions](configuration.md#permissions). |
+| Inspect the agent | `/tools`, `/plugins`, `/skills`, `/memory` |
+| Start a task and check its plan | `/goal TEXT`, `/plan`, `/goal clear` |
+| Ask the Clef decision model | `/decide`, then follow the prompts. Press Enter on an empty line to finish. |
+| Restore files changed by the last turn | `/undo` for checkpointed edits |
+| Summarize older messages | `/compact` |
+| Stop the answer or quit | Esc or Ctrl-C to stop, Ctrl-C twice or Ctrl-D to quit |
+
+### While the agent works
+
+Enter queues a message for the next turn. Up in an empty input takes the last queued message back for
+editing. `/steer TEXT` supplies a correction at the next step without stopping the answer. Ctrl-X Ctrl-S
+sends the current input as a steer, or the oldest queued message if the input is empty.
+
+Ask the agent to start a long build in the background. `/jobs` shows the status. The agent can read
+the output or stop the job. The session closes remaining shell jobs when it ends.
+For parallel work with other agents see [subagents and swarms](plugins.md#subagents-and-swarms).
+
+## Voice
+
+`/voice` turns on the microphone. Whisper transcribes each turn and the computer's voice reads the reply
+as it streams. Use `/voice drama` for Drama 3 or `/voice local` for the system voice. Use `/voice pt`
+to start in Portuguese, for example. Otherwise bla learns the language from the first turn and can switch
+after a longer utterance in another language. `/voice off` ends the conversation mode.
+
+The meter above the input shows when bla is listening, transcribing or speaking. Press Esc or say a short
+stop phrase to interrupt. During playback and a short interval afterwards, bla ignores other speech to
+avoid answering its own echo. Wait for listening to resume before asking the next question.
+
+The first `/voice` makes your terminal ask for the microphone, and the permission belongs to the terminal
+program, not to bla. On Linux, building needs the ALSA headers (`sudo apt-get install libasound2-dev`).
+
+## Telegram
+
+`bla telegram` sets up a bot, pairs the owner and installs a background service on the computer. Scan the
+QR code or open the pairing link and press **Start**. Use `bla telegram status` to check it, `start` or
+`stop` to control it and `off` to remove the service. See [setup and Hermes handoff](../../docs/architecture/agent-engine.md#telegram-setup).
+
+`bla serve --telegram` answers in a Telegram chat instead of this terminal: the same folder, the same
+tools, the same memory, from wherever you are. Send a message and it works; send a voice note and it
+listens, through the same Whisper the microphone uses. `--speak` sends the answers back as voice notes
+read by Drama 3.
+
+```sh
+export BLA_TELEGRAM_TOKEN=123456:AA…          # from @BotFather
+bla serve --telegram --telegram-allow 4242    # your chat id
+```
+
+The token and the allowed chats can live in `~/.bla/telegram.json` instead:
+
+```json
+{ "token": "123456:AA…", "allow": [4242] }
+```
+
+**The allow list is not optional.** This gives whoever can message the bot an agent that reads files
+and runs commands on the machine you started it on, so a message from any chat that is not on the
+list is refused before the model sees a word of it, and the refused chat's id is printed so you can
+add it if it was you. Start it without a list and it refuses to start at all. Anything that would ask
+in the terminal asks in the chat — the command is shown and nothing runs until an allowed chat replies
+`yes`, `always` or `no`, and after ten minutes with no answer it is a no.
+
+In the chat: `/new` forgets the conversation, `/speak` turns reading aloud on and off, `/whoami` gives
+the chat id, `/help` lists them. Each chat keeps its own conversation. Ctrl-C stops the bridge.
+
+`BLA_TELEGRAM_API` points it at a bot API server of your own instead of Telegram's.

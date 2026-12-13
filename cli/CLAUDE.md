@@ -5,6 +5,10 @@ changes. An installed `bla` or an app bundle may contain a different revision. K
 
 ## Find the owner
 
+Start with the [command map](../docs/commands.md). Keep [the CLI README](README.md) focused on first
+use. Update the relevant [guide](docs/) for options, settings, plugins or long-running tasks. The release
+archive ships the guides, so keep local links between them relative.
+
 - [main.rs](src/main.rs) handles arguments, built-in commands and the chat loop. [agent.rs](src/agent.rs) runs
   model and tool turns. Preserve tolerant tool-name and argument parsing, including fenced JSON. Keep
   read-only searches eligible for parallel execution.

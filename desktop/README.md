@@ -1,9 +1,9 @@
 # Blablador desktop
 
 The Rust app runs on Windows, Linux, Raspberry Pi (64-bit) and macOS. It uses egui. For the SwiftUI app on
-Mac, see the [Apple client](../README.md#apple-app-features).
+Mac, see the [Apple client](../Blablador/README.md).
 
-[Architecture](../docs/architecture/README.md) · [Contributing](../CONTRIBUTING.md) ·
+[Commands](../docs/commands.md) · [Architecture](../docs/architecture/README.md) · [Contributing](../CONTRIBUTING.md) ·
 [Release history](../docs/history.md)
 
 ## Installation

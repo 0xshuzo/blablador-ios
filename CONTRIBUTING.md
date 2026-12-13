@@ -15,8 +15,8 @@ git fetch upstream main
 git switch --no-track -c my-change upstream/main
 ```
 
-Read the [component guide](CLAUDE.md#before-editing) for each affected target. Follow the
-[command path](docs/architecture/agent-engine.md) before assuming a missing command implies missing
+Read the [component guide](CLAUDE.md#before-editing) for each affected target. Compare the
+[command map](docs/commands.md) with the [command path](docs/architecture/agent-engine.md) before assuming a missing command implies missing
 functionality. When a behavior is implemented more than once, check the equivalent flows and explain any
 intentional difference.
 
@@ -113,7 +113,7 @@ user-visible change, affected clients and checks you ran, including any skipped 
 include before and after screenshots where helpful. Open the PR from your topic branch against
 `surak/blablador-ios:main`.
 
-Keep READMEs about current use. Change the [architecture map](docs/architecture/README.md) when dependencies
+Keep READMEs about current use. Link deeper guides from the [documentation index](docs/README.md). Change the [architecture map](docs/architecture/README.md) when dependencies
 or call paths move. Keep task-specific notes and test evidence in the PR or commit, durable regression
 coverage in tests, and version history in [releases](https://github.com/surak/blablador-ios/releases). See the
 [history and regression notes](docs/history.md) and the

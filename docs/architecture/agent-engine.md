@@ -95,14 +95,14 @@ sequenceDiagram
   process. The [proof plugin](../../cli/src/plugins/proof.rs) owns setup, the locked statement, attempt
   ledger, Lean checks, allowed axioms and optional paper generation. Setup is explicit. `BLA_PROOF_HOME`
   relocates the CLI proof store. The apps can pass `BLA_AUTHOR_NAME` for attribution. See
-  [setup, swarm and paper modes](../../cli/README.md#proofs-in-lean).
+  [setup, swarm and paper modes](../../cli/docs/tasks.md#proofs-in-lean).
 - **Audits.** [SecurityAudit.swift](../../Blablador/Blablador/SecurityAudit.swift) and
   [desktop audit.rs](../../desktop/src/audit.rs) consume the distinct `bla audit … --json` protocol.
   [The runner](../../cli/src/audit.rs) owns job state under `~/.bla/audits/<id>/`. The apps can launch,
   follow, stop and resume runs. Progress, temporary `working` entries and completed `output` lines feed the
   UI. The Mac stores model output in the thinking trace and records the outcome as a chat even after the sheet
   closes. A final `done` event can carry `fix_prompt` alongside the report. Keep the report, SARIF and
-  `fix-prompt.md` compatible with the [CLI guide](../../cli/README.md#security-audits).
+  `fix-prompt.md` compatible with the [CLI guide](../../cli/docs/tasks.md#security-audits).
 
 ### Telegram setup
 
@@ -145,7 +145,7 @@ session resumption separately from audit resumption.
 
 [Agent::turn](../../cli/src/agent.rs) calls the provider, processes tools and repeats within a step budget.
 The [host](../../cli/src/plugin.rs) assembles prompts and tools, applies permission and hook decisions, and
-dispatches plugins. The CLI has its own [settings and project trust](../../cli/README.md#settings-and-trust),
+dispatches plugins. The CLI has its own [settings and project trust](../../cli/docs/configuration.md#settings-and-trust),
 [sessions](../../cli/src/session.rs) and [external plugin protocol](../../cli/PLUGINS.md).
 
 | Extension point | What to preserve |
