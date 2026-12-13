@@ -47,7 +47,8 @@ final class AgentChangesTests: XCTestCase {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let overview = ProjectOverview.make(for: root)
         print(overview.prefix(1500))
-        XCTAssertTrue(overview.contains("Git: ## main"))
+        // Any branch, or a detached HEAD as on a pull request in CI.
+        XCTAssertTrue(overview.contains("Git: ## "))
         XCTAssertTrue(overview.contains("Swift package: swift build, swift test"))
         XCTAssertTrue(overview.contains("AGENTS.md (the project's instructions"))
         XCTAssertTrue(overview.contains("Blablador/"))
