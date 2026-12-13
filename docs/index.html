@@ -151,7 +151,7 @@
       <h1><span class="gradient">Blablador,</span><br>native on your devices</h1>
       <p>Chat with the open models of Helmholtz Blablador on Mac, iPhone, iPad, Android, Windows, Linux and Raspberry Pi. Talk to it, search the web, send photos and PDFs, create images and give it a voice, even your own. It remembers what you tell it and learns the way you like things done.</p>
       <div class="buttons">
-        <a class="button primary" data-asset="-macOS.dmg" href="https://github.com/surak/blablador-ios/releases/latest">Download for Mac</a>
+        <a class="button primary" href="#install">Install on Mac with Homebrew</a>
         <a class="button primary" data-asset="-android.apk" href="https://github.com/surak/blablador-ios/releases/latest">Download for Android</a>
         <a class="button primary" data-asset="-windows-setup.exe" href="https://github.com/surak/blablador-ios/releases/latest/download/Blablador-windows-setup.exe">Download for Windows</a>
         <a class="button primary" data-asset="-windows-arm64-setup.exe" href="https://github.com/surak/blablador-ios/releases/latest/download/Blablador-windows-arm64-setup.exe">Download for Windows on ARM</a>
@@ -237,7 +237,9 @@
         <h2>Install on your Mac</h2>
         <p><strong>With Homebrew</strong>, one command installs the app and the <code>bla</code> command line, no Gatekeeper steps needed:</p>
         <pre><code>brew install --cask surak/tap/blablador</code></pre>
-        <p>Then open Blablador and paste your API key in Settings (step 3 below). Or install it by hand:</p>
+        <p>Then open Blablador and paste your API key in Settings. No Homebrew yet? Get it at <a href="https://brew.sh">brew.sh</a>; it keeps Blablador and <code>bla</code> installed and up to date for you.</p>
+        <details><summary>Installing without Homebrew</summary>
+        <p>Not recommended, but possible:</p>
         <ol class="steps">
           <li>Download the <strong>.dmg</strong> from the <a href="https://github.com/surak/blablador-ios/releases/latest">latest release</a>, open it and drag Blablador into Applications.</li>
           <li>
@@ -248,6 +250,7 @@
           <li>That's it for installing: from version 2.2 on, Blablador offers new versions itself and installs them with one click.</li>
         </ol>
         <div class="note">On macOS 15 Sequoia and later, right-click → Open no longer bypasses the warning. Use the command above, or try to open the app once and then click <strong>Open Anyway</strong> in System Settings → Privacy &amp; Security.</div>
+        </details>
       </div>
     </section>
 
