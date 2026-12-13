@@ -12,10 +12,12 @@ bla -c                               # continue the last session in this folder,
 It starts in under 10 ms, is a single 2–3 MB binary with no runtime, and uses no `unsafe` code. Like
 [pi](https://pi.dev) it starts small: six tools (read, write, edit, bash, glob, grep) and a short system prompt.
 Like [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), everything else is a plugin,
-the model provider and those four tools included. From the coding agents people already use
+the model provider and the core tools included. From the coding agents people already use
 it takes permission rules and modes, hooks, AGENTS.md instruction files, skills, `@file` and print/JSON modes;
 from [Hermes Agent](https://github.com/NousResearch/hermes-agent) a frozen memory and skills it writes
-itself. Its memory is the Blablador apps' memory: what you tell the app, bla knows, and the other way round.
+itself. On the same computer, bla can use the [memory store of the Mac or desktop app](../docs/architecture/storage.md#memory-and-search).
+
+[Agent architecture](../docs/architecture/agent-engine.md) · [Contributing](../CONTRIBUTING.md) · [Release history](../docs/history.md)
 
 ## Install
 
@@ -78,7 +80,7 @@ paste it at the hidden prompt.
 | `-e, --effort LEVEL` | thinking: off, low, medium, high, max |
 | `-s, --system TEXT` | extra instructions |
 | `-t, --thinking` | show the thinking in one-shot mode (a chat always shows it, dimmed) |
-| `-c` / `-r ID` | continue the last session here / resume one (`bla sessions` lists them); the earlier questions, tool calls and answers are drawn again |
+| `-c` / `-r [ID or search terms]` | Continue the last session here or resume by ID. Use `bla -r` for the picker. On Mac it also lists [app chats](../docs/architecture/storage.md#interactive-cli-history-on-mac). |
 | `--mode MODE` | default, careful, plan, yolo |
 | `-y, --yes` | approve everything that would ask |
 | `--no-tools` | just answer |
@@ -115,23 +117,23 @@ away, as a `/steer` would.
 
 ### Talking to it
 
-`/voice` turns the microphone on and bla answers out loud, the same conversation the apps have. Say something
-and stop; the pause ends your turn, Whisper writes it down and it is sent as if you had typed it. The answer is
-read back by Drama 3 sentence by sentence while it is still being written, so it starts talking before it has
-finished thinking. `/voice pt` (or any language code) tells Whisper which language to expect instead of
-guessing. `/voice off` ends it.
+`/voice` turns on the microphone. Whisper transcribes each turn and the computer's voice reads the reply
+as it streams. Use `/voice drama` for Drama 3 or `/voice local` for the system voice. Use `/voice pt`
+to start in Portuguese, for example. Otherwise bla learns the language from the first turn and can switch
+after a longer utterance in another language. `/voice off` ends the conversation mode.
 
-A line above the input shows whether it is listening, hearing you, writing you down or speaking, with a meter
-for how loud the room is. Esc stops it talking; while it talks, so does saying "stop". To interrupt with a new
-question, just ask it: the terminal has no echo cancellation, so bla ignores anything it hears in the second
-after it stops and anything whose words are mostly words it just said, and it takes three words it did not say
-to throw the answer away and listen to you instead. While voice is on the model is told to answer to be heard —
-a few short sentences, no lists or code read out loud; code is shown on the screen and said to be there.
+The meter above the input shows when bla is listening, transcribing or speaking. Press Esc or say a short
+stop phrase to interrupt. During playback and a short interval afterwards, bla ignores other speech to
+avoid answering its own echo. Wait for listening to resume before asking the next question.
 
 The first `/voice` makes your terminal ask for the microphone, and the permission belongs to the terminal
 program, not to bla. On Linux, building needs the ALSA headers (`sudo apt-get install libasound2-dev`).
 
 ### On Telegram
+
+`bla telegram` sets up a bot, pairs the owner and installs a background service on the computer. Scan the
+QR code or open the pairing link and press **Start**. Use `bla telegram status` to check it, `start` or
+`stop` to control it and `off` to remove the service. See [setup and Hermes handoff](../docs/architecture/agent-engine.md#telegram-setup).
 
 `bla serve --telegram` answers in a Telegram chat instead of this terminal: the same folder, the same
 tools, the same memory, from wherever you are. Send a message and it works; send a voice note and it
@@ -234,10 +236,7 @@ Lean's own kernel is the judge.
 every later message in it goes to the same bla session, so confirming the statement or asking for the paper are
 just replies.
 
-**In the apps' Python?** The Mac, iPhone and Android apps run Python in Pyodide 0.26.4 (`run_python`). Tested:
-sympy, mpmath, numpy and scipy load and work there, so exploring and counterexample hunting can be done in the
-apps; z3-solver has no Pyodide build, and Lean itself can't run there at all (native binaries and gigabytes of
-Mathlib), so proofs are checked only by bla.
+The [in-app Python runtime](../docs/architecture/integrations.md#documents-and-python) can explore a problem numerically. Lean verification runs through the `bla` proof plugin.
 
 ### Security audits
 
@@ -268,10 +267,9 @@ check each finding before acting on it.
 
 ## Permissions
 
-bla asks less than it used to, and about the same as other coding agents with edits accepted. Reads and changes inside
-the working directory don't ask: every turn is checkpointed, so `/undo` takes changes back. Commands that only
-look (`ls`, `rg`, `find`, `git status`…), even joined by pipes, `&&` and `;`, don't ask either, as long as they
-don't redirect, substitute or reach outside the folder. Other commands ask: yes, always, or no.
+Default mode allows ordinary reads and edits inside the working directory. Many shell commands, including builds
+and tests, can run without a prompt. Careful mode asks before edits and commands other than read-only checks.
+Choose a mode with `/mode`. Use `/undo` for checkpointed file edits. It cannot reverse arbitrary shell effects.
 
 **Always** is remembered for the project (in `~/.bla/approvals.json`) and covers the program and its
 subcommand: approving `cargo test --release` also allows `cargo test` and `cargo test foo` later, and `npm run
@@ -282,12 +280,12 @@ build` allows `npm run lint`. For anything that deletes, escalates, reaches the 
 |---|---|---|---|
 | default | allowed anywhere but the secrets | allowed inside the folder and in temp | ask only when it can't be undone |
 | careful | allowed anywhere but the secrets | ask | ask, except looking and "always" |
-| plan | allowed | refused | refused |
+| plan | subject to the same secret checks | refused | refused |
 | yolo | allowed | allowed | allowed, deny rules aside |
 
 `/yolo` switches to yolo mode for the rest of the session, `/safe` back to default.
 
-Rules in `settings.json` come first: deny, then ask, then allow.
+Rules in `settings.json` take precedence in the order deny, ask, allow. Yolo skips ask rules.
 
 ```json
 {
@@ -348,10 +346,10 @@ Everything lives in `~/.bla` (or `BLA_HOME`): `settings.json`, `sessions/`, `ski
 |---|---|
 | openai | the model provider: streaming chat completions with tools, for any OpenAI-compatible endpoint |
 | core-tools | read, write, edit, bash, glob, grep |
-| context | `AGENTS.md` (or another agent's instruction file of the same kind) from `~/.bla` and every folder from the project root down, the git branch, `@file` |
+| context | `~/.bla/AGENTS.md`, then `AGENTS.md` or `CLAUDE.md` per directory from the project root to the working folder (40 KiB per file), the git branch and `@file` |
 | permissions | rules and modes, `/mode` |
 | hooks | shell hooks in the common agent hook format |
-| skills | `SKILL.md` skills from `~/.bla/skills`, `~/.agents/skills` and other agents' skill folders (and the project's, when trusted); the agent saves new ones; `/skills`, `/<skill> task` |
+| skills | `SKILL.md` skills from `~/.bla/skills`, `~/.claude/skills` and `~/.agents/skills` plus the corresponding project folders when trusted; the agent saves new ones; `/skills`, `/<skill> task` |
 | memory | the long-term memory shared with the Blablador apps (on the Mac through the app, `Blablador --memory`; on Linux and Windows the desktop app's encrypted `memories.json`), frozen into each session's prompt; `/memory`, and `/memory forget all` deletes every fact, in the apps too. Facts in the old `~/.bla/memory` are moved over once |
 | checkpoints | `/undo` |
 | compaction | summarises long conversations; `/compact` |
@@ -400,6 +398,6 @@ cargo test
 cargo build --release      # target/release/bla
 ```
 
-On Linux the microphone needs the ALSA headers: `sudo apt-get install libasound2-dev`.
+On Debian or Ubuntu, install the native build dependencies with `sudo apt-get install libasound2-dev libdbus-1-dev pkg-config`.
 
-The Mac app's build runs `scripts/embed-cli.sh`, which builds a universal `bla` and puts it in the app's Resources.
+For integration with either Mac GUI, check [which bla runs](../docs/architecture/agent-engine.md#which-bla-runs).

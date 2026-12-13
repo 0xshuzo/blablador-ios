@@ -4,6 +4,8 @@ Native Android client for [Helmholtz Blablador](https://helmholtz-blablador.fz-j
 LLM service of Forschungszentrum Jülich (`https://api.blablador.fz-juelich.de/v1`). Kotlin, Jetpack Compose and Material 3.
 It is the Android counterpart of [blablador-ios](https://github.com/surak/blablador-ios) (Mac, iPhone and iPad).
 
+[Build](#building) · [Contribute](../CONTRIBUTING.md) · [Architecture](../docs/architecture/README.md) · [Release history](../docs/history.md)
+
 ## Features
 
 - **Chat** with every Blablador chat model, streaming replies; default `deepseek-v4.1-flash-at-hzdr`. Markdown with code blocks and tables
@@ -34,14 +36,12 @@ It is the Android counterpart of [blablador-ios](https://github.com/surak/blabla
   They are job APIs, not chats: a job queues on a GPU for minutes to hours, the result archive is downloaded and kept
   on the phone (the service deletes its copy after 48 hours), and the backbone of the returned structure is measured
   before you trust it. Each job also leaves a chat in the history
+- **Telegram** in Settings or `/telegram` explains how to set up the bot on a computer and opens it on your phone.
 - **Update notice**: when GitHub has a newer release, a banner above the chat links to the new APK
 
-Agent mode is Mac only on iOS and isn't ported.
+Workspace file editing and the desktop `bla` subprocess integrations are unavailable on Android.
 
-The decision examples in `app/src/main/assets/decision-examples.json` are generated from decision-model-frontend; regenerate with
-`node scripts/generate-decision-examples.js ../decision-model-frontend/static/app.js` rather than editing them.
-
-## Using the new features
+## Using the app
 
 ### Knowledge bases
 1. **+ → Knowledge → New knowledge base…** (or Settings → Knowledge and decisions → Knowledge bases) and name it.
@@ -81,8 +81,8 @@ it. **Save as my decision** keeps it on the phone. It calls `POST /v1/systemone`
 probabilities.
 
 ## Permissions
-- Internet
-- Camera (photos), microphone (dictation and voice samples); both are asked for when first used
+
+Network access connects to the configured endpoint. Recording uses the microphone. The app can request notification, calendar, contacts and approximate location permissions when those features are used. See the [manifest](app/src/main/AndroidManifest.xml).
 
 ## Installing the APK
 Download `Blablador-<version>-android.apk` from the
@@ -114,66 +114,6 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties
 
 ## Project structure
 
-```
-app/src/main/java/de/fz_juelich/blablador/
-├── MainActivity.kt            # Entry point
-├── ChatViewModel.kt           # Conversations, settings, replies per chat, tool loop, approvals, trace,
-│                              # scheduled task runs, notifications
-├── data/
-│   ├── Models.kt              # ChatMessage, Conversation, RemoteModel, DocumentAttachment
-│   ├── BlabladorApi.kt        # /models, streaming /chat/completions, images, OCR, embeddings,
-│   │                          # rerank, speech, transcription, decisions
-│   ├── Tools.kt               # Tool definitions (web search, images, generate_speech)
-│   ├── Planning.kt            # update_plan, trace, @mentions, skills drafted after multi-step tasks
-│   ├── Permissions.kt         # Allow / Ask / Never per kind of tool (and per MCP server)
-│   ├── Tasks.kt               # Scheduled tasks (encrypted tasks.json), schedule_task, alarm, notifications
-│   ├── DeviceTools.kt         # Calendar (CalendarContract), contacts, location; no reminders on Android
-│   ├── Knowledge.kt           # Knowledge bases: chunking, embeddings, vector store, search, rerank
-│   ├── Voice.kt               # Voices, delivery settings, audio decoding/resampling, recorder, playback
-│   ├── Decision.kt            # Clef questions, examples, saved decisions and answers
-│   ├── Proteins.kt            # The five molecular models: actions, job records, chunked results, backbone check
-│   ├── Updates.kt             # Checks GitHub for a newer release
-│   ├── PdfExtractor.kt        # PDF text (PdfBox), OCR (ML Kit or LightOnOCR)
-│   └── Storage.kt             # Chat history, images, settings, encrypted API key
-└── ui/
-    ├── ChatScreen.kt          # Top bar, history drawer, messages, composer
-    ├── MessageItem.kt         # Message rows, images, sources, actions
-    ├── Markdown.kt            # Markdown renderer with code blocks and tables
-    ├── KnowledgeScreen.kt     # Knowledge base list and documents
-    ├── VoiceScreens.kt        # Speech clips, Expressions menu, voices, clone a voice
-    ├── DecisionScreen.kt      # Clef decisions
-    ├── ProteinsScreen.kt      # Protein jobs: the list, a form per model, the result and its backbone
-    ├── ToolsPanel.kt          # The + panel: attach, reply mode, tools, knowledge, connected tools, more
-    ├── AgentViews.kt          # Plan card, trace line and sheet, @mention chips and suggestions
-    ├── AgentScreens.kt        # Permissions and scheduled tasks
-    ├── SettingsScreen.kt
-    └── Theme.kt
-```
+Start at [MainActivity](app/src/main/java/de/fz_juelich/blablador/MainActivity.kt) and [ChatViewModel](app/src/main/java/de/fz_juelich/blablador/ChatViewModel.kt). The [ui package](app/src/main/java/de/fz_juelich/blablador/ui) contains Compose screens and the [data package](app/src/main/java/de/fz_juelich/blablador/data) contains API, storage and tool implementations.
 
-## Version history
-The Android and Apple apps share one version number and one release.
-
-- **3.6.1**: Mac: Homebrew cask, `bla` ships inside the app
-- **3.6.0**: thinking effort per model (Off/Low/Medium/High/Max, Medium by default); queue messages while a reply streams, Steer sends one now; faster streaming of long replies; thinking shows its last line; scroll freely while a reply is written; Mac: `bla` command line
-- **3.5.0**: talk with Blablador (spoken conversation in your language, Drama 3, cloned or device voices); /goal keeps working until a goal is reached, results are checked before they are shown; # for knowledge bases, @ for tools; zoom into pictures and plots; Mac: file changes shown as diffs with undo, project overview for the agent
-- **3.4.0**: Google Docs, Sheets and Slides shared by link are read directly (no Google account); answers copy into Google Docs or Word with formatting and save or open as Word, Excel and PowerPoint; Mac: Google Drive folder (search, read, save); an example for every feature on the empty chat; cleaner answer layout (lists, headings, width)
-- **3.3.1**: voice cloning up front (+ panel, empty chat, speech mode, @Voice), answers laid out with paragraphs, headings, quotes and small source marks
-- **3.3.0**: plans for bigger tasks, skills drafted after tasks, replies that keep running with notifications, scheduled tasks, calendar/contacts/location, permissions per tool (Allow/Ask/Never), trace with time and tokens, new + panel, @ mentions, What's new, better empty-chat examples, scan text from camera/photos/files
-- **3.2.0**: linked memories: facts note the people, projects and tools they are about, and recall brings back connected facts
-- **3.1.0**: reads web pages, summarises long chats, MCP servers, maths and diagrams, HTML previews, runs Python (plots, CSV/Excel/JSON data files), edit messages and switch versions, regenerate with another model, recall by meaning, share to Blablador and open files with it, blablador:// links, app shortcuts
-- **3.0.1**: memory learns from every chat automatically (decisions, projects, conclusions, not only facts about you; can be turned off); chats get short titles
-- **3.0.0**: long-term memory, search of earlier chats, skills (write, import, share; the assistant suggests new ones); everything saved is encrypted; memory can't be changed by text from web pages or documents; HTTPS only
-- **2.6.5**: pictures from the web next to answers (people, places, things); searches before saying it doesn't know someone
-- **2.6.4**: Mac: ⌘+ / ⌘− now also resize reply text, your messages, the text field and the chat list
-- **2.6.3**: Mac: bigger and smaller text with ⌘+ / ⌘− / ⌘0 (View menu); also on iPad with a keyboard
-- **2.6.2**: share and copy generated speech as an audio file (for example into Messages); speech replies drop Read aloud and Select text
-- **2.6.1**: security fixes: the API key stays out of backups and is never stored unencrypted, only web and email links open, update links limited to this project's releases, the Codebase name lookup only with Blablador keys
-- **2.6.0**: continue a video from its last frame, start a video from a picture, save videos
-- **2.5.1**: version in step with the Mac and iPhone fix for playing videos
-- **2.5.0**: videos with sound (MiniMax-H3), choose another OpenAI-compatible endpoint, API-key link with the read_user scope
-- **2.4.0**: thinking trace, configurable reply timeout, paste images
-- **2.3.0**: attach images from files; version shown in Settings
-- **2.2.1**: version in step with the Mac and iPhone fix for the Decide window
-- **2.2.0**: write and save your own decisions; update notice
-- **2.1.0**: knowledge bases, Drama 3 speech with voice cloning, Clef decisions
-- **2.0.0**: first native Android app: chat, web search, PDFs and OCR, photos, image creation and editing
+See the [Android guide](CLAUDE.md) for change-specific checks and the [shared guide](../shared/CLAUDE.md) for generated decision examples and built-in skills.

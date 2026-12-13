@@ -43,14 +43,27 @@ The personalized greeting uses `user.name` from the generator's `GET /api/v1/use
 A failed refresh preserves a known name. Switching key or endpoint clears it. Apple retries a missing name as
 the app becomes active.
 
+## Interactive CLI history on Mac
+
+When it finds the native Mac executable, [bla](../../cli/src/app_chats.rs) passes user and assistant
+text from interactive sessions to `Blablador --chats put` over stdin. Tool calls and automated jobs
+such as audits and `--json` runs stay out of app history. [ChatsCommand](../../Blablador/Blablador/ChatStore.swift)
+matches `cliSession` or an existing app chat ID, preserves unchanged messages and writes through the app's
+encrypted conversation library. This ID serves a different purpose from `blaSession` in a proof chat.
+
+`bla sessions` can also list app conversations. [The picker](../../cli/src/picker.rs) supports searching
+them with `bla -r`. `bla -r app:<id>` imports the conversation into a CLI session in the current folder
+and links subsequent turns back to that chat. For isolated tests set `BLABLADOR_APP` to an existing
+test executable. A missing file falls back to normal discovery.
+
 ## Memory and search
 
 The [CLI memory plugin](../../cli/src/plugins/memory.rs) first looks for the native app on Mac. When found, it
 calls `Blablador --memory` to list, add, update, remove or forget facts.
 [MemoryCommand](../../Blablador/Blablador/Memory.swift) runs in the app process that can read the encryption
 key. Otherwise the CLI reads the Rust desktop store's encrypted `memories.json`, including on a Mac without
-the native app. The CLI snapshots facts for the session prompt. Shared memory does not imply shared chat
-history or settings. A new `BLA_HOME` alone does **not** isolate this shared data.
+the native app. The CLI snapshots facts for the session prompt. A new `BLA_HOME` alone does **not**
+isolate the shared memory or Mac chat bridge.
 
 For Apple conversations there are three separate retrieval paths.
 

@@ -52,7 +52,7 @@ The Rust desktop can run commands in a chosen folder using its [own tool loop](.
 
 | Launch path | Executable selection |
 | --- | --- |
-| Native Mac GUI | [SecurityAudit.executable](../../Blablador/Blablador/SecurityAudit.swift) uses the bundle's `Contents/Resources/bla`, also used by proof chats. |
+| Native Mac GUI | [SecurityAudit.executable](../../Blablador/Blablador/SecurityAudit.swift) uses the bundle's `Contents/Resources/bla`, also used for proofs and Telegram setup. |
 | Terminal | The shell resolves `bla` on `PATH`. [Mac Settings](../../Blablador/Blablador/Bla.swift) can link the bundled executable into a writable install directory. Homebrew also links it. |
 | Rust desktop | [find_bla](../../desktop/src/audit.rs) tries the executable directory, then `../Resources`, `PATH`, user install locations and common Mac paths. Release archives carry both binaries. |
 
@@ -64,7 +64,7 @@ script reuses unchanged signed bytes so a no-op rebuild does not invalidate the 
 Without Cargo the [bundled script](../../Blablador/Blablador/bla) calls
 [Launcher](../../Blablador/Blablador/BlabladorApp.swift) with `--cli`. This runs
 [BlaCommand](../../Blablador/Blablador/Bla.swift), a Swift chat fallback with a smaller interface. It cannot
-provide Rust audit or proof events. A fresh terminal build does not replace a copy inside an existing app.
+provide Rust audit, proof or Telegram setup events. A fresh terminal build does not replace a copy inside an existing app.
 
 ## When a GUI starts bla
 
@@ -100,8 +100,28 @@ sequenceDiagram
   UI. The Mac stores model output in the thinking trace and records the outcome as a chat even after the sheet
   closes. A final `done` event can carry `fix_prompt` alongside the report. Keep the report, SARIF and
   `fix-prompt.md` compatible with the [CLI guide](../../cli/README.md#security-audits).
-- **Memory travels the other way.** The CLI can call `Blablador --memory` on macOS. This is a separate storage
-  interface. See [memory ownership](storage.md#memory-and-search).
+
+### Telegram setup
+
+The Mac [TelegramSection](../../Blablador/Blablador/TelegramSetup.swift) and
+[desktop panel](../../desktop/src/telegram.rs) run `bla telegram` with `--json` and a subcommand
+(`detect`, `setup`, `off` or `give-back`). They supply the API key and endpoint in the environment. A new
+BotFather token goes in `BLA_TELEGRAM_NEW_TOKEN`, never on the command line. Render the `pair` event's
+`t.me/<bot>?start=<code>` link as a QR code while the process waits for the owner to press Start.
+On iOS and [Android](../../android/app/src/main/java/de/fz_juelich/blablador/ui/TelegramScreen.kt),
+the app explains computer setup and opens the bot.
+
+[CLI setup](../../cli/src/telegram_setup.rs) stores the bot and allow list in `~/.bla/telegram.json`.
+It installs `bla serve --telegram` at login through launchd on Mac (`de.fz-juelich.blablador.telegram`),
+a systemd user unit on Linux (`bla-telegram`) or a Windows Startup script. Taking over a Hermes bot
+marks its Telegram settings in `~/.hermes/.env` and restarts the gateway so only one poller runs.
+`give-back` restores those settings. The [serving process](../../cli/src/telegram.rs) handles messages
+and approvals separately from the setup UI.
+
+### Mac storage commands
+
+The CLI can also start the native Mac app through `Blablador --memory` or `Blablador --chats`.
+See [history exchange](storage.md#interactive-cli-history-on-mac) and [memory ownership](storage.md#memory-and-search).
 
 ### Compatibility checks
 

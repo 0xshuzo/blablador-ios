@@ -36,7 +36,7 @@ Blablador API. Ordered from least to most work. Each step ships in both apps.
   (`Tasks.swift`: `ScheduledTask`, `TaskScheduler`, encrypted `tasks.json`, Settings → Scheduled tasks).
 - Runs produce a chat and a notification. iOS gives no exact background times, so the app runs due tasks while it is
   open (a 30 s timer, and when it comes to the front, for anything missed) and a local notification fires at each time
-  as a reminder to open the app. Android: WorkManager.
+  as a reminder to open the app. Android uses an [inexact alarm](android/app/src/main/java/de/fz_juelich/blablador/data/Tasks.kt) to prompt the user to open the app.
 - `schedule_task` tool so the assistant can create tasks from chat.
 
 ## 5. Automation: browser (not started)
