@@ -1,0 +1,22 @@
+# Shared definitions and product assets
+
+[blablador-models](src/lib.rs) is a path dependency of [bla](../cli/Cargo.toml),
+[desktop](../desktop/Cargo.toml) and [Xbox](../xbox/Cargo.toml). Check which exports each caller uses. Run
+`cargo test` here and the affected clients' tests. `make test-all` omits this crate's own tests.
+
+- Keep model aliases, `kind`, `is_chat_capable`, image choices and helper selection aligned with Swift and
+  Kotlin. Specialized job models must stay out of the chat picker. Check [audit::ROSTER](src/audit.rs) when
+  the served catalog changes. Keep family identities consistent across routes. See
+  [model and command rules](../.claude/rules/cross-platform.md).
+- [handoff.rs](src/handoff.rs) defines token request and response data. CLI and desktop use different HTTP
+  clients. [shell.rs](src/shell.rs) is consumed by both permission paths. [molecular.rs](src/molecular.rs)
+  supplies desktop job types and checks.
+- [skills/](skills) contains **user-facing** skills. Preserve `skills-assets/skills` as a link to `../skills`
+  for Android. Register each built-in in [CLI BUILT_IN](../cli/src/plugins/skills.rs) and mirror the Markdown
+  in [Swift BuiltInSkills](../Blablador/Blablador/Skills.swift). Run
+  [BuiltInSkillsTests](../Tests/BlabladorTests/BuiltInSkillsTests.swift). Never reseed a user's deleted or
+  edited skill. Repository workflows live in [the contributor directory](../.claude/skills).
+- For Clef presets, run `node scripts/generate-decision-examples.js ../decision-model-frontend/static/app.js`
+  from the repository root with the sibling frontend available. Review both generated outputs together,
+  [Swift](../Blablador/Blablador/DecisionExamples.swift) and
+  [Android](../android/app/src/main/assets/decision-examples.json). Do not hand-edit them.

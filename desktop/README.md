@@ -1,51 +1,70 @@
-# Blablador for Windows, Linux and Raspberry Pi
+# Blablador desktop
 
-A native desktop client written in Rust (egui), sharing the version number and release with the iOS/Mac and Android apps.
+The Rust app runs on Windows, Linux, Raspberry Pi (64-bit) and macOS. It uses egui. For the SwiftUI app on
+Mac, see the [Apple client](../README.md#apple-app-features).
 
-Features: streaming chat with model and thinking-effort choice, encrypted chat history (AES-GCM, key in the
-system keyring or a private file when there is none), web search and page reading, long-term memory, search of
-earlier chats, shell commands in a chosen folder after approval, attached PDFs and text files, and knowledge bases
-(embeddings and rerank on Blablador), and 3D room: photos mapped into a floor plan and a point cloud by `alias-visual-geometry` (`src/mapper.rs`). Security audit (side panel): asks for a folder, then runs `bla audit <folder> --json` — several models hunt for vulnerabilities and two other model families must confirm each finding — showing each step live, with Stop and Resume; the report lands in the history as its own chat (`src/audit.rs`). It needs `bla`, which every desktop archive and the Windows installer put next to the app (it is also found in the Mac app or on the PATH).
+[Architecture](../docs/architecture/README.md) · [Contributing](../CONTRIBUTING.md) ·
+[Release history](../docs/history.md)
 
-Proofs (`/proof STATEMENT`, or the side panel's "Prove a theorem…"): the same bla proves it in Lean 4 with Mathlib (`bla --json --mode accept-edits "/proof …"` in `~/.bla/proof/work`, `src/proof.rs`). Its answer streams into a chat of its own, the Lean checks and tool calls go into the reply's thinking section, and the chat keeps bla's session, so every later message in it (confirming the statement, "continue", `/proof paper SLUG`) goes to the same session (`bla -r`); Stop ends it. Lean and Mathlib are installed only when you type `/proof setup` (`/proof setup paper` adds tectonic for the paper's PDF).
+## Installation
 
-Telegram (Settings → Telegram, or `/telegram`): bla answering in a Telegram chat, set up without a terminal (`src/telegram.rs`). The app runs `bla telegram detect|setup|off|give-back --json` in the background with its key and endpoint: take over Hermes' bot, or make a new one with BotFather (the token goes to bla in `BLA_TELEGRAM_NEW_TOKEN`, never on its command line), then scan the pairing link's QR code (`qrcode`) or open it in Telegram; a bot that is set up shows running/stopped, Turn off and, when it was Hermes', Give back to Hermes.
+Choose the build for your machine from the
+[latest release](https://github.com/surak/blablador-ios/releases/latest). Archives include the matching `bla`
+executable. Keep it alongside the app for proofs, audits and Telegram setup.
 
-Updates (`src/update.rs`): at launch the app asks GitHub's `releases/latest`; a newer release is a line at the top of the window with the release name's tagline (the name without its leading version, e.g. "Blablador 3.22.0 — Your potato now texts back!") and a Download link.
+| Platform | Download |
+| --- | --- |
+| Windows x86-64 or ARM64 | `Blablador-windows-setup.exe` or `Blablador-windows-arm64-setup.exe` |
+| Linux x86-64 | `Blablador-<version>-linux-x86_64.tar.gz` |
+| Linux ARM64, including Raspberry Pi OS 64-bit | `Blablador-<version>-linux-arm64.tar.gz` |
+| macOS Apple silicon | `Blablador-<version>-macos-arm64-desktop.tar.gz` |
 
-A new chat greets you by name with one of the potato greetings the other apps use (the name is the Blablador Token Generator's for your key, `Api::user_name`, kept in the settings; it is also the author of proof papers), then shows six ideas of what to ask, picked at random with the featured ones (talking, a Lean proof) always among them; "More ideas" shows them all (`src/ideas.rs`). An idea sends its question, fills the message box, or opens the side-panel feature it is about.
+With the Mac Homebrew cask, `blablador-rust-gui` launches this interface. The regular Blablador app launches SwiftUI.
 
-Proteins (`src/proteins.rs`): the five molecular models — ESMFold2, BioEmu2, RFdiffusion3, BindCraft and
-Proteina-Complexa. They are job APIs, not chat models: a submitted job is kept here (encrypted, like everything
-else) because the service has no job list of its own, is polled while the app is open, and its result archive is
-downloaded as soon as it finishes, since results are deleted upstream after 48 hours. There is no progress
-percentage and no ETA — the service publishes neither. Every downloaded structure is measured before it is
-shown: a job can finish, report success and hand back a backbone that no chemistry allows. The protocol, the
-five forms and that check live in the shared crate (`../shared`, `blablador-models`), which also says which
-models can chat, so `bla` and the app always agree.
+At launch the app [checks for updates](src/update.rs) on GitHub. A banner shows the new version, the
+release title's tagline and a **Download** link.
 
-    cargo run --release     # build and start
-    cargo test
+## Using the app
 
-Linux needs `libxkbcommon`, GTK 3 (file dialogs) and D-Bus (Secret Service). `BLABLADOR_API_KEY` overrides the
-saved key; `BLABLADOR_DATA_DIR` moves the data folder; `BLABLADOR_NO_KEYRING=1` keeps secrets in files.
+- **Chat.** Choose a model and thinking effort, attach PDFs or text, search the web and earlier chats, and
+  select knowledge bases. The welcome screen offers six ideas and a **More ideas** list. Type `/` to see
+  commands.
+- **Side questions.** Use `/btw <question>` to ask about the chat up to the point where a long reply started.
+  The answer appears above the composer. For a regular chat, it is saved separately with the original context.
+- **Pictures, sound and video.** `/image`, `/speech` and `/video` set a mode until `/text` or a chat change.
+  Attach a picture to edit it or use it as the first frame of a video. Regenerate repeats the operation. Video
+  opens in the system player from a temporary decrypted copy.
+- **Voice.** Dictate transcribes with Whisper. Read aloud uses Drama 3. `/talk` listens for conversational
+  turns and speaks the answer. Echo filtering helps distinguish interruptions from playback.
+- **Telegram.** Open **Settings → Telegram** or type `/telegram`. Choose a bot from BotFather or take over
+  a Hermes bot. Scan the pairing QR code or open the link in Telegram and press **Start**. The panel shows
+  whether the service is running. Use **Turn off** to remove the service or **Give back to Hermes** to
+  restore the previous bot. See [how setup communicates with bla](../docs/architecture/agent-engine.md#telegram-setup).
+- **Working in a folder.** The app can run shell commands subject to the selected approval mode. Use the
+  [CLI](../cli/README.md) for the full coding agent.
+- **Audits and proofs.** Choose **Security audit** in the side panel or type `/audit`. The report goes into
+  chat history. `/proof STATEMENT` opens a chat backed by a resumable `bla` session. Lean and Mathlib install
+  only on `/proof setup`. See [process integration](../docs/architecture/agent-engine.md).
+- **3D room and proteins.** Room mapping builds a floor plan and point cloud from photos. The app tracks
+  molecular jobs while open, stores results locally and shows queue order without promising a finish time.
+  Remote results expire after 48 hours.
 
-Releases: `.github/workflows/desktop.yml` builds `Blablador-<version>-windows-x86_64.zip`, `Blablador-<version>-linux-arm64.tar.gz` (Raspberry Pi OS 64-bit), `Blablador-<version>-macos-arm64-desktop.tar.gz` and
-`Blablador-<version>-linux-x86_64.tar.gz` when a release is published and adds them to `SHA256SUMS.txt`.
-Bump `version` in `Cargo.toml` with the other apps.
+Desktop does not currently offer the Apple app's scanned-PDF OCR, voice cloning, agent file tools, MCP, skills
+or scheduled tasks.
 
-`/btw <question>` asks something aside while a long reply is being written: it is answered in a card above the
-composer (`src/aside.rs`), reading the chat up to where that reply started, and the reply is told to carry on. The
-answer is kept as a chat of its own, with the chat it came from as context.
+## Building
 
-Pictures, sound and video (`src/media.rs`, `src/audio.rs`): reply modes above the message box (Text, Image, Video,
-Speech; also `/text`, `/image [ask]`, `/video [ask]`, `/speech [text]`) that stay on until ended or the chat changes.
-Image draws with alias-flux2, or edits an attached picture with alias-image; Video is alias-video (`videos/sync`, an
-attached picture as first frame), played in the system's player from a decrypted temporary copy; Speech is Drama 3.
-The chat model also gets `generate_image` on Blablador. Every file is kept encrypted in `media/` with the chat, has
-Save…, and Regenerate makes it again the same way. 🎤 Dictate records with cpal and writes Whisper's text into the
-box; 🔊 Read aloud says a reply with Drama 3; 🗣 Talk (`/talk`) listens continuously, sends each turn after a pause
-and says the answer (the microphone is ignored while it speaks, there is no echo cancellation). Linux needs ALSA
-(`libasound2-dev`) to build.
+From `desktop/` with stable Rust and Cargo, run the following.
 
-Not yet ported: OCR of scanned PDFs, voice cloning, agent file tools, MCP, skills, scheduled tasks.
+```sh
+cargo test
+cargo run --release
+```
+
+Linux needs libxkbcommon, GTK 3 for file dialogs, D-Bus for the secret service, ALSA headers and pkg-config.
+See [the Linux CI job](../.github/workflows/pr-tests.yml) for package names and
+[local integration builds](../CONTRIBUTING.md#rust-builds) to test with a freshly built CLI.
+
+`BLABLADOR_API_KEY` overrides the saved key. `BLABLADOR_DATA_DIR` changes the data directory.
+`BLABLADOR_NO_KEYRING=1` keeps secrets in private files. See
+[storage and memory](../docs/architecture/storage.md) and the [desktop contributor guide](CLAUDE.md).

@@ -1,0 +1,59 @@
+# Release checklist
+
+[Contributor builds](../../CONTRIBUTING.md) · [Published releases](https://github.com/surak/blablador-ios/releases)
+
+This is the maintainer's release path. The PR test workflow runs separately.
+
+## Coordinate versions
+
+1. Keep `MARKETING_VERSION` in the [Xcode project](../../Blablador/Blablador.xcodeproj/project.pbxproj),
+   `versionName` in [Gradle](../../android/app/build.gradle.kts) and `version` in the
+   [desktop](../../desktop/Cargo.toml) and [CLI](../../cli/Cargo.toml) manifests aligned. Increment
+   `CURRENT_PROJECT_VERSION` and `versionCode`. Check the lockfiles and user-facing release notes.
+2. Check release inputs for the exact tag `v<version>`. The [Xbox workflow](../../.github/workflows/xbox.yml)
+   reads its own [manifest](../../xbox/Cargo.toml) and offsets the Store package patch by 1,000 to distinguish
+   desktop submissions. Its combined submission also looks for a Windows upload with the same base version, so
+   compare both manifests before that step.
+3. Verify both Mac architectures and the matching Rust targets. [embed-cli.sh](../../scripts/embed-cli.sh) can
+   warn and skip an unavailable architecture. Confirm the app and bundled executables have the intended slices
+   and signing identity.
+
+## Release title and update banners
+
+Use the tag `v<version>` and title `<version> — <four or five cheerful words about what's new>`.
+For example, `3.22.0 — Your potato now texts back!`. Apple, Android and Rust desktop extract the
+tagline from the release name for their banners. Check [Swift](../../Tests/BlabladorTests/TaglineTests.swift),
+[Android](../../android/app/src/test/java/de/fz_juelich/blablador/UpdateTaglineTest.kt) and
+[desktop](../../desktop/src/update.rs) for handling of missing titles and version prefixes.
+
+## Build and publish
+
+- The [Makefile](../../Makefile) runs `make release` for the Mac DMG, Mac zip and Android APK under `dist/`.
+  `make mac` builds the universal Mac app. `make dmg` and `make zip` use the release app under `build/dd`.
+  [make-dmg.sh](../../scripts/make-dmg.sh) draws the background and uses dmgbuild, with a temporary virtual
+  environment if necessary.
+- The release build verifies the app signature. Preserve the exact names `Blablador-<version>-macOS.dmg`,
+  `Blablador-<version>-macOS.zip`, `Blablador-<version>-android.apk` and `SHA256SUMS.txt`. The Makefile prints
+  checksums. Ensure the manifest contains the matching entries before publishing. The Android release build
+  currently uses the Gradle debug signing configuration.
+- Publish a new version for changed bytes. The local overwrite guard helps protect existing installers.
+  [AppUpdater](../../Blablador/Blablador/AppUpdater.swift) verifies the Mac zip by exact asset name and
+  checksum line, bundle ID, newer version and matching Apple developer team. On iOS the app links to the
+  release.
+
+## Distribution after publication
+
+- [Desktop](../../.github/workflows/desktop.yml) packages the Rust app and matching `bla` together for Windows
+  and Linux x86-64/ARM64 and macOS ARM64. It also builds standalone CLI assets, including macOS x86-64, and
+  updates the checksum manifest. Check both CLI archives and the bare `bla-<version>-<platform>` executables
+  used by [bla update](../../cli/src/update.rs).
+- Windows ARM64 uses the `windows-11-arm` runner. [Inno Setup](../../desktop/windows/blablador.iss) receives
+  architecture and suffix definitions. Keep `Blablador-windows-setup.exe` and
+  `Blablador-windows-arm64-setup.exe` aligned with [app.ps1](../app.ps1), [install.ps1](../install.ps1) and
+  the updater. The workflow also produces a Store upload.
+- The [apt workflow](../../.github/workflows/apt.yml) packages existing Linux builds after Desktop completes.
+  The Xbox workflow builds a separate UWP package.
+- Update [Casks/blablador.rb](https://github.com/surak/homebrew-tap/blob/main/Casks/blablador.rb) in
+  `surak/homebrew-tap` with the version and the **Mac zip's** SHA-256 from the final manifest. With
+  `auto_updates true` the installed app can already be current when Homebrew checks it. Check the published
+  asset and receipt separately.
