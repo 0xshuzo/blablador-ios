@@ -194,7 +194,11 @@ impl Store {
 }
 
 /// The Mac app's binary: the one bla came in, or the one in Applications.
-fn mac_app() -> Option<PathBuf> {
+pub fn mac_app() -> Option<PathBuf> {
+    // A build of the app to try out, instead of the installed one.
+    if let Some(app) = std::env::var_os("BLABLADOR_APP").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(app);
+    }
     let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let bundled = me.and_then(|p| Some(p.parent()?.parent()?.join("MacOS").join("Blablador")));
     let home = crate::util::home().join("Applications/Blablador.app/Contents/MacOS/Blablador");
@@ -261,6 +265,32 @@ pub fn apply(store: &Store, operations: &[Value]) -> Result<String, String> {
         }
     }
     Ok(format!("Saved in the shared memory: {}. The Blablador apps see it now; it enters bla's prompt in the next session.", done.join("; ")))
+}
+
+/// search_chats: earlier conversations, bla's and the Blablador app's, by what was said in them.
+struct SearchChats;
+
+impl Tool for SearchChats {
+    fn name(&self) -> &str {
+        "search_chats"
+    }
+    fn description(&self) -> &str {
+        "Search earlier conversations, bla sessions and the Blablador app's chats, by what was said in them, when the \
+         user refers to something discussed before (\"the session about fixing history\"). Returns ids, dates, folders, \
+         titles and an excerpt."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {"query": {"type": "string", "description": "Words that were said in it"}}, "required": ["query"]})
+    }
+    fn kind(&self, _args: &Value) -> Kind {
+        Kind::Read
+    }
+    fn summary(&self, args: &Value) -> String {
+        args["query"].as_str().unwrap_or_default().to_string()
+    }
+    fn run(&self, args: &Value, _ctx: &ToolCtx) -> ToolOutput {
+        ToolOutput::ok(crate::picker::found_text(args["query"].as_str().unwrap_or_default()))
+    }
 }
 
 struct MemoryTool {
@@ -371,7 +401,7 @@ impl Plugin for Memory {
         "the long-term memory shared with the Blablador apps, frozen into each session's prompt"
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![Arc::new(MemoryTool { store: self.store.clone() })]
+        vec![Arc::new(MemoryTool { store: self.store.clone() }), Arc::new(SearchChats)]
     }
     fn commands(&self) -> Vec<CommandSpec> {
         vec![CommandSpec { name: "memory".into(), help: "show what Blablador remembers; /memory forget all deletes it all".into() }]

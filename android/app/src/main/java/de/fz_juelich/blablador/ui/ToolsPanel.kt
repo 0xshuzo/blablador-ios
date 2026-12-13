@@ -65,7 +65,7 @@ import androidx.compose.ui.unit.dp
 import de.fz_juelich.blablador.ChatViewModel
 
 /** Things picked in the panel that open a picker or a page. */
-enum class PanelAction { CloneVoice, Talk, Voices, Camera, Photos, Files, Paste, ScanText, Decide, RoomMapper, Proteins, Knowledge, NewKnowledge, Mcp, Skills, Tasks, Permissions }
+enum class PanelAction { CloneVoice, Talk, Voices, Camera, Photos, Files, Paste, ScanText, Decide, RoomMapper, Proteins, Knowledge, NewKnowledge, Mcp, Skills, Tasks, Permissions, Telegram }
 
 /**
  * What the + button opens: attach, the kind of reply, tools, knowledge, connected services and more, each with its

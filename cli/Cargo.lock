@@ -238,7 +238,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bla"
-version = "3.21.10"
+version = "3.22.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -249,6 +249,7 @@ dependencies = [
  "ignore",
  "keyring",
  "pulldown-cmark",
+ "qrcode",
  "rand",
  "ratatui",
  "regex",
@@ -1972,6 +1973,12 @@ dependencies = [
  "memchr",
  "unicase",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quote"

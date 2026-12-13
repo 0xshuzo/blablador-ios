@@ -121,6 +121,9 @@ struct Conversation: Identifiable, Codable, Equatable {
     var context: [ChatMessage]?
     /// The bla session answering this chat (`/proof` on the Mac): its later messages go to `bla -r` instead of a model.
     var blaSession: String?
+    /// The bla session this chat is, when it was had in the terminal (`Blablador --chats put`): the command line and the
+    /// app share one history.
+    var cliSession: String?
 
     /// Chats that go when the app is closed.
     var isEphemeral: Bool { ephemeral == true }

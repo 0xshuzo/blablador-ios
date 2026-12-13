@@ -9,6 +9,10 @@ earlier chats, shell commands in a chosen folder after approval, attached PDFs a
 
 Proofs (`/proof STATEMENT`, or the side panel's "Prove a theorem…"): the same bla proves it in Lean 4 with Mathlib (`bla --json --mode accept-edits "/proof …"` in `~/.bla/proof/work`, `src/proof.rs`). Its answer streams into a chat of its own, the Lean checks and tool calls go into the reply's thinking section, and the chat keeps bla's session, so every later message in it (confirming the statement, "continue", `/proof paper SLUG`) goes to the same session (`bla -r`); Stop ends it. Lean and Mathlib are installed only when you type `/proof setup` (`/proof setup paper` adds tectonic for the paper's PDF).
 
+Telegram (Settings → Telegram, or `/telegram`): bla answering in a Telegram chat, set up without a terminal (`src/telegram.rs`). The app runs `bla telegram detect|setup|off|give-back --json` in the background with its key and endpoint: take over Hermes' bot, or make a new one with BotFather (the token goes to bla in `BLA_TELEGRAM_NEW_TOKEN`, never on its command line), then scan the pairing link's QR code (`qrcode`) or open it in Telegram; a bot that is set up shows running/stopped, Turn off and, when it was Hermes', Give back to Hermes.
+
+Updates (`src/update.rs`): at launch the app asks GitHub's `releases/latest`; a newer release is a line at the top of the window with the release name's tagline (the name without its leading version, e.g. "Blablador 3.22.0 — Your potato now texts back!") and a Download link.
+
 A new chat greets you by name with one of the potato greetings the other apps use (the name is the Blablador Token Generator's for your key, `Api::user_name`, kept in the settings; it is also the author of proof papers), then shows six ideas of what to ask, picked at random with the featured ones (talking, a Lean proof) always among them; "More ideas" shows them all (`src/ideas.rs`). An idea sends its question, fills the message box, or opens the side-panel feature it is about.
 
 Proteins (`src/proteins.rs`): the five molecular models — ESMFold2, BioEmu2, RFdiffusion3, BindCraft and

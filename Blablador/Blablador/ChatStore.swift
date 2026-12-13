@@ -40,18 +40,58 @@ final class ConversationLibrary: ObservableObject {
 
     @Published var conversations: [Conversation] = []
 
-    private static var storageURL: URL {
+    nonisolated private static var storageURL: URL {
         let directory = AppFolder.url
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appendingPathComponent("conversations.json")
     }
 
+    /// Each chat's `updatedAt` as it was last read from or written to the file: a chat whose date there differs was
+    /// written by someone else (bla, through `Blablador --chats put`) and is taken in; one deleted here stays deleted.
+    private var knownOnDisk: [UUID: Date] = [:]
+    private var fileDate: Date?
+    private var watcher: Timer?
+
     private init() {
         EncryptedStorage.removeDecryptedCopies()
         Task.detached(priority: .utility) { EncryptedStorage.encryptOldFiles() }
-        if let data = EncryptedStorage.read(Self.storageURL),
-           let saved = try? JSONDecoder().decode([Conversation].self, from: data) {
+        if let saved = Self.readFile() {
             conversations = saved.map(Self.markingInterrupted)
+            knownOnDisk = Dictionary(saved.map { ($0.id, $0.updatedAt) }, uniquingKeysWith: { a, _ in a })
+        }
+        fileDate = Self.modificationDate()
+        // Chats bla writes while the app is open appear within a few seconds.
+        watcher = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
+            Task { @MainActor in ConversationLibrary.shared.mergeIfChanged() }
+        }
+    }
+
+    nonisolated static func readFile() -> [Conversation]? {
+        guard let data = EncryptedStorage.read(storageURL) else { return nil }
+        return try? JSONDecoder().decode([Conversation].self, from: data)
+    }
+
+    nonisolated private static func modificationDate() -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: storageURL.path))?[.modificationDate] as? Date
+    }
+
+    func mergeIfChanged() {
+        let date = Self.modificationDate()
+        guard date != fileDate else { return }
+        fileDate = date
+        mergeFromDisk()
+    }
+
+    /// Takes in chats another program wrote to the file since it was last read or written here.
+    private func mergeFromDisk() {
+        guard let saved = Self.readFile() else { return }
+        for conversation in saved where knownOnDisk[conversation.id] != conversation.updatedAt {
+            knownOnDisk[conversation.id] = conversation.updatedAt
+            if let index = conversations.firstIndex(where: { $0.id == conversation.id }) {
+                if conversations[index].updatedAt < conversation.updatedAt { conversations[index] = conversation }
+            } else {
+                conversations.insert(conversation, at: 0)
+            }
         }
     }
 
@@ -76,13 +116,99 @@ final class ConversationLibrary: ObservableObject {
     }
 
     func persist() {
-        guard let data = try? JSONEncoder().encode(Self.stored(conversations)) else { return }
+        // What bla wrote since we last looked is kept, not overwritten.
+        mergeFromDisk()
+        let stored = Self.stored(conversations)
+        guard let data = try? JSONEncoder().encode(stored) else { return }
         EncryptedStorage.write(data, to: Self.storageURL)
+        knownOnDisk = Dictionary(stored.map { ($0.id, $0.updatedAt) }, uniquingKeysWith: { a, _ in a })
+        fileDate = Self.modificationDate()
+    }
+
+    nonisolated static func writeFile(_ conversations: [Conversation]) -> Bool {
+        guard let data = try? JSONEncoder().encode(stored(conversations)) else { return false }
+        EncryptedStorage.write(data, to: storageURL)
+        return true
     }
 
     /// What goes into the file: everything but the disappearing chats, which are never written down.
     nonisolated static func stored(_ conversations: [Conversation]) -> [Conversation] {
         conversations.filter { !$0.isEphemeral }
+    }
+}
+
+/// `Blablador --chats …`: how bla shares the app's chat history, since only the app can open its key in the Keychain.
+/// `put` reads a chat as JSON on stdin (`cliSession`, `title`, `model`, `cwd`, `messages` of `role`/`content`) and adds
+/// or updates it; `list` and `get ID` give bla the app's chats to resume.
+enum ChatsCommand {
+    struct Incoming: Decodable {
+        struct Message: Decodable { let role: String; let content: String }
+        let cliSession: String
+        let title: String?
+        let model: String?
+        let cwd: String?
+        let id: String?
+        let messages: [Message]
+    }
+
+    static func run(_ arguments: [String]) -> Int32 {
+        func output(_ value: Any) {
+            guard let data = try? JSONSerialization.data(withJSONObject: value), let text = String(data: data, encoding: .utf8) else { return }
+            FileHandle.standardOutput.write(Data((text + "\n").utf8))
+        }
+        func fail(_ text: String) -> Int32 {
+            FileHandle.standardError.write(Data((text + "\n").utf8))
+            return 1
+        }
+        var all = ConversationLibrary.readFile() ?? []
+        switch (arguments.first, arguments.count) {
+        case ("put", 1):
+            let input = FileHandle.standardInput.readDataToEndOfFile()
+            guard let chat = try? JSONDecoder().decode(Incoming.self, from: input) else { return fail("Expected a chat as JSON on stdin.") }
+            let messages = chat.messages.compactMap { m -> ChatMessage? in
+                guard let role = ChatRole(rawValue: m.role), role == .user || role == .assistant,
+                      !m.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return ChatMessage(role: role, content: m.content)
+            }
+            guard !messages.isEmpty else { return fail("The chat has no messages.") }
+            let index = all.firstIndex { $0.cliSession == chat.cliSession } ?? chat.id.flatMap(UUID.init).flatMap { id in all.firstIndex { $0.id == id } }
+            var conversation = index.map { all[$0] } ?? Conversation(title: "", model: chat.model ?? "")
+            // The messages it already had keep their ids and dates (and whatever the app added to them).
+            conversation.messages = messages.enumerated().map { offset, message in
+                if offset < conversation.messages.count, conversation.messages[offset].role == message.role,
+                   conversation.messages[offset].content == message.content { return conversation.messages[offset] }
+                return message
+            }
+            conversation.cliSession = chat.cliSession
+            if conversation.title.isEmpty { conversation.title = chat.title ?? "bla" }
+            if let model = chat.model, !model.isEmpty { conversation.model = model }
+            if let cwd = chat.cwd, conversation.workspace == nil { conversation.workspace = cwd }
+            conversation.updatedAt = Date()
+            if let index { all.remove(at: index) }
+            all.insert(conversation, at: 0)
+            guard ConversationLibrary.writeFile(all) else { return fail("Couldn't save the chat.") }
+            output(["id": conversation.id.uuidString])
+        case ("list", 1), ("list", 2):
+            // `list full` adds what was said (up to 40,000 characters), for bla's search.
+            let full = arguments.count == 2 && arguments[1] == "full"
+            output(all.filter { !$0.isEphemeral }.prefix(400).map { c -> [String: Any] in
+                var item: [String: Any] = ["id": c.id.uuidString, "title": c.title, "updated": c.updatedAt.timeIntervalSince1970,
+                                           "messages": c.messages.count, "cli": c.cliSession ?? ""]
+                if full {
+                    item["text"] = String(c.messages.filter { $0.role != .system }.map(\.content).joined(separator: "\n").prefix(40_000))
+                }
+                return item
+            })
+        case ("get", 2):
+            guard let chat = all.first(where: { $0.id.uuidString == arguments[1].uppercased() }) else { return fail("No such chat.") }
+            output(["id": chat.id.uuidString, "title": chat.title, "model": chat.model, "cli": chat.cliSession ?? "",
+                    "messages": chat.messages.filter { ($0.role == .user || $0.role == .assistant) && !$0.isError }
+                        .map { ["role": $0.role.rawValue, "content": $0.content] }])
+        default:
+            FileHandle.standardError.write(Data("Usage: Blablador --chats put < chat.json | list [full] | get ID\n".utf8))
+            return 2
+        }
+        return 0
     }
 }
 

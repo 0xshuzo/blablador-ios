@@ -1,6 +1,6 @@
 [package]
 name = "blablador"
-version = "3.21.10"
+version = "3.22.0"
 edition = "2021"
 description = "Blablador chat client for Windows and Linux"
 license = "MIT"
@@ -31,6 +31,8 @@ arboard = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 # The microphone and the loudspeaker (WASAPI, ALSA, CoreAudio), and Drama 3's MP3s.
 cpal = "0.15"
+# The Telegram pairing link as a QR code.
+qrcode = { version = "0.14", default-features = false }
 symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
 
 [profile.release]

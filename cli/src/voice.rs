@@ -3,13 +3,19 @@
 //!
 //! The same shape as the apps' `VoiceConversation`: one thread listens and decides where a turn
 //! ends from loudness alone, another speaks the reply sentence by sentence while it still streams.
-//! The terminal has no echo cancellation, so the microphone hears the loudspeaker: a turn that
-//! arrives less than `AFTER_SPEAKING` after we stopped, or whose words are mostly words we just
-//! said, is our own voice coming back and is dropped. Interrupting on purpose takes a stop word, or
-//! three words we did not say that are also most of what was heard, which is why even barge-in goes
-//! through Whisper first. Whisper never writes our voice back word for word after it has come through
-//! the room, so "three new words" alone let a long echoed sentence cut its own answer off and be sent
-//! as the next question; a turn counts as heard while speaking if bla spoke at any moment of it.
+//! The terminal has no echo cancellation, so the microphone hears the loudspeaker, and Whisper
+//! writes our own voice back a little wrong every time, in whatever language it guesses: any rule
+//! about "new words" let bla answer itself. So while bla speaks (and `AFTER_SPEAKING` after), a
+//! turn is only listened to for a stop word, in any language (`is_stop`); everything else heard
+//! then is the loudspeaker. A stop word at any moment stops the answer and the voice, like Esc.
+//!
+//! One language for the conversation: the one given to /voice, else the one Whisper hears in the
+//! first turn. Later turns are written down in it; a long turn clearly in another language switches
+//! (the user changed language), a short one is the room and is written down again in ours. The
+//! answer is read in that language by the computer's own voice (`say` on the Mac, espeak-ng on
+//! Linux, System.Speech on Windows), which starts at once and never changes accent between
+//! sentences; `/voice drama` uses Drama 3 instead, with the first sentence it says as the reference
+//! for the rest, so its speaker doesn't change either.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde_json::json;
@@ -33,10 +39,10 @@ const PREROLL: Duration = Duration::from_millis(300);
 const AFTER_SPEAKING: Duration = Duration::from_millis(1200);
 /// A turn whose words are at least this share words we just said is the loudspeaker, not a person.
 const ECHO_SHARE: f32 = 0.6;
-/// Words we did not say that it takes to cut the reply off.
-const BARGE_WORDS: usize = 3;
-/// ...and the share of what was heard they must be: the echo under a real interruption is the rest.
-const BARGE_SHARE: f32 = 0.6;
+/// A turn in another language than the conversation's needs this many words to switch it.
+const SWITCH_WORDS: usize = 6;
+/// A stop is a short turn: a stop word inside a long one is a sentence about stopping.
+const STOP_TURN_WORDS: usize = 4;
 /// How much of what we said is kept for the echo test.
 const SPOKEN_MEMORY: usize = 400;
 /// One frame of sound for the loudness test.
@@ -44,9 +50,22 @@ const FRAME: usize = (WHISPER_RATE as usize) / 50;
 /// Never ask Drama 3 for more than this at once.
 const MAX_SPOKEN: usize = 1000;
 
-/// Said alone, these stop the reply and nothing else. The apps' list, in the languages bla is used in.
+/// In a short turn, these stop the reply and nothing else, in the languages people talk to bla in.
 const STOP_WORDS: &[&str] = &[
-    "stop", "halt", "quiet", "shush", "enough", "cancel", "para", "pare", "chega", "basta", "alto", "ruhe", "schluss", "aufhören", "arrête", "stopp",
+    // English
+    "stop", "halt", "quiet", "shush", "enough", "cancel", "silence", "shut",
+    // Portuguese, Spanish, Italian
+    "para", "pare", "parar", "chega", "basta", "cala", "calado", "silêncio", "silencio", "alto", "detente", "callate", "cállate", "fermati", "ferma", "zitto", "smettila",
+    // German, Dutch, Scandinavian, Polish, Turkish
+    "stopp", "ruhe", "schluss", "aufhören", "genug", "hör", "genoeg", "ophouden", "sluta", "nok", "przestań", "dość", "dur", "yeter", "sus",
+    // French
+    "arrête", "arrete", "arrêtez", "assez", "tais", "silence",
+    // Russian, Ukrainian
+    "стоп", "хватит", "стой", "замолчи", "досить",
+    // Hebrew, Arabic
+    "די", "תפסיק", "עצור", "מספיק", "توقف", "كفى",
+    // Korean, Japanese, Chinese
+    "그만", "멈춰", "정지", "그만해", "止めて", "やめて", "ストップ", "停", "停止", "别说了", "够了", "停下",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,6 +114,27 @@ struct Shared {
     silenced: bool,
     /// Voice mode is over.
     stop: bool,
+    /// An answer is streaming in (between its first piece and `end_reply`).
+    streaming: bool,
+    /// Esc: what the user is saying right now (heard or being written down) is thrown away, never sent.
+    discard: bool,
+    /// The conversation's language (ISO 639-1), from /voice or the first turn Whisper heard.
+    language: Option<String>,
+    /// What reads the answer.
+    engine: Engine,
+    /// The local voice picked for `language`, looked up once per language.
+    local_voice: Option<(Option<String>, Option<String>)>,
+    /// Drama 3's first sentence, as the reference for the rest: (WAV as base64, its text).
+    reference: Option<(String, String)>,
+}
+
+/// What reads the answers aloud.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Engine {
+    /// The computer's own voice: immediate, one voice per language.
+    Local,
+    /// Blablador's Drama 3: slower, a voice of its own.
+    Drama,
 }
 
 impl Shared {
@@ -132,6 +172,7 @@ impl Voice {
         endpoint: &str,
         key: String,
         language: Option<String>,
+        engine: Engine,
         voice: Option<String>,
         sink: Sender<Option<String>>,
         cancel: Arc<AtomicBool>,
@@ -156,6 +197,12 @@ impl Voice {
             hush: false,
             silenced: false,
             stop: false,
+            streaming: false,
+            discard: false,
+            language: language.clone().filter(|l| !l.is_empty()),
+            engine,
+            local_voice: None,
+            reference: None,
         }));
         let (sentences, queue) = channel();
         let mut threads = Vec::new();
@@ -165,7 +212,7 @@ impl Voice {
             threads.push(
                 std::thread::Builder::new()
                     .name("bla-listen".into())
-                    .spawn(move || listen(shared, api, language, sink, cancel))
+                    .spawn(move || listen(shared, api, sink, cancel))
                     .map_err(|e| format!("voice: {e}"))?,
             );
         }
@@ -189,8 +236,14 @@ impl Voice {
     /// A piece of the answer as it streams; whole sentences are handed to Drama 3 at once.
     pub fn feed(&mut self, text: &str) {
         {
+            // Once the user stopped this answer (Esc or a stop word), the rest of it stays unsaid.
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            s.silenced = false;
+            s.streaming = true;
+            if s.silenced {
+                drop(s);
+                self.cutter.clear();
+                return;
+            }
         }
         for sentence in self.cutter.feed(text) {
             self.send(sentence);
@@ -199,9 +252,16 @@ impl Voice {
 
     /// The answer ended: say what is left over, unless the user cut it off.
     pub fn end_reply(&mut self) {
-        if self.shared.lock().unwrap_or_else(|e| e.into_inner()).silenced {
-            self.cutter.clear();
-            return;
+        {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.streaming = false;
+            if s.silenced {
+                // The next answer is spoken again.
+                s.silenced = false;
+                drop(s);
+                self.cutter.clear();
+                return;
+            }
         }
         if let Some(rest) = self.cutter.flush() {
             self.send(rest);
@@ -252,9 +312,7 @@ impl Watch {
     }
 
     pub fn hush(&self) {
-        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        s.hush = true;
-        s.silenced = true;
+        hush(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     /// What went wrong, once: the chat shows it and it is forgotten.
@@ -265,6 +323,15 @@ impl Watch {
     /// Whether the microphone thread gave up (no microphone, or it stopped working).
     pub fn ended(&self) -> bool {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).stop
+    }
+}
+
+/// Stop talking now: what is playing and queued goes, and the rest of a streaming answer is not said.
+fn hush(s: &mut Shared) {
+    s.hush = true;
+    s.discard = true;
+    if s.streaming {
+        s.silenced = true;
     }
 }
 
@@ -363,6 +430,11 @@ pub fn is_echo(heard: &[String], spoken: &VecDeque<String>) -> bool {
     if heard.is_empty() {
         return true;
     }
+    // "Beleza!" after bla said "Belezinha" is the user answering: a turn of a word or two is never
+    // taken for the room (the echo of our own speech is ignored while we speak anyway).
+    if heard.len() < 3 {
+        return false;
+    }
     let known = heard.iter().filter(|w| said(w, spoken)).count();
     known as f32 / heard.len() as f32 >= ECHO_SHARE
 }
@@ -374,21 +446,26 @@ fn said(word: &str, spoken: &VecDeque<String>) -> bool {
     spoken.iter().any(|s| s == word || (word.chars().count() >= 4 && s.chars().count() >= 4 && stem(s) == stem(word)))
 }
 
-/// Whether what was heard while bla was talking is a person cutting in rather than the loudspeaker:
-/// enough words we did not say, and most of the turn.
-pub fn is_barge_in(heard: &[String], spoken: &VecDeque<String>) -> bool {
-    let new = heard.iter().filter(|w| !said(w, spoken)).count();
-    new >= BARGE_WORDS && new as f32 >= heard.len() as f32 * BARGE_SHARE
+/// A short turn with a stop word in it, in any language bla knows: "stop", "para!", "chega já",
+/// "그만해", "די". It stops the answer and is never sent as a question.
+pub fn is_stop(heard: &[String]) -> bool {
+    !heard.is_empty() && heard.len() <= STOP_TURN_WORDS && heard.iter().any(|w| STOP_WORDS.contains(&w.as_str()))
 }
 
-/// Said by itself while bla is talking, this means be quiet and nothing else.
-pub fn is_stop_word(heard: &[String]) -> bool {
-    heard.len() == 1 && STOP_WORDS.contains(&heard[0].as_str())
+/// Which language to write a turn down in, given the conversation's and the one Whisper heard:
+/// (the conversation's language from now on, whether to transcribe again in it).
+pub fn settle_language(ours: Option<&str>, heard_in: Option<&str>, words: usize) -> (Option<String>, bool) {
+    match (ours, heard_in) {
+        (None, Some(l)) => (Some(l.to_string()), false),
+        (Some(o), Some(l)) if o != l && words >= SWITCH_WORDS => (Some(l.to_string()), false),
+        (Some(o), Some(l)) if o != l => (Some(o.to_string()), true),
+        (o, _) => (o.map(str::to_string), false),
+    }
 }
 
 // ── the microphone ───────────────────────────────────────────────────────────
 
-fn listen(shared: Arc<Mutex<Shared>>, api: Api, language: Option<String>, sink: Sender<Option<String>>, cancel: Arc<AtomicBool>) {
+fn listen(shared: Arc<Mutex<Shared>>, api: Api, sink: Sender<Option<String>>, cancel: Arc<AtomicBool>) {
     let heard: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
     let stream = match input_stream(heard.clone()) {
         Ok(s) => s,
@@ -423,6 +500,22 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, language: Option<String>, sink: 
         {
             let mut buf = heard.lock().unwrap_or_else(|e| e.into_inner());
             pending.append(&mut buf);
+        }
+        {
+            // Esc while the user talks: drop what was heard so far.
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if s.discard {
+                s.discard = false;
+                if started.is_some() {
+                    started = None;
+                    speech.clear();
+                    preroll.clear();
+                    over_speech = false;
+                    s.set(Mode::Listening);
+                    drop(s);
+                    log("-> dropped (Esc while talking)");
+                }
+            }
         }
         while pending.len() >= FRAME {
             let frame: Vec<f32> = pending.drain(..FRAME).collect();
@@ -461,7 +554,7 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, language: Option<String>, sink: 
                         let over_speech = heard_over_speech;
                         let seconds = turn.len() as f32 / WHISPER_RATE as f32;
                         if Duration::from_secs_f32(seconds) >= MIN_SPEECH {
-                            turn_heard(&shared, &api, language.as_deref(), &sink, &cancel, turn, over_speech);
+                            turn_heard(&shared, &api, &sink, &cancel, turn, over_speech);
                         } else {
                             shared.lock().unwrap_or_else(|e| e.into_inner()).set(Mode::Listening);
                         }
@@ -480,21 +573,77 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, language: Option<String>, sink: 
     let _ = stream.pause();
 }
 
-/// One turn: Whisper, then the guards, then the chat.
-fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, language: Option<&str>, sink: &Sender<Option<String>>, cancel: &AtomicBool, turn: Vec<f32>, over_speech: bool) {
-    // The tail of our own speech still in the room.
-    let (quiet_until, speaking_now) = {
-        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-        (s.quiet_until, s.speaking)
-    };
-    let speaking = speaking_now || over_speech;
-    if !speaking_now && Instant::now() < quiet_until {
-        shared.lock().unwrap_or_else(|e| e.into_inner()).set(Mode::Listening);
-        return;
+/// One line in ~/.bla/voice.log for every turn heard and every sentence said, so a turn that went
+/// wrong can be looked at afterwards (what Whisper wrote, whether bla was speaking, what was done).
+fn log(line: &str) {
+    use std::io::Write;
+    let path = crate::util::bla_home().join("voice.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let _ = writeln!(f, "{now} {line}");
     }
+}
+
+/// A short sound so the user knows they were heard: `Heard` when a turn goes to the model, `Stopped` after a stop
+/// word. Shorter than `MIN_SPEECH`, so the microphone never takes it for a turn. Played by the system's own player
+/// and sounds; silent where there are none.
+#[derive(Clone, Copy)]
+enum Chime {
+    Heard,
+    Stopped,
+}
+
+fn chime(kind: Chime) {
+    #[cfg(target_os = "macos")]
+    let (program, args): (&str, Vec<String>) = (
+        "afplay",
+        vec!["-v".into(), "0.5".into(), match kind {
+            Chime::Heard => "/System/Library/Sounds/Tink.aiff".into(),
+            Chime::Stopped => "/System/Library/Sounds/Pop.aiff".into(),
+        }],
+    );
+    #[cfg(target_os = "linux")]
+    let (program, args): (&str, Vec<String>) = (
+        "paplay",
+        vec![match kind {
+            Chime::Heard => "/usr/share/sounds/freedesktop/stereo/message.oga".into(),
+            Chime::Stopped => "/usr/share/sounds/freedesktop/stereo/dialog-information.oga".into(),
+        }],
+    );
+    #[cfg(target_os = "windows")]
+    let (program, args): (&str, Vec<String>) = (
+        "powershell",
+        vec!["-NoProfile".into(), "-Command".into(), match kind {
+            Chime::Heard => "[System.Media.SystemSounds]::Asterisk.Play()".into(),
+            Chime::Stopped => "[System.Media.SystemSounds]::Exclamation.Play()".into(),
+        }],
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let (program, args): (&str, Vec<String>) = {
+        let _ = kind;
+        return;
+    };
+    let _ = std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// One turn: Whisper, then the guards, then the chat.
+fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, sink: &Sender<Option<String>>, cancel: &AtomicBool, turn: Vec<f32>, over_speech: bool) {
+    let (speaking, ours, detail) = {
+        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let quiet = Instant::now() < s.quiet_until;
+        (s.speaking || over_speech || quiet, s.language.clone(),
+         format!("speaking_now={} over_speech={over_speech} in_quiet={quiet}", s.speaking))
+    };
+    let seconds = turn.len() as f32 / WHISPER_RATE as f32;
     shared.lock().unwrap_or_else(|e| e.into_inner()).set(Mode::Transcribing);
     let wav = wav16(&turn, WHISPER_RATE);
-    let text = match api.transcribe(&wav, language) {
+    // Whisper says which language it heard; while we speak only a stop word matters, so it
+    // listens in every language.
+    let (mut text, heard_in) = match api.transcribe_detect(&wav, None) {
         Ok(t) => t,
         Err(e) => {
             let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -503,28 +652,52 @@ fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, language: Option<&str>, si
             return;
         }
     };
-    let heard = words(&text);
-    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-    s.set(Mode::Listening);
-    if text.trim().is_empty() || is_echo(&heard, &s.spoken) {
+    {
+        // Esc while Whisper had it.
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if s.discard {
+            s.discard = false;
+            s.set(Mode::Listening);
+            drop(s);
+            log(&format!("-> dropped (Esc while writing it down) text={text:?}"));
+            return;
+        }
+    }
+    let mut heard = words(&text);
+    log(&format!("heard {seconds:.1}s {detail} lang={heard_in:?} ours={ours:?} text={text:?}"));
+    if is_stop(&heard) {
+        log("-> stop");
+        chime(Chime::Stopped);
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.set(Mode::Listening);
+        hush(&mut s);
+        drop(s);
+        cancel.store(true, Ordering::Relaxed);
         return;
     }
     if speaking {
-        // Talking over the answer: be sure it is a person before throwing the answer away.
-        if is_stop_word(&heard) {
-            s.hush = true;
-            return;
+        log("-> ignored (bla was speaking)");
+        // Our own voice through the room, written down a little wrong: never a question.
+        shared.lock().unwrap_or_else(|e| e.into_inner()).set(Mode::Listening);
+        return;
+    }
+    let (language, again) = settle_language(ours.as_deref(), heard_in.as_deref(), heard.len());
+    if again {
+        if let Ok((t, _)) = api.transcribe_detect(&wav, language.as_deref()) {
+            text = t;
+            heard = words(&text);
         }
-        if !is_barge_in(&heard, &s.spoken) {
-            return;
-        }
-        s.hush = true;
-        drop(s);
-        cancel.store(true, Ordering::Relaxed);
-        let _ = sink.send(Some(text));
+    }
+    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+    s.language = language;
+    s.set(Mode::Listening);
+    if text.trim().is_empty() || is_echo(&heard, &s.spoken) {
+        log(&format!("-> ignored (echo or empty) again={again} text={text:?}"));
         return;
     }
     drop(s);
+    log(&format!("-> sent again={again} text={text:?}"));
+    chime(Chime::Heard);
     let _ = sink.send(Some(text));
 }
 
@@ -591,14 +764,8 @@ fn speak(shared: Arc<Mutex<Shared>>, api: Api, voice: Option<String>, queue: Rec
         if drain(&shared, &queue, &play) {
             continue;
         }
-        let audio = match api.speech(&sentence, voice.as_deref()) {
-            Ok(bytes) => match decode(&bytes) {
-                Ok(a) => a,
-                Err(e) => {
-                    shared.lock().unwrap_or_else(|e| e.into_inner()).trouble = Some(e);
-                    continue;
-                }
-            },
+        let audio = match synthesize(&shared, &api, voice.as_deref(), &sentence) {
+            Ok(a) => a,
             Err(e) => {
                 shared.lock().unwrap_or_else(|e| e.into_inner()).trouble = Some(e);
                 continue;
@@ -613,6 +780,7 @@ fn speak(shared: Arc<Mutex<Shared>>, api: Api, voice: Option<String>, queue: Rec
             s.mode = Mode::Speaking;
             s.remember(&sentence);
         }
+        log(&format!("say start {:.1}s {sentence:?}", audio.0.len() as f32 / audio.1 as f32));
         {
             let mut buf = play.lock().unwrap_or_else(|e| e.into_inner());
             buf.extend(resample(&audio.0, audio.1, rate, channels));
@@ -632,9 +800,181 @@ fn speak(shared: Arc<Mutex<Shared>>, api: Api, voice: Option<String>, queue: Rec
         s.speaking = false;
         s.quiet_until = Instant::now() + AFTER_SPEAKING;
         s.mode = Mode::Listening;
+        drop(s);
+        log("say end");
     }
     let _ = stream.pause();
 }
+
+/// One sentence as sound, by the engine chosen: the local voice in the conversation's language
+/// (Drama 3 when the computer has none), or Drama 3 with its first sentence as the reference.
+fn synthesize(shared: &Arc<Mutex<Shared>>, api: &Api, voice: Option<&str>, sentence: &str) -> Result<(Vec<f32>, u32), String> {
+    let (engine, language, cached, reference) = {
+        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        (s.engine, s.language.clone(), s.local_voice.clone(), s.reference.clone())
+    };
+    if engine == Engine::Local {
+        let picked = match cached {
+            Some((for_language, picked)) if for_language == language => picked,
+            _ => {
+                let picked = language.as_deref().and_then(local::voice_for);
+                shared.lock().unwrap_or_else(|e| e.into_inner()).local_voice = Some((language.clone(), picked.clone()));
+                picked
+            }
+        };
+        match local::speak(sentence, picked.as_deref(), language.as_deref()) {
+            Ok(wav) => return decode(&wav),
+            // No speech on this computer: Drama 3 reads it, and keeps reading.
+            Err(e) => {
+                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                s.engine = Engine::Drama;
+                s.trouble = Some(format!("{e}; Drama 3 reads the answers instead."));
+            }
+        }
+    }
+    let bytes = api.speech_with(sentence, voice, if voice.is_some() { None } else { reference.as_ref() })?;
+    let audio = decode(&bytes)?;
+    if voice.is_none() && reference.is_none() && bytes.starts_with(b"RIFF") {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        shared.lock().unwrap_or_else(|e| e.into_inner()).reference = Some((encoded, sentence.to_string()));
+    }
+    Ok(audio)
+}
+
+/// The computer's own speech, to a WAV file.
+mod local {
+    use std::process::Command;
+
+    /// A temporary file of our own.
+    fn temp(ext: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("bla-say-{}.{ext}", crate::util::random_hex(8)))
+    }
+
+    /// The best installed voice for a language: on the Mac an Enhanced or Premium one, else one of
+    /// the ordinary voices, never the novelty ones; Brazilian for pt, American for en.
+    #[cfg(target_os = "macos")]
+    pub fn voice_for(language: &str) -> Option<String> {
+        let out = Command::new("say").args(["-v", "?"]).output().ok()?;
+        pick_voice(&String::from_utf8_lossy(&out.stdout), language)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn voice_for(_language: &str) -> Option<String> {
+        None
+    }
+
+    /// From `say -v ?` lines ("Luciana   pt_BR   # Olá…").
+    pub fn pick_voice(listing: &str, language: &str) -> Option<String> {
+        const NOVELTY: &[&str] = &[
+            "Albert", "Bad News", "Bahh", "Bells", "Boing", "Bubbles", "Cellos", "Good News", "Jester", "Organ", "Superstar", "Trinoids", "Whisper", "Wobble",
+            "Zarvox", "Junior", "Ralph", "Fred", "Kathy", "Eddy", "Flo", "Grandma", "Grandpa", "Reed", "Rocko", "Sandy", "Shelley",
+        ];
+        let preferred = match language {
+            "pt" => "pt_BR",
+            "en" => "en_US",
+            "zh" => "zh_CN",
+            "es" => "es_ES",
+            "fr" => "fr_FR",
+            "de" => "de_DE",
+            _ => "",
+        };
+        let mut best: Option<(i32, String)> = None;
+        for line in listing.lines() {
+            let Some((left, _)) = line.split_once('#') else { continue };
+            let mut parts: Vec<&str> = left.split_whitespace().collect();
+            let Some(locale) = parts.pop() else { continue };
+            if !locale.contains('_') || !locale.to_lowercase().starts_with(&format!("{language}_")) {
+                continue;
+            }
+            let name = parts.join(" ");
+            let base = name.split(" (").next().unwrap_or(&name);
+            if NOVELTY.contains(&base) {
+                continue;
+            }
+            let mut score = if name.contains("Premium") { 4 } else if name.contains("Enhanced") { 3 } else { 2 };
+            if locale == preferred {
+                score += 10;
+            }
+            if best.as_ref().map_or(true, |(s, _)| score > *s) {
+                best = Some((score, name));
+            }
+        }
+        best.map(|(_, n)| n)
+    }
+
+    pub fn speak(text: &str, voice: Option<&str>, language: Option<&str>) -> Result<Vec<u8>, String> {
+        let out = temp("wav");
+        let result = run(text, voice, language, &out);
+        let bytes = result.and_then(|_| std::fs::read(&out).map_err(|e| format!("local voice: {e}")));
+        let _ = std::fs::remove_file(&out);
+        bytes
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run(text: &str, voice: Option<&str>, _language: Option<&str>, out: &std::path::Path) -> Result<(), String> {
+        let mut cmd = Command::new("say");
+        if let Some(v) = voice {
+            cmd.args(["-v", v]);
+        }
+        cmd.arg("-o").arg(out).arg("--data-format=LEI16@22050").arg("--").arg(text);
+        check(cmd.output())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run(text: &str, _voice: Option<&str>, language: Option<&str>, out: &std::path::Path) -> Result<(), String> {
+        let voice = match language {
+            Some("pt") => "pt-br".to_string(),
+            Some(l) => l.to_string(),
+            None => "en".to_string(),
+        };
+        for program in ["espeak-ng", "espeak"] {
+            if let Ok(o) = Command::new(program).args(["-v", &voice, "-w"]).arg(out).arg("--").arg(text).output() {
+                return check(Ok(o));
+            }
+        }
+        Err("No local voice (install espeak-ng)".into())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn run(text: &str, _voice: Option<&str>, language: Option<&str>, out: &std::path::Path) -> Result<(), String> {
+        let input = temp("txt");
+        std::fs::write(&input, text).map_err(|e| format!("local voice: {e}"))?;
+        let culture = match language {
+            Some("pt") => "pt-BR".to_string(),
+            Some("en") => "en-US".to_string(),
+            Some(l) => l.to_string(),
+            None => String::new(),
+        };
+        let script = format!(
+            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+             if ('{culture}') {{ try {{ $s.SelectVoiceByHints('NotSet', 'NotSet', 0, [Globalization.CultureInfo]'{culture}') }} catch {{}} }}; \
+             $s.SetOutputToWaveFile('{}'); $s.Speak([IO.File]::ReadAllText('{}')); $s.Dispose()",
+            out.display(),
+            input.display()
+        );
+        let result = check(Command::new("powershell").args(["-NoProfile", "-Command", &script]).output());
+        let _ = std::fs::remove_file(&input);
+        result
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    fn run(_text: &str, _voice: Option<&str>, _language: Option<&str>, _out: &std::path::Path) -> Result<(), String> {
+        Err("No local voice on this system".into())
+    }
+
+    #[allow(dead_code)]
+    fn check(output: std::io::Result<std::process::Output>) -> Result<(), String> {
+        match output {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => Err(format!("local voice: {}", String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => Err(format!("local voice: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+pub use local::pick_voice;
 
 /// True when we were told to be quiet: what is queued and what is playing both go.
 fn drain(shared: &Arc<Mutex<Shared>>, queue: &Receiver<String>, play: &Arc<Mutex<VecDeque<f32>>>) -> bool {
@@ -846,12 +1186,21 @@ impl Api {
         Api { endpoint: endpoint.trim_end_matches('/').to_string(), key, agent }
     }
 
-    fn transcribe(&self, wav: &[u8], language: Option<&str>) -> Result<String, String> {
-        self.transcribe_file(wav, "turn.wav", "audio/wav", language)
+    /// A turn from the microphone: its text and the language Whisper heard it in.
+    fn transcribe_detect(&self, wav: &[u8], language: Option<&str>) -> Result<(String, Option<String>), String> {
+        let value = self.transcription(wav, "turn.wav", "audio/wav", language, true)?;
+        let text = value.get("text").and_then(|t| t.as_str()).unwrap_or_default().trim().to_string();
+        let heard_in = value.get("language").and_then(|l| l.as_str()).map(|l| iso639_1(l)).filter(|l| !l.is_empty());
+        Ok((text, heard_in))
     }
 
     /// Whisper, for any sound file: a turn from the microphone, or a voice note from somewhere else.
     fn transcribe_file(&self, audio: &[u8], filename: &str, content_type: &str, language: Option<&str>) -> Result<String, String> {
+        let value = self.transcription(audio, filename, content_type, language, false)?;
+        Ok(value.get("text").and_then(|t| t.as_str()).unwrap_or_default().trim().to_string())
+    }
+
+    fn transcription(&self, audio: &[u8], filename: &str, content_type: &str, language: Option<&str>, verbose: bool) -> Result<serde_json::Value, String> {
         let boundary = format!("bla-{}", crate::util::random_hex(16));
         let mut body = Vec::new();
         let field = |name: &str, value: &str, body: &mut Vec<u8>| {
@@ -860,6 +1209,9 @@ impl Api {
         field("model", blablador_models::TRANSCRIPTION_MODEL, &mut body);
         if let Some(l) = language.filter(|l| !l.is_empty()) {
             field("language", l, &mut body);
+        }
+        if verbose {
+            field("response_format", "verbose_json", &mut body);
         }
         body.extend(
             format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n").as_bytes(),
@@ -873,12 +1225,29 @@ impl Api {
             .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
             .send(&body[..]);
         let answer = crate::http::check(answer).map_err(|e| format!("Whisper: {e}"))?;
-        let value: serde_json::Value = crate::http::json(answer).map_err(|e| format!("Whisper: {e}"))?;
-        Ok(value.get("text").and_then(|t| t.as_str()).unwrap_or_default().trim().to_string())
+        crate::http::json(answer).map_err(|e| format!("Whisper: {e}"))
     }
 
-    fn speech(&self, text: &str, voice: Option<&str>) -> Result<Vec<u8>, String> {
-        self.speech_as(text, voice, "wav")
+    /// Drama 3 as WAV, cloned from `reference` (an earlier sentence of ours) when there is one.
+    fn speech_with(&self, text: &str, voice: Option<&str>, reference: Option<&(String, String)>) -> Result<Vec<u8>, String> {
+        let mut body = json!({"model": blablador_models::SPEECH_MODEL, "input": text, "response_format": "wav"});
+        if let Some(v) = voice.filter(|v| !v.is_empty()) {
+            body["voice"] = json!(v);
+        } else if let Some((audio, said)) = reference {
+            body["references"] = json!([{"audio_path": format!("data:audio/wav;base64,{audio}"), "text": said}]);
+        }
+        let answer = self
+            .agent
+            .post(&format!("{}/audio/speech", self.endpoint))
+            .header("Authorization", &format!("Bearer {}", self.key))
+            .header("Content-Type", "application/json")
+            .send(body.to_string());
+        let answer = crate::http::check(answer).map_err(|e| format!("Drama 3: {e}"))?;
+        let bytes = crate::http::bytes(answer).map_err(|e| format!("Drama 3: {e}"))?;
+        if bytes.is_empty() {
+            return Err("Drama 3 sent nothing back.".into());
+        }
+        Ok(bytes)
     }
 
     /// Drama 3. The microphone path asks for WAV (the service may still answer MP3, which `decode`
@@ -917,4 +1286,18 @@ pub fn transcribe_file(endpoint: &str, key: &str, audio: &[u8], filename: &str, 
 /// Drama 3 as an MP3 file, for sending somewhere rather than playing here.
 pub fn speech_mp3(endpoint: &str, key: &str, text: &str, voice: Option<&str>) -> Result<Vec<u8>, String> {
     Api::new(endpoint, key.to_string()).speech_as(text, voice, "mp3")
+}
+
+/// Whisper names languages ("portuguese") in its verbose answer on some servers and codes ("pt")
+/// on others; the conversation keeps codes.
+pub fn iso639_1(language: &str) -> String {
+    let l = language.trim().to_lowercase();
+    let code = match l.as_str() {
+        "english" => "en", "portuguese" => "pt", "german" => "de", "french" => "fr", "spanish" => "es", "italian" => "it",
+        "dutch" => "nl", "hebrew" => "he", "korean" => "ko", "japanese" => "ja", "chinese" => "zh", "russian" => "ru",
+        "ukrainian" => "uk", "polish" => "pl", "turkish" => "tr", "arabic" => "ar", "swedish" => "sv", "danish" => "da",
+        "norwegian" => "no", "finnish" => "fi", "greek" => "el", "czech" => "cs", "hindi" => "hi",
+        other => other,
+    };
+    code.chars().take(3).collect()
 }

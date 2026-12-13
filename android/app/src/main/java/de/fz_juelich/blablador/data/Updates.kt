@@ -13,7 +13,19 @@ object Updates {
     private const val LATEST = "https://api.github.com/repos/surak/blablador-ios/releases/latest"
     private const val PREFS = "updates"
 
-    data class Release(val version: String, val page: String, val apk: String?)
+    data class Release(val version: String, val page: String, val apk: String?, val tagline: String = "")
+
+    private val leadingVersion = Regex("""^\s*[vV]?\d+(?:\.\d+)*\s*(?:—|–|·|:|-)\s*""")
+
+    /** The release's name without its version: "3.22.0 — Your potato now texts back!" → "Your potato now texts back!";
+     *  empty when nothing else is left or the name is only the version. */
+    fun tagline(name: String?, version: String): String {
+        val text = name?.trim().orEmpty()
+        val rest = leadingVersion.replace(text, "").trim()
+        val bare = rest.removePrefix("v").removePrefix("V")
+        if (rest.isEmpty() || bare == version.removePrefix("v") || Regex("""[vV]?\d+(?:\.\d+)*""").matches(rest)) return ""
+        return rest
+    }
 
     fun currentVersion(context: Context): String =
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "0"
@@ -42,7 +54,7 @@ object Updates {
                     ?.takeIf { it.startsWith(RELEASES) }
                 // Only ever open this project's releases on GitHub.
                 val page = jsonString(json["html_url"])?.takeIf { it.startsWith(RELEASES) } ?: "${RELEASES}latest"
-                Answer.Newer(Release(version, page, apk))
+                Answer.Newer(Release(version, page, apk, tagline(jsonString(json["name"]), version)))
             }
         }.getOrNull()
     }

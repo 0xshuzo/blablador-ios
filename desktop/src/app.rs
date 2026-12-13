@@ -79,6 +79,10 @@ pub struct App {
     key_events: Option<std::sync::mpsc::Receiver<crate::handoff::Event>>,
     show_memory: bool,
     show_knowledge: bool,
+    /// Telegram in Settings: bla answering in a Telegram chat.
+    telegram: crate::telegram::Telegram,
+    /// A newer release, shown at the top with its tagline.
+    update_check: crate::update::Update,
     mapper: crate::mapper::Mapper,
     audit: crate::audit::Audit,
     /// `/proof`: bla answering a proof chat, and the chat and message it writes into, with the version last written.
@@ -146,6 +150,8 @@ impl App {
             settings_for_missing_key: api_key.is_empty() && std::env::var_os("BLABLADOR_INPUT_PROBE").is_none(),
             key_request: None,
             key_events: None,
+            telegram: Default::default(),
+            update_check: Default::default(),
             key_draft: api_key.clone(),
             api_key,
             settings,
@@ -355,7 +361,7 @@ impl App {
                 self.show_knowledge = true;
                 None
             }
-            Command::Settings => {
+            Command::Settings | Command::Telegram => {
                 self.show_settings = true;
                 None
             }
@@ -2054,6 +2060,11 @@ impl App {
                 self.confirm_forget_everything = true;
             }
             ui.separator();
+            egui::CollapsingHeader::new("Telegram").default_open(true).show(ui, |ui| {
+                let api = self.api();
+                self.telegram.ui(ui, &api);
+            });
+            ui.separator();
             ui.weak(format!("Blablador {} · data in {}", env!("CARGO_PKG_VERSION"), storage::data_dir().display()));
             ui.weak("Everything saved is encrypted; the key is in the system keyring.");
         });
@@ -2408,7 +2419,11 @@ impl eframe::App for App {
         // opened behind another, or before the system made it active, waited for a click.
         if ctx.cumulative_pass_nr() == 0 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if std::env::var_os("BLABLADOR_INPUT_PROBE").is_none() {
+                self.update_check.check(&self.runtime, ctx);
+            }
         }
+        self.update_check.banner(ctx);
         self.handle_events();
         self.follow_sound(ctx);
         // A mode belongs to the chat it was chosen in; another chat starts in Text.

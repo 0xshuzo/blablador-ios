@@ -21,8 +21,10 @@ mod model;
 mod proof;
 mod proteins;
 mod storage;
+mod telegram;
 mod timing;
 mod tools;
+mod update;
 
 fn main() {
     // Without a console nobody sees a panic; say it in a dialog, and keep it in a log next to the data.

@@ -10,6 +10,9 @@ enum Launcher {
             Task { @MainActor in await BlaCommand.run(Array(arguments.dropFirst())) }
             dispatchMain()
         }
+        if arguments.first == "--chats" {
+            exit(ChatsCommand.run(Array(arguments.dropFirst())))
+        }
         if arguments.first == "--memory" {
             let rest = Array(arguments.dropFirst())
             Task { @MainActor in exit(MemoryCommand.run(rest)) }

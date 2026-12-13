@@ -21,6 +21,21 @@ final class AppUpdater: ObservableObject {
         let page: URL
         let macZip: URL?
         let checksums: URL?
+        /// A few cheerful words about what's new, from the release's title ("3.22.0 — Your potato texts back!").
+        var tagline: String = ""
+    }
+
+    /// The release title without its version: "3.22.0 — Hi there" and "v3.22.0: Hi there" are "Hi there".
+    nonisolated static func tagline(fromName name: String, version: String) -> String {
+        var rest = Substring(name.trimmingCharacters(in: .whitespaces))
+        if rest.hasPrefix("v") || rest.hasPrefix("V") { rest = rest.dropFirst() }
+        rest = rest.drop { $0.isNumber || $0 == "." }
+        for separator in [" — ", " – ", " · ", ": ", " - ", "—", "–", "·", ":", "-"] where rest.hasPrefix(separator) {
+            rest = rest.dropFirst(separator.count)
+            break
+        }
+        let text = rest.trimmingCharacters(in: .whitespaces)
+        return text == version || text == "v\(version)" ? "" : text
     }
 
     enum State: Equatable {
@@ -113,7 +128,8 @@ final class AppUpdater: ObservableObject {
             version: version,
             page: page,
             macZip: assets.first { $0.0 == "Blablador-\(version)-macOS.zip" }?.1,
-            checksums: assets.first { $0.0 == "SHA256SUMS.txt" }?.1
+            checksums: assets.first { $0.0 == "SHA256SUMS.txt" }?.1,
+            tagline: Self.tagline(fromName: json["name"] as? String ?? "", version: version)
         )
         if force { dismissedVersion = "" }
         expireBannerSoon()
@@ -316,6 +332,9 @@ struct UpdateBanner: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Blablador \(release.version) is available")
                         .scaledFont(.subheadline, weight: .semibold)
+                    if !release.tagline.isEmpty {
+                        Text(release.tagline).scaledFont(.subheadline).foregroundStyle(.tint)
+                    }
                     Text(detail).scaledFont(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()

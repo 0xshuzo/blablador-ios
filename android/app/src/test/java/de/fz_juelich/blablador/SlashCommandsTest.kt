@@ -15,7 +15,7 @@ class SlashCommandsTest {
         assertEquals(names.size, names.toSet().size)
         listOf("goal", "btw", "photos", "files", "paste", "scan", "camera", "text", "image", "video", "speech", "clone", "talk",
             "voices", "web", "python", "calendar", "images", "memory", "knowledge", "connect", "skills", "tasks", "permissions",
-            "decide", "room", "proteins").forEach { assertTrue(it, it in names) }
+            "decide", "room", "proteins", "telegram").forEach { assertTrue(it, it in names) }
     }
 
     @Test fun parsesExactNamesOnly() {
@@ -28,6 +28,7 @@ class SlashCommandsTest {
         assertNull(SlashCommands.parse("/usr/bin is a folder"))
         assertNull(SlashCommands.parse("hello /web"))
         assertEquals(SlashTarget.Send, SlashCommands.parse("/goal finish it")!!.first.target)
+        assertEquals(SlashTarget.Panel(PanelAction.Telegram), SlashCommands.parse("/telegram")!!.first.target)
     }
 
     @Test fun switchesAndSuggestions() {

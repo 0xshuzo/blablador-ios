@@ -20,12 +20,15 @@ mod secret;
 mod session;
 mod speed;
 mod telegram;
+mod telegram_setup;
 mod swarm_view;
 mod tui;
 mod ui;
 mod update;
 mod util;
 mod voice;
+mod app_chats;
+mod picker;
 
 use agent::Agent;
 use config::Settings;
@@ -42,6 +45,7 @@ use util::Style;
 const USAGE: &str = "Usage: bla [options] [question…]
        bla login | logout | sessions | plugins | trust | update | swarm [ID]
        bla audit [PATH] [options]   a security audit by several models (bla audit --help)
+       bla telegram [setup|--from-hermes|status|start|stop|off|give-back]
        bla serve --telegram [--telegram-allow ID]…
 
 Asks Blablador and lets it work in the current folder: read, edit and write files and run commands,
@@ -54,8 +58,9 @@ Options:
   -e, --effort LEVEL    thinking effort: off, low, medium, high or max
   -s, --system TEXT     extra instructions for the model
   -t, --thinking        show the model's thinking
-  -c, --continue        continue the last session in this folder, shown again
-  -r, --resume ID       resume a session (see bla sessions)
+  -c, -C, --continue    continue the last session in this folder, shown again
+  -r, --resume [ID|WORDS]  resume a session: alone, a picker of bla's sessions and the app's chats;
+                        with words, the picker searching everything said for them
       --mode MODE       permissions: default (edits allowed), careful, plan or yolo
   -y, --yes             approve everything that would ask (careful)
       --no-tools        just answer, without tools
@@ -97,8 +102,8 @@ struct Args {
 
 fn parse(argv: Vec<String>) -> Result<Args, String> {
     let mut a = Args::default();
-    let mut it = argv.into_iter();
-    let value = |it: &mut std::vec::IntoIter<String>, flag: &str| it.next().ok_or(format!("{flag} needs a value"));
+    let mut it = argv.into_iter().peekable();
+    let value = |it: &mut std::iter::Peekable<std::vec::IntoIter<String>>, flag: &str| it.next().ok_or(format!("{flag} needs a value"));
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-m" | "--model" => a.model = Some(value(&mut it, &arg)?),
@@ -111,8 +116,9 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             }
             "-s" | "--system" => a.system = Some(value(&mut it, &arg)?),
             "-t" | "--thinking" => a.thinking = true,
-            "-c" | "--continue" | "-continue" => a.continue_last = true,
-            "-r" | "--resume" => a.resume = Some(value(&mut it, &arg)?),
+            "-c" | "-C" | "--continue" | "-continue" => a.continue_last = true,
+            // Alone, or with words that aren't a session id: the picker (searching for those words).
+            "-r" | "--resume" => a.resume = Some(if it.peek().is_some_and(|v| !v.starts_with('-')) { it.next().unwrap_or_default() } else { String::new() }),
             "--mode" => a.mode = Some(value(&mut it, &arg)?),
             "-y" | "--yes" => a.yes = true,
             "--no-tools" => a.no_tools = true,
@@ -185,6 +191,14 @@ fn main() {
         }
     }
 
+    // `bla telegram`: the bot, its owner and the background service in one go.
+    if argv.first().is_some_and(|a| a == "telegram") {
+        if let Err(e) = telegram_setup::run(&argv[1..]) {
+            fail(&e);
+        }
+        return;
+    }
+
     // The members of the newest swarm (or the one named) side by side, in a terminal of its own.
     if argv.first().is_some_and(|a| a == "swarm") && argv.len() <= 2 {
         match argv.get(1).map(String::as_str) {
@@ -242,7 +256,18 @@ fn main() {
     }
     // A resumed session runs in its own folder, with that folder's settings, trust and plugins.
     let resumed = if let Some(id) = &args.resume {
-        Some(Session::open(id).unwrap_or_else(|e| fail(&e)))
+        // Not an id: choose (or search for) the conversation in the picker.
+        let id = if id.starts_with("app:") || Session::exists(id) {
+            id.clone()
+        } else {
+            picker::pick(id).unwrap_or_else(|| std::process::exit(0))
+        };
+        let id = &id;
+        Some(if id.starts_with("app:") {
+            app_chats::open(id, &cwd, args.model.as_deref().unwrap_or_default()).unwrap_or_else(|e| fail(&e))
+        } else {
+            Session::open(id).unwrap_or_else(|e| fail(&e))
+        })
     } else if args.continue_last {
         match Session::last_in(&cwd) {
             Some(id) => Some(Session::open(&id).unwrap_or_else(|e| fail(&e))),
@@ -559,10 +584,23 @@ fn list_sessions() {
     for s in Session::list().into_iter().take(30) {
         println!("{}  {:<12} {}  {}", style.bold(&s.id), ago(s.modified), s.title, style.dim(&s.cwd));
     }
+    let app = app_chats::list();
+    if !app.is_empty() {
+        println!("\n{}", style.dim("In the Blablador app (bla -r app:…):"));
+        for (id, title, _) in app.into_iter().take(30) {
+            println!("{}  {}", style.bold(&id), title);
+        }
+    }
 }
 
 fn sessions_text() -> String {
-    Session::list().into_iter().take(30).map(|s| format!("{}  {:<12} {}  {}", s.id, ago(s.modified), s.title, s.cwd)).collect::<Vec<_>>().join("\n")
+    let mut text = Session::list().into_iter().take(30).map(|s| format!("{}  {:<12} {}  {}", s.id, ago(s.modified), s.title, s.cwd)).collect::<Vec<_>>().join("\n");
+    let app = app_chats::list();
+    if !app.is_empty() {
+        text += "\n\nIn the Blablador app (/resume app:…):\n";
+        text += &app.into_iter().take(30).map(|(id, title, _)| format!("{id}  {title}")).collect::<Vec<_>>().join("\n");
+    }
+    text
 }
 
 fn list_plugins(cwd: &std::path::Path) {
@@ -603,7 +641,7 @@ fn serve(agent: &mut Agent, settings: &Settings, args: &Args) -> Result<(), Stri
         .ok()
         .filter(|t| !t.is_empty())
         .or_else(|| saved.get("token").and_then(|t| t.as_str()).map(String::from))
-        .ok_or("No bot token. Put it in BLA_TELEGRAM_TOKEN, or in ~/.bla/telegram.json as {\"token\": \"…\"}.")?;
+        .ok_or("No bot token. Run `bla telegram`, or put it in BLA_TELEGRAM_TOKEN, or in ~/.bla/telegram.json as {\"token\": \"…\"}.")?;
     let mut allowed = args.telegram_allow.clone();
     if let Some(list) = saved.get("allow").and_then(|a| a.as_array()) {
         allowed.extend(list.iter().filter_map(|c| c.as_i64()));
@@ -777,7 +815,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         screen.notice("Key saved. Ask your question.");
                     }
                 }
-                "resume" => match Session::open(args) {
+                "resume" => match if args.starts_with("app:") { app_chats::open(args, &agent.session.cwd, &agent.model) } else { Session::open(args) } {
                     // Another folder has its own settings, trust and plugins: start bla there instead.
                     Ok(s) if s.cwd != agent.session.cwd => screen.error(&format!("That session is in {}; run bla -r {args} there.", s.cwd.display())),
                     Ok(s) => {
@@ -859,10 +897,18 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     }
                 }
                 "voice" => {
-                    // Whisper guesses the language when none is given; a code such as pt or de helps it.
-                    let language = (!args.is_empty()).then(|| args.to_string());
+                    // /voice [drama|local] [language]: without a language, the first one Whisper hears is kept.
+                    let mut engine = voice::Engine::Local;
+                    let mut language = None;
+                    for word in args.split_whitespace() {
+                        match word.to_lowercase().as_str() {
+                            "drama" | "drama3" | "drama-3" => engine = voice::Engine::Drama,
+                            "local" => engine = voice::Engine::Local,
+                            other => language = Some(other.to_string()),
+                        }
+                    }
                     match secret::api_key() {
-                        Some(key) => match screen.start_voice(&settings.endpoint, key, language, agent.cancel.clone()) {
+                        Some(key) => match screen.start_voice(&settings.endpoint, key, language, engine, agent.cancel.clone()) {
                             Ok(note) => {
                                 agent.spoken = true;
                                 agent.build_system();
@@ -883,6 +929,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         if let Err(e) = agent.turn(&prompt, &mut screen) {
                             screen.error(&e);
                         }
+                        app_chats::share(&agent.session, &agent.model);
                     }
                     Some(Err(e)) => screen.error(&e),
                     None => screen.error(&format!("Unknown command /{name}. /help lists them.")),
@@ -894,6 +941,8 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         if let Err(e) = agent.turn(input, &mut screen) {
             screen.error(&e);
         }
+        // The same history as the app: this chat shows up there, and stays up to date.
+        app_chats::share(&agent.session, &agent.model);
         if let Some(trouble) = screen.voice_trouble() {
             screen.error(&trouble);
         }

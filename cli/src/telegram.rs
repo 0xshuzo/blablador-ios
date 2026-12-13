@@ -26,8 +26,9 @@ use std::time::{Duration, Instant};
 pub const TELEGRAM: &str = "https://api.telegram.org";
 /// Telegram's limit for one message.
 const MAX_MESSAGE: usize = 4000;
-/// How long `getUpdates` is allowed to wait for something to happen.
-const POLL_SECONDS: u64 = 30;
+/// How long `getUpdates` waits for something to happen: one request a minute while nothing does,
+/// so the background service costs next to nothing.
+const POLL_SECONDS: u64 = 50;
 /// A question in the chat is given up on after this long, and answered no.
 const ANSWER_WITHIN: Duration = Duration::from_secs(600);
 /// Telegram stops showing "typing…" after about five seconds.
@@ -361,7 +362,7 @@ pub(crate) fn split(text: &str, max: usize) -> Vec<String> {
     out
 }
 
-struct Bot {
+pub(crate) struct Bot {
     token: String,
     /// Telegram itself, or the bot API server given instead of it.
     base: String,
@@ -369,13 +370,13 @@ struct Bot {
 }
 
 impl Bot {
-    fn new(token: &str, base: &str) -> Bot {
+    pub(crate) fn new(token: &str, base: &str) -> Bot {
         // Silence allowed longer than the long poll, or every wait would end in a timeout.
         let agent = crate::http::agent(Duration::from_secs(20), Some(Duration::from_secs(POLL_SECONDS + 30)));
         Bot { token: token.to_string(), base: base.trim_end_matches('/').to_string(), agent }
     }
 
-    fn call(&self, method: &str, body: &Value) -> Result<Value, String> {
+    pub(crate) fn call(&self, method: &str, body: &Value) -> Result<Value, String> {
         let answer = self
             .agent
             .post(&format!("{}/bot{}/{method}", self.base, self.token))
@@ -410,7 +411,7 @@ impl Bot {
         }
     }
 
-    fn send(&self, chat: i64, text: &str) -> Result<(), String> {
+    pub(crate) fn send(&self, chat: i64, text: &str) -> Result<(), String> {
         self.call("sendMessage", &json!({"chat_id": chat, "text": text, "disable_web_page_preview": true})).map(|_| ())
     }
 

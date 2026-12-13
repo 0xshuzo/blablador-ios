@@ -32,6 +32,10 @@ impl Message {
         Message { role: "user".into(), content: text.into(), ..Default::default() }
     }
 
+    pub fn assistant_text(text: impl Into<String>) -> Message {
+        Message { role: "assistant".into(), content: text.into(), ..Default::default() }
+    }
+
     pub fn tool(id: &str, content: impl Into<String>) -> Message {
         Message { role: "tool".into(), content: content.into(), tool_call_id: Some(id.into()), ..Default::default() }
     }

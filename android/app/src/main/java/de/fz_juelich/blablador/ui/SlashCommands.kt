@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.PanTool
 import androidx.compose.material.icons.outlined.Photo
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.RecordVoiceOver
+import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.ViewInAr
@@ -74,6 +75,7 @@ object SlashCommands {
         SlashCommand("decide", Icons.Outlined.Balance, "Weigh options with the Clef decision model", SlashTarget.Panel(PanelAction.Decide)),
         SlashCommand("room", Icons.Outlined.ViewInAr, "Map a room from photos in 3D", SlashTarget.Panel(PanelAction.RoomMapper)),
         SlashCommand("proteins", Icons.Outlined.Biotech, "Fold, design and sample proteins", SlashTarget.Panel(PanelAction.Proteins)),
+        SlashCommand("telegram", Icons.Outlined.Send, "Chat with Blablador in Telegram", SlashTarget.Panel(PanelAction.Telegram)),
     )
 
     /** Commands whose name starts with what follows the "/". */

@@ -272,31 +272,40 @@ fn our_own_voice_is_not_a_question() {
     assert!(voice::is_echo(&[], &spoken));
 }
 
-/// While bla talks, Whisper writes its echo back a little wrong: a few words that differ are not
-/// someone cutting in, but a turn that is mostly new words is.
+/// "Stop" in a short turn means be quiet, in any language people talk to bla in; it is never sent
+/// to the model as a question. A stop word inside a longer sentence is just a word.
 #[test]
-fn an_echo_heard_a_little_wrong_does_not_interrupt() {
-    let said = "the heat equation describes how temperature spreads through a rod over time and it smooths every sharp corner";
-    let spoken: VecDeque<String> = said.split(' ').filter(|w| w.len() > 1).map(String::from).collect();
+fn stop_in_any_language() {
     let heard = |t: &str| t.split(' ').filter(|w| w.len() > 1).map(|w| w.to_lowercase()).collect::<Vec<_>>();
-    // Whisper's version of our own sentence through the room: four words differ, plurals and all.
-    let echo = heard("the heat equations describe how temperatures spread through the road over time and smooth every sharp corners");
-    assert!(voice::is_echo(&echo, &spoken));
-    assert!(!voice::is_barge_in(&echo, &spoken));
-    // An echo full of mishearings: plenty of new words, still mostly ours.
-    let garbled = heard("he heat creation describes cow temperature spreads threw rod over thyme and it smooths every sharp corner");
-    assert!(!voice::is_barge_in(&garbled, &spoken));
-    // A person talking over it.
-    assert!(voice::is_barge_in(&heard("wait can you explain the boundary conditions please"), &spoken));
+    for stop in ["stop", "Para!", "chega já", "pare por favor", "Stopp", "arrête", "그만해", "די", "תפסיק", "やめて", "хватит", "停止", "basta"] {
+        let words: Vec<String> = stop.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1).map(|w| w.to_lowercase()).collect();
+        assert!(voice::is_stop(&words), "{stop}");
+    }
+    assert!(!voice::is_stop(&heard("vamos para a próxima parte da aula por favor")));
+    assert!(!voice::is_stop(&heard("explain the heat equation")));
+    assert!(!voice::is_stop(&[]));
 }
 
-/// "Stop" on its own means be quiet; it is never sent to the model as a question.
+/// The conversation keeps the language of its first turn: a short turn Whisper hears as another
+/// language is written down again in ours, a long one in another language switches.
 #[test]
-fn stop_is_only_a_stop() {
-    assert!(voice::is_stop_word(&["stop".to_string()]));
-    assert!(voice::is_stop_word(&["chega".to_string()]));
-    assert!(!voice::is_stop_word(&["stop".to_string(), "the".to_string(), "job".to_string()]));
-    assert!(!voice::is_stop_word(&[]));
+fn the_language_of_the_first_turn_is_kept() {
+    assert_eq!(voice::settle_language(None, Some("pt"), 3), (Some("pt".into()), false));
+    assert_eq!(voice::settle_language(Some("pt"), Some("he"), 2), (Some("pt".into()), true));
+    assert_eq!(voice::settle_language(Some("pt"), Some("pt"), 2), (Some("pt".into()), false));
+    assert_eq!(voice::settle_language(Some("pt"), Some("en"), 9), (Some("en".into()), false));
+    assert_eq!(voice::iso639_1("Portuguese"), "pt");
+    assert_eq!(voice::iso639_1("ko"), "ko");
+}
+
+/// The local voice for a language: Brazilian for pt, a real voice rather than a novelty one.
+#[test]
+fn a_real_local_voice_per_language() {
+    let listing = "Bells               en_US    # Hello!\nEddy (Portuguese (Brazil)) pt_BR    # Olá\nJoana               pt_PT    # Olá!\nLuciana             pt_BR    # Olá, meu nome é Luciana.\nSamantha            en_US    # Hello!\nYuna                ko_KR    # 안녕하세요";
+    assert_eq!(voice::pick_voice(listing, "pt").as_deref(), Some("Luciana"));
+    assert_eq!(voice::pick_voice(listing, "en").as_deref(), Some("Samantha"));
+    assert_eq!(voice::pick_voice(listing, "ko").as_deref(), Some("Yuna"));
+    assert_eq!(voice::pick_voice(listing, "he"), None);
 }
 
 /// What we send Whisper is a WAV file it can read, and what comes back reads the same way.
@@ -564,4 +573,36 @@ fn commands_get_no_pager_and_no_password_prompt() {
     command.args(["-c", "echo \"$PAGER|$GIT_PAGER|$GIT_TERMINAL_PROMPT\""]);
     let done = crate::util::run(command, &[], std::time::Duration::from_secs(10), &std::sync::atomic::AtomicBool::new(false)).unwrap();
     assert_eq!(String::from_utf8_lossy(&done.stdout).trim(), "cat|cat|0");
+}
+
+/// The resume picker searches everything said, not only titles; title matches come first.
+#[test]
+fn sessions_are_found_by_what_was_said() {
+    use crate::picker::{search, Entry};
+    let entry = |id: &str, title: &str, text: &str, when: f64| Entry { id: id.into(), title: title.into(), place: "/tmp".into(), when, text: text.into() };
+    let all = vec![
+        entry("a", "make a deck", "we fixed the chat history so the app and bla share it", 3.0),
+        entry("b", "fixing history", "talked about something", 2.0),
+        entry("c", "weather", "sunny", 1.0),
+    ];
+    let ids: Vec<&str> = search(&all, "history").iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["b", "a"]);
+    assert_eq!(search(&all, "fixed history").iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["a"]);
+    assert_eq!(search(&all, "").len(), 3);
+    assert!(search(&all, "nothing like this").is_empty());
+}
+
+/// What the app keeps of a bla session: questions and answers only, and nothing before there is an answer.
+#[test]
+fn the_app_gets_questions_and_answers() {
+    use crate::llm::Message;
+    let mut s = crate::session::Session::new(std::path::Path::new("/tmp"), "m");
+    s.messages.push(Message::user("fix the history\nplease"));
+    assert!(crate::app_chats::chat_json(&s, "m").is_none());
+    s.messages.push(Message::tool("x", "tool output"));
+    s.messages.push(Message::assistant_text("Done."));
+    let chat = crate::app_chats::chat_json(&s, "m").unwrap();
+    assert_eq!(chat["title"], "fix the history");
+    assert_eq!(chat["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(chat["cliSession"], s.id.as_str());
 }

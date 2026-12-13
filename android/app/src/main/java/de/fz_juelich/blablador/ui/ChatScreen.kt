@@ -191,6 +191,7 @@ private sealed interface Page {
     data object Mcp : Page
     data object Tasks : Page
     data object Permissions : Page
+    data object Telegram : Page
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -343,7 +344,7 @@ fun ChatScreen(vm: ChatViewModel) {
         Page.Settings -> {
             SettingsScreen(vm, onOpenKnowledge = { open(Page.Knowledge()) }, onOpenVoices = { open(Page.Voices) },
                 onOpenDecision = { open(Page.Decision) }, onOpenMemory = { open(Page.Memory) }, onOpenSkills = { open(Page.Skills) }, onOpenMcp = { open(Page.Mcp) },
-                onOpenTasks = { open(Page.Tasks) }, onOpenPermissions = { open(Page.Permissions) },
+                onOpenTasks = { open(Page.Tasks) }, onOpenPermissions = { open(Page.Permissions) }, onOpenTelegram = { open(Page.Telegram) },
                 onWhatsNew = { pages.clear(); whatsNew = de.fz_juelich.blablador.data.WhatsNew.releases.firstOrNull() }, onClose = ::close)
             return
         }
@@ -363,6 +364,7 @@ fun ChatScreen(vm: ChatViewModel) {
         Page.Mcp -> { McpScreen(vm, onClose = ::close); return }
         Page.Tasks -> { TasksScreen(vm, onClose = ::close); return }
         Page.Permissions -> { PermissionsScreen(vm, onClose = ::close); return }
+        Page.Telegram -> { TelegramScreen(onClose = ::close); return }
         null -> {}
     }
 
@@ -1122,6 +1124,7 @@ private fun Composer(
                 PanelAction.Skills -> onNavigate(Page.Skills)
                 PanelAction.Tasks -> onNavigate(Page.Tasks)
                 PanelAction.Permissions -> onNavigate(Page.Permissions)
+                PanelAction.Telegram -> onNavigate(Page.Telegram)
             }
     }
     LaunchedEffect(actionRequest) { actionRequest?.let { onActionHandled(); runAction(it) } }
@@ -1346,7 +1349,8 @@ private fun UpdateBanner() {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text("Blablador ${current.version} is available", style = MaterialTheme.typography.titleSmall)
+            Text("Blablador ${current.version}" + (if (current.tagline.isNotEmpty()) " — ${current.tagline}" else " is available"),
+                style = MaterialTheme.typography.titleSmall)
             Text("You have ${Updates.currentVersion(context)}. Download and open the APK to update.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
         }

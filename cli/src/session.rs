@@ -18,6 +18,8 @@ pub struct Session {
     path: PathBuf,
     file: Option<File>,
     model: String,
+    /// The Blablador app chat this session carries on (`bla -r app:<id>`), until the app has linked them.
+    pub app_chat: Option<String>,
 }
 
 pub struct Summary {
@@ -39,7 +41,7 @@ impl Session {
     pub fn new(cwd: &Path, model: &str) -> Session {
         let (y, mo, d, h, mi, s) = util::utc_now();
         let id = format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}-{}", util::random_hex(6));
-        Session { path: dir().join(format!("{id}.jsonl")), id, cwd: cwd.to_path_buf(), messages: Vec::new(), file: None, model: model.into() }
+        Session { path: dir().join(format!("{id}.jsonl")), id, cwd: cwd.to_path_buf(), messages: Vec::new(), file: None, model: model.into(), app_chat: None }
     }
 
     pub fn open(id: &str) -> Result<Session, String> {
@@ -48,7 +50,7 @@ impl Session {
         }
         let path = dir().join(format!("{id}.jsonl"));
         let file = File::open(&path).map_err(|_| format!("no session {id}"))?;
-        let mut session = Session { id: id.into(), cwd: PathBuf::from("."), messages: Vec::new(), path, file: None, model: String::new() };
+        let mut session = Session { id: id.into(), cwd: PathBuf::from("."), messages: Vec::new(), path, file: None, model: String::new(), app_chat: None };
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue };
             match entry["type"].as_str() {
@@ -136,6 +138,11 @@ impl Session {
     pub fn replace(&mut self, messages: Vec<Message>) {
         self.append(json!({"type": "replace", "messages": messages}));
         self.messages = messages;
+    }
+
+    /// Whether there is a session with this id.
+    pub fn exists(id: &str) -> bool {
+        valid_id(id) && dir().join(format!("{id}.jsonl")).is_file()
     }
 
     pub fn list() -> Vec<Summary> {

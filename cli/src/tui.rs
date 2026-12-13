@@ -546,14 +546,15 @@ impl Screen {
 
     /// Starts talking: the microphone writes into the same channel the keyboard does, so a spoken
     /// question reaches the chat loop as a typed one. Returns what to tell the user.
-    pub fn start_voice(&mut self, endpoint: &str, key: String, language: Option<String>, cancel: Arc<AtomicBool>) -> Result<String, String> {
+    pub fn start_voice(&mut self, endpoint: &str, key: String, language: Option<String>, engine: crate::voice::Engine, cancel: Arc<AtomicBool>) -> Result<String, String> {
         self.stop_voice();
-        let voice = crate::voice::Voice::start(endpoint, key, language.clone(), None, self.send.clone(), cancel)?;
+        let voice = crate::voice::Voice::start(endpoint, key, language.clone(), engine, None, self.send.clone(), cancel)?;
         let watch = voice.watch();
         self.with(|s| s.voice = Some(watch));
         self.voice = Some(voice);
-        let language = language.map(|l| format!(" in {l}")).unwrap_or_default();
-        Ok(format!("Talking{language}. Say something; Esc stops the answer, /voice off ends it."))
+        let language = language.map(|l| format!(" in {l}")).unwrap_or_else(|| " in the language you speak first".into());
+        let reader = if engine == crate::voice::Engine::Drama { "Drama 3 reads the answers" } else { "this computer's voice reads the answers (/voice drama for Drama 3)" };
+        Ok(format!("Talking{language}; {reader}. Esc or \"stop\" in any language stops the answer, /voice off ends it."))
     }
 
     pub fn stop_voice(&mut self) -> bool {
@@ -1315,7 +1316,7 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
                 Span::styled(format!("  {symbol}  "), Style::default().fg(colour)),
                 Span::styled(format!("{:<14}", status.mode.label()), Style::default().fg(colour).add_modifier(Modifier::BOLD)),
                 Span::styled(meter, Style::default().fg(colour)),
-                Span::styled("   Esc stops it talking · /voice off", dim),
+                Span::styled("   Esc stops it (or drops what you are saying) · /voice off", dim),
             ])),
             Rect { x: 0, y, width: area.width, height: 1 },
         );
@@ -2369,13 +2370,18 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
                 let _ = execute!(std::io::stdout(), ratatui::crossterm::terminal::EndSynchronizedUpdate);
             }
         }
-        if !event::poll(Duration::from_millis(30)).unwrap_or(false) {
-            continue;
+        match event::poll(Duration::from_millis(30)) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            // The terminal is gone (its window was closed): nobody can type, read or stop bla any more,
+            // and voice mode would go on listening and talking to an empty room. Quit, as a hang-up does.
+            Err(_) => terminal_gone(),
         }
         // Handle everything that is waiting before drawing again.
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             match event::read() {
+                Err(_) => terminal_gone(),
                 Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => key(&mut s, k, &lines, &cancel),
                 Ok(Event::Mouse(m)) => mouse(&mut s, m, &lines),
                 Ok(Event::Paste(text)) => {
@@ -2399,6 +2405,12 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
         s.dirty = true;
     }
     restore();
+}
+
+/// The terminal went away under us: end bla (and voice mode with it) the way a hang-up would.
+fn terminal_gone() -> ! {
+    restore();
+    std::process::exit(129);
 }
 
 #[cfg(test)]

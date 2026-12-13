@@ -52,7 +52,7 @@ import de.fz_juelich.blablador.data.BlabladorApi
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(vm: ChatViewModel, onOpenKnowledge: () -> Unit, onOpenVoices: () -> Unit, onOpenDecision: () -> Unit, onOpenMemory: () -> Unit, onOpenSkills: () -> Unit, onOpenMcp: () -> Unit,
-                   onOpenTasks: () -> Unit, onOpenPermissions: () -> Unit, onWhatsNew: () -> Unit = {}, onClose: () -> Unit) {
+                   onOpenTasks: () -> Unit, onOpenPermissions: () -> Unit, onOpenTelegram: () -> Unit = {}, onWhatsNew: () -> Unit = {}, onClose: () -> Unit) {
     var key by remember { mutableStateOf(vm.apiKey) }
     var endpoint by remember { mutableStateOf(vm.endpoint) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -162,6 +162,10 @@ fun SettingsScreen(vm: ChatViewModel, onOpenKnowledge: () -> Unit, onOpenVoices:
                 Link("Connected tools (MCP)", "${vm.mcp.servers.size}", onOpenMcp)
                 Link("Scheduled tasks", "${vm.tasks.tasks.size}", onOpenTasks)
                 Link("Permissions", "", onOpenPermissions)
+            }
+
+            Section("Telegram", footer = "Chat with Blablador in Telegram, answered from your computer.") {
+                Link("Telegram", TelegramBot.saved(context).let { if (it.isEmpty()) "" else "@$it" }, onOpenTelegram)
             }
 
             Section("Web search", footer = "Lets the model search the web via search.blablador.fz-juelich.de when it needs current information.") {

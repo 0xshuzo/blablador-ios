@@ -16,6 +16,8 @@ pub enum Command {
     Knowledge,
     MemoryWindow,
     Settings,
+    /// Settings, at its Telegram section.
+    Telegram,
     Room,
     Proteins,
     /// The folder typed after it, if any; otherwise one is asked for.
@@ -42,6 +44,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("knowledge", "Manage knowledge bases"),
     ("folder", "The folder commands run in (/folder PATH)"),
     ("settings", "Open Settings"),
+    ("telegram", "Chat with Blablador in Telegram (set up in Settings)"),
     ("room", "3D room from photos"),
     ("proteins", "Fold, design and sample proteins"),
     ("proof", "Prove a theorem in Lean 4 (/proof STATEMENT, setup, paper SLUG, swarm, list)"),
@@ -89,6 +92,7 @@ pub fn parse(text: &str) -> Option<Command> {
         "memories" => Command::MemoryWindow,
         "knowledge" => Command::Knowledge,
         "settings" => Command::Settings,
+        "telegram" => Command::Telegram,
         "room" => Command::Room,
         "proteins" => Command::Proteins,
         "audit" => Command::Audit(expand(arg)),
@@ -123,6 +127,7 @@ mod tests {
     #[test]
     fn only_exact_names_are_commands() {
         assert_eq!(parse("/web"), Some(Command::Web(None)));
+        assert_eq!(parse("/telegram"), Some(Command::Telegram));
         assert_eq!(parse(" /WEB off "), Some(Command::Web(Some(false))));
         assert_eq!(parse("/audit /src/shop"), Some(Command::Audit("/src/shop".into())));
         assert_eq!(parse("/audit"), Some(Command::Audit(String::new())));
@@ -147,8 +152,8 @@ mod tests {
         assert_eq!(parse("/images"), None);
         assert_eq!(parse("/yolo"), Some(Command::AskMode("yolo")));
         assert_eq!(parse("/careful"), Some(Command::AskMode("careful")));
-        let names: Vec<&str> = suggestions("/t").iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["text", "talk"]);
+        let names: Vec<&str> = suggestions("/ta").iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["talk"]);
     }
 
     #[test]
