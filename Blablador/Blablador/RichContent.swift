@@ -48,6 +48,9 @@ struct WebBlock: View {
         <style>
         :root { color-scheme: light dark; }
         html, body { margin: 0; padding: 0; background: transparent; }
+        html { overflow-y: hidden; }
+        /* flow-root keeps children's margins (e.g. .katex-display) inside the measured box. */
+        #content { display: flow-root; }
         body { font: \(Int(fontSize))px -apple-system, system-ui, sans-serif; line-height: 1.45; color: CanvasText; overflow-x: auto; }
         #content > :first-child { margin-top: 0; } #content > :last-child { margin-bottom: 0; }
         a { color: #8b5cf6; }
@@ -62,6 +65,8 @@ struct WebBlock: View {
           window.webkit.messageHandlers.size.postMessage(h);
         }
         new ResizeObserver(reportSize).observe(document.getElementById('content'));
+        // KaTeX's fonts are taller than the body font; measure again once they arrive.
+        if (document.fonts) { document.fonts.ready.then(reportSize); document.fonts.addEventListener('loadingdone', reportSize); }
         let mermaidReady = false;
         async function render(text, kind) {
           const box = document.getElementById('content');
