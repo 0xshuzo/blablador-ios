@@ -581,7 +581,7 @@ fn commands_get_no_pager_and_no_password_prompt() {
 #[test]
 fn sessions_are_found_by_what_was_said() {
     use crate::picker::{search, Entry};
-    let entry = |id: &str, title: &str, text: &str, when: f64| Entry { id: id.into(), title: title.into(), place: "/tmp".into(), when, text: text.into() };
+    let entry = |id: &str, title: &str, text: &str, when: f64| Entry { id: id.into(), branch: None, local: false, preview: text.into(), title: title.into(), place: "/tmp".into(), when, text: text.into() };
     let all = vec![
         entry("a", "make a deck", "we fixed the chat history so the app and bla share it", 3.0),
         entry("b", "fixing history", "talked about something", 2.0),
@@ -651,4 +651,17 @@ fn the_same_call_over_and_over_is_pointed_out() {
     assert!(!results(2).iter().any(|r| r.contains("exact call")), "twice is fine");
     assert!(results(3).last().unwrap().contains("this exact call 3 times"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn resume_flags_keep_the_question_separate() {
+    let parse = |args: &[&str]| crate::parse(args.iter().map(|s| s.to_string()).collect());
+    let a = parse(&["-r", "--all", "history changes"]).unwrap();
+    assert!(a.all && a.words.is_empty());
+    assert_eq!(a.resume.as_deref(), Some("history changes"));
+    let b = parse(&["--resume", "session-id", "next question"]).unwrap();
+    assert_eq!(b.resume.as_deref(), Some("session-id"));
+    assert_eq!(b.words, ["next question"]);
+    assert_eq!(parse(&["-r"]).unwrap().resume.as_deref(), Some(""));
+    assert!(parse(&["--all"]).is_err());
 }

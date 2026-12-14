@@ -20,12 +20,17 @@ pub struct Session {
     model: String,
     /// The Blablador app chat this session carries on (`bla -r app:<id>`), until the app has linked them.
     pub app_chat: Option<String>,
+    /// Display fallback for a conversation imported from the Mac app.
+    pub app_title: Option<String>,
+    /// The model and prompt size of the last request since the conversation was last rewritten (compaction).
+    pub usage: Option<(String, u64)>,
 }
 
 pub struct Summary {
     pub id: String,
     pub cwd: String,
     pub title: String,
+    pub branch: Option<String>,
     pub modified: SystemTime,
 }
 
@@ -37,11 +42,82 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// Separate names keep the append-only log and its activity timestamp intact for `bla -c`.
+fn name_path(id: &str) -> PathBuf {
+    dir().join(format!("{id}.name"))
+}
+
+fn custom_name(id: &str) -> Option<String> {
+    let name = std::fs::read_to_string(name_path(id)).ok()?;
+    (!name.trim().is_empty() && !name.contains(char::is_control)).then_some(name)
+}
+
+fn validate_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.contains(char::is_control) || name.trim().chars().count() > 120 {
+        return Err("Choose a single-line name of 1–120 characters.".into());
+    }
+    Ok(())
+}
+
+pub fn rename(id: &str, name: &str) -> Result<(), String> {
+    if !Session::exists(id) {
+        return Err("Only saved bla sessions can be renamed.".into());
+    }
+    let path = name_path(id);
+    if name == "--reset" {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    validate_name(name)?;
+    let name = name.trim();
+    let tmp = dir().join(format!(".{id}-{}.tmp", util::random_hex(12)));
+    crate::secret::write_private(&tmp, name.as_bytes()).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        format!("Could not save name: {e}")
+    })
+}
+
+/// Removes a saved session and its name. There is no undo, so callers confirm first.
+pub fn delete(id: &str) -> Result<(), String> {
+    if !valid_id(id) || !Session::exists(id) {
+        return Err("Only saved bla sessions can be deleted.".into());
+    }
+    std::fs::remove_file(dir().join(format!("{id}.jsonl"))).map_err(|e| format!("Could not delete: {e}"))?;
+    match std::fs::remove_file(name_path(id)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Deleted the log, but not its name: {e}")),
+    }
+}
+
+fn first_line(text: &str) -> Option<String> {
+    let line = text.trim().lines().next()?;
+    Some(line.chars().filter(|c| !c.is_control()).take(70).collect())
+}
+
 impl Session {
+    pub fn title(&self) -> String {
+        custom_name(&self.id)
+            .or_else(|| self.app_title.clone())
+            .or_else(|| self.messages.iter().find(|m| m.role == "user").and_then(|m| first_line(&m.content)))
+            .unwrap_or_else(|| self.id.clone())
+    }
+
+    pub fn rename(&mut self, name: &str) -> Result<(), String> {
+        if self.file.is_none() && !self.path.exists() && name != "--reset" {
+            validate_name(name)?;
+            self.ensure_file();
+        }
+        rename(&self.id, name)
+    }
+
     pub fn new(cwd: &Path, model: &str) -> Session {
         let (y, mo, d, h, mi, s) = util::utc_now();
         let id = format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}-{}", util::random_hex(6));
-        Session { path: dir().join(format!("{id}.jsonl")), id, cwd: cwd.to_path_buf(), messages: Vec::new(), file: None, model: model.into(), app_chat: None }
+        Session { path: dir().join(format!("{id}.jsonl")), id, cwd: cwd.to_path_buf(), messages: Vec::new(), file: None, model: model.into(), app_chat: None, app_title: None, usage: None }
     }
 
     pub fn open(id: &str) -> Result<Session, String> {
@@ -50,12 +126,13 @@ impl Session {
         }
         let path = dir().join(format!("{id}.jsonl"));
         let file = File::open(&path).map_err(|_| format!("no session {id}"))?;
-        let mut session = Session { id: id.into(), cwd: PathBuf::from("."), messages: Vec::new(), path, file: None, model: String::new(), app_chat: None };
+        let mut session = Session { id: id.into(), cwd: PathBuf::from("."), messages: Vec::new(), path, file: None, model: String::new(), app_chat: None, app_title: None, usage: None };
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue };
             match entry["type"].as_str() {
                 Some("meta") => {
                     session.cwd = PathBuf::from(entry["cwd"].as_str().unwrap_or("."));
+                    session.app_title = entry["app_title"].as_str().and_then(first_line);
                     session.model = entry["model"].as_str().unwrap_or_default().into();
                 }
                 Some("message") => {
@@ -66,7 +143,11 @@ impl Session {
                 Some("replace") => {
                     if let Ok(list) = serde_json::from_value(entry["messages"].clone()) {
                         session.messages = list;
+                        session.usage = None;
                     }
+                }
+                Some("usage") => {
+                    session.usage = entry["input"].as_u64().map(|n| (entry["model"].as_str().unwrap_or_default().into(), n));
                 }
                 _ => {}
             }
@@ -99,7 +180,7 @@ impl Session {
         self.replace(fixed);
     }
 
-    fn append(&mut self, entry: Value) {
+    fn ensure_file(&mut self) {
         if self.file.is_none() {
             let _ = std::fs::create_dir_all(dir());
             #[cfg(unix)]
@@ -117,13 +198,18 @@ impl Session {
             }
             self.file = options.open(&self.path).ok();
             if fresh {
+                let branch = crate::plugins::context::git_branch(&self.cwd);
                 let meta = json!({"type": "meta", "id": self.id, "cwd": self.cwd, "model": self.model,
-                                  "created": util::timestamp(), "version": env!("CARGO_PKG_VERSION")});
+                                  "branch": branch, "app_title": self.app_title, "created": util::timestamp(), "version": env!("CARGO_PKG_VERSION")});
                 if let Some(f) = self.file.as_mut() {
                     let _ = writeln!(f, "{meta}");
                 }
             }
         }
+    }
+
+    fn append(&mut self, entry: Value) {
+        self.ensure_file();
         if let Some(f) = self.file.as_mut() {
             let _ = writeln!(f, "{entry}");
         }
@@ -135,9 +221,24 @@ impl Session {
     }
 
     /// Records a rewritten history (after compaction).
+    /// Remembers how large the last prompt was, so /context has a measurement after a resume.
+    pub fn record_usage(&mut self, model: &str, input: u64) {
+        if input > 0 {
+            self.append(json!({"type": "usage", "model": model, "input": input}));
+            self.usage = Some((model.into(), input));
+        }
+    }
+
+    /// A rough size of the conversation (about four characters a token) for when nothing was measured.
+    pub fn estimated_tokens(&self) -> u64 {
+        let chars: usize = self.messages.iter().map(|m| m.content.chars().count() + m.tool_calls.iter().map(|c| c.arguments.chars().count()).sum::<usize>()).sum();
+        (chars / 4) as u64
+    }
+
     pub fn replace(&mut self, messages: Vec<Message>) {
         self.append(json!({"type": "replace", "messages": messages}));
         self.messages = messages;
+        self.usage = None;
     }
 
     /// Whether there is a session with this id.
@@ -154,26 +255,45 @@ impl Session {
                 continue;
             }
             let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else { continue };
+            if !valid_id(&id) { continue; }
+            let mut branch = None;
             let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
             let (mut cwd, mut title) = (String::new(), String::new());
             if let Ok(file) = File::open(&path) {
                 for line in BufReader::new(file).lines().map_while(Result::ok).take(50) {
                     let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                     if v["type"] == "meta" {
+                        branch = v["branch"].as_str().map(String::from);
+                        title = v["app_title"].as_str().and_then(first_line).unwrap_or_default();
                         cwd = v["cwd"].as_str().unwrap_or_default().into();
                     } else if v["type"] == "message" && v["message"]["role"] == "user" {
-                        title = v["message"]["content"].as_str().unwrap_or_default().lines().next().unwrap_or_default().chars().take(70).collect();
+                        if title.is_empty() {
+                            title = v["message"]["content"].as_str().and_then(first_line).unwrap_or_default();
+                        }
                         break;
                     }
                 }
             }
-            out.push(Summary { id, cwd, title, modified });
+            let title = custom_name(&id).unwrap_or_else(|| if title.is_empty() { id.clone() } else { title });
+            out.push(Summary { id, cwd, title, branch, modified });
         }
         out.sort_by(|a, b| b.modified.cmp(&a.modified));
         out
     }
 
     /// The most recent session started in `cwd`.
+    /// The one session whose title is exactly `name` (ignoring case), so `bla -r "my name"` needn't open the picker.
+    /// Two with the same title are ambiguous, and then the picker decides.
+    pub fn by_name(name: &str) -> Option<String> {
+        let name = name.trim().to_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        let mut found = Session::list().into_iter().filter(|s| s.title.to_lowercase() == name);
+        let first = found.next()?;
+        found.next().is_none().then_some(first.id)
+    }
+
     pub fn last_in(cwd: &Path) -> Option<String> {
         Session::list().into_iter().find(|s| Path::new(&s.cwd) == cwd).map(|s| s.id)
     }
@@ -182,6 +302,112 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_keeps_the_log_id_and_last_active_session() {
+        let cwd = util::test_home().join(util::random_hex(10));
+        let mut a = Session::new(&cwd, "model");
+        a.push(Message::user("Original question\nsecond line"));
+        let mut b = Session::new(&cwd, "model");
+        b.push(Message::user("Second session"));
+        let older = SystemTime::now() - std::time::Duration::from_secs(60);
+        a.file.as_ref().unwrap().set_modified(older).unwrap();
+        let log = std::fs::read(&a.path).unwrap();
+        let before = a.path.metadata().unwrap().modified().unwrap();
+        a.rename("  日本語 🥔  ").unwrap();
+        b.rename("日本語 🥔").unwrap();
+        assert_eq!(Session::last_in(&cwd).as_deref(), Some(b.id.as_str()));
+        assert_eq!(Session::open(&a.id).unwrap().title(), "日本語 🥔");
+        assert_eq!(Session::list().iter().filter(|s| s.cwd == cwd.to_string_lossy() && s.title == "日本語 🥔").count(), 2);
+        a.rename("Changed").unwrap();
+        assert_eq!(std::fs::read(&a.path).unwrap(), log);
+        assert_eq!(a.path.metadata().unwrap().modified().unwrap(), before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(name_path(&a.id).metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        a.rename("--reset").unwrap();
+        assert_eq!(a.title(), "Original question");
+        assert_eq!(b.title(), "日本語 🥔");
+    }
+
+    #[test]
+    fn the_last_prompt_size_survives_a_resume_and_ends_at_a_rewrite() {
+        let mut s = Session::new(Path::new("/test"), "m");
+        s.push(Message::user("x".repeat(400).as_str()));
+        assert_eq!(s.estimated_tokens(), 100);
+        s.record_usage("m", 0);
+        assert!(s.usage.is_none());
+        s.record_usage("m", 4321);
+        assert_eq!(Session::open(&s.id).unwrap().usage, Some(("m".into(), 4321)));
+        s.replace(vec![Message::user("summary")]);
+        assert!(Session::open(&s.id).unwrap().usage.is_none());
+    }
+
+    #[test]
+    fn a_unique_exact_name_finds_its_session() {
+        let cwd = util::test_home().join(util::random_hex(10));
+        let (mut a, mut b) = (Session::new(&cwd, "m"), Session::new(&cwd, "m"));
+        a.push(Message::user("first"));
+        b.push(Message::user("second"));
+        let name = format!("Unique {}", util::random_hex(6));
+        a.rename(&name).unwrap();
+        assert_eq!(Session::by_name(&name.to_uppercase()).as_deref(), Some(a.id.as_str()));
+        b.rename(&name).unwrap();
+        assert_eq!(Session::by_name(&name), None);
+        assert_eq!(Session::by_name("  "), None);
+    }
+
+    #[test]
+    fn delete_removes_the_log_and_name_of_one_session_only() {
+        let cwd = util::test_home().join(util::random_hex(10));
+        let mut a = Session::new(&cwd, "m");
+        a.push(Message::user("one"));
+        let mut b = Session::new(&cwd, "m");
+        b.push(Message::user("two"));
+        a.rename("Named").unwrap();
+        delete(&a.id).unwrap();
+        assert!(!Session::exists(&a.id) && !name_path(&a.id).exists());
+        assert!(Session::exists(&b.id));
+        assert!(delete(&a.id).is_err() && delete("../x").is_err());
+    }
+
+    #[test]
+    fn new_sessions_can_be_named_before_an_answer() {
+        let mut s = Session::new(Path::new("/test"), "m");
+        for bad in [" ", "line\nbreak", "bad\x1b[0m", &"x".repeat(121)] {
+            assert!(s.rename(bad).is_err());
+        }
+        assert!(!s.path.exists());
+        assert!(rename("../other", "name").is_err());
+        s.rename("Work").unwrap();
+        assert_eq!(Session::open(&s.id).unwrap().title(), "Work");
+        s.push(Message::user("question"));
+        s.replace(vec![Message::user("summary")]);
+        assert_eq!(Session::open(&s.id).unwrap().title(), "Work");
+    }
+
+    #[test]
+    fn legacy_logs_and_imported_titles_need_no_migration() {
+        let mut s = Session::new(Path::new("/test"), "m");
+        std::fs::create_dir_all(dir()).unwrap();
+        let log = r#"{"type":"meta","cwd":"/test","model":"m"}
+{"type":"message","message":{"role":"user","content":"Legacy question"}}
+"#;
+        crate::secret::write_private(&s.path, log.as_bytes()).unwrap();
+        let old = Session::list().into_iter().find(|row| row.id == s.id).unwrap();
+        assert_eq!(old.title, "Legacy question");
+        assert_eq!(old.branch, None);
+        s.rename("Named later").unwrap();
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), log);
+        let mut imported = Session::new(Path::new("/test"), "m");
+        imported.app_title = Some("From Mac".into());
+        imported.push(Message::user("First message"));
+        imported.rename("Local").unwrap();
+        imported.rename("--reset").unwrap();
+        assert_eq!(Session::open(&imported.id).unwrap().title(), "From Mac");
+    }
 
     #[test]
     fn round_trips_and_replaces() {

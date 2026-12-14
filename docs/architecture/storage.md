@@ -56,6 +56,21 @@ them with `bla -r`. `bla -r app:<id>` imports the conversation into a CLI sessio
 and links subsequent turns back to that chat. For isolated tests set `BLABLADOR_APP` to an existing
 test executable. A missing file falls back to normal discovery.
 
+## CLI sessions
+
+[Session files](../../cli/src/session.rs) are append-only logs in `BLA_HOME/sessions/<id>.jsonl`. The header
+records the folder, the model and, for new sessions, the Git branch. Older logs have no branch, and the CLI
+shows none rather than guessing. Two kinds of line are not messages: `replace` (a compaction) and `usage`
+(the model and prompt size of the last request, which a `replace` clears). Only the CLI reads these logs. The
+Mac app receives history through `--chats put`, not from the files.
+
+A custom name from `/rename` or the picker is a separate private `<id>.name` file, so renaming never changes a
+log or the modified time that `bla -c` uses to find the last session. Deleting a session removes both files and
+cannot be undone. The title shown is the custom name, then an imported app title, then the first prompt, then
+the id. `bla -r` lists the current project first, using [project_root](../../cli/src/config.rs) except that
+`~/.bla` does not make the home folder one project. `--all` or Ctrl+A shows every project and Mac chats, and an
+exact name resumes without opening the picker.
+
 ## Memory and search
 
 The [CLI memory plugin](../../cli/src/plugins/memory.rs) first looks for the native app on Mac. When found, it

@@ -10,7 +10,7 @@
 | `-e, --effort LEVEL` | thinking: off, low, medium, high, max |
 | `-s, --system TEXT` | extra instructions |
 | `-t, --thinking` | show the thinking in one-shot mode (a chat always shows it, dimmed) |
-| `-c` / `-r [ID or search terms]` | Continue the last session here or resume by ID. Use `bla -r` for the picker. On Mac it also lists [app chats](../../docs/architecture/storage.md#interactive-cli-history-on-mac). |
+| `-c` / `-r [ID, name or search terms]` | Continue the last session here, or resume by ID or exact name. `bla -r` opens a picker of this project's sessions; `--all` shows every project. In the picker Ctrl+A toggles all projects, Ctrl+B filters by Git branch, Ctrl+P previews, Ctrl+R renames and Ctrl+D deletes after a second Ctrl+D. On Mac it also lists [app chats](../../docs/architecture/storage.md#interactive-cli-history-on-mac). |
 | `--mode MODE` | default, careful, plan, yolo |
 | `-y, --yes` | approve everything that would ask |
 | `--no-tools` | just answer |
@@ -47,8 +47,10 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 
 | To… | Use |
 | --- | --- |
-| Start fresh or return to a conversation | `/new`, `/sessions`, `/resume ID` |
-| Inspect or change the model | `/models`, `/model ID`, `/effort high` |
+| Start fresh or return to a conversation | `/new`, `/sessions`, `/resume` (a picker, or `/resume ID`) |
+| Name the session | `/rename NAME`, or `/rename --reset` for the automatic title |
+| See where the session stands | `/status` (session, model, context and permissions), `/context` (how full the window is) |
+| Inspect or change the model | `/models`, `/model ID`, `/effort` (a list of levels) or `/effort high` |
 | Change credentials without quitting | `/login` |
 | Attach a file or run a command yourself | `@path` or `!command`, whose output goes to the model |
 | View or change approval settings | `/mode` or `/mode careful`. See [permissions](configuration.md#permissions). |

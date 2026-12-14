@@ -26,7 +26,9 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/model` `/models` | Model menu | Model picker | Model menu | Model picker | List or select a model. The CLI can save a default. |
 | `/effort` | Model menu | Thinking selector | Model menu | Model picker | CLI saves its default. GUI levels depend on the model. |
 | `/new` | New chat | New chat | New chat | New chat | Starts a new session or conversation. |
-| `/sessions` `/resume` | History | History | History | History | Only the native Mac app has a [chat bridge](architecture/storage.md#interactive-cli-history-on-mac) with the CLI. |
+| `/sessions` `/resume` | History | History | History | History | The CLI opens a picker of this project's sessions. Only the native Mac app has a [chat bridge](architecture/storage.md#interactive-cli-history-on-mac) with the CLI. |
+| `/rename` | — | — | — | — | CLI only: names the session. |
+| `/status` `/context` | — | — | — | — | CLI only: session, model and how full the context window is. |
 | `/login` | Settings | Settings | Settings | Settings | Authenticate or replace a key. |
 | `/voice` | `/talk` | `/talk` | `/talk` | `/talk` | Live conversation. Audio engines and interruption rules differ. |
 | `/steer` | Steer button | — | Steer button | Steer button | CLI injects a message during the turn. The button stops the reply and sends the queued message. |

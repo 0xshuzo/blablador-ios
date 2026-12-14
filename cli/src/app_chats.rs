@@ -79,7 +79,7 @@ pub fn list() -> Vec<(String, String, f64)> {
         .collect()
 }
 
-/// The same with everything said in each chat, lowercase, for searching (`Blablador --chats list full`).
+/// The same with text for search and preview (`Blablador --chats list full`).
 pub fn list_full() -> Vec<(String, String, f64, String)> {
     let Some(Value::Array(chats)) = run(&["list", "full"]) else { return Vec::new() };
     chats
@@ -90,7 +90,7 @@ pub fn list_full() -> Vec<(String, String, f64, String)> {
                 format!("app:{}", c["id"].as_str().unwrap_or_default()),
                 c["title"].as_str().unwrap_or_default().to_string(),
                 c["updated"].as_f64().unwrap_or(0.0),
-                c["text"].as_str().unwrap_or_default().to_lowercase(),
+                c["text"].as_str().unwrap_or_default().to_owned(),
             )
         })
         .collect()
@@ -101,6 +101,7 @@ pub fn open(id: &str, cwd: &std::path::Path, model: &str) -> Result<Session, Str
     let uuid = id.trim_start_matches("app:");
     let chat = run(&["get", uuid]).ok_or_else(|| format!("No chat {id} in the Blablador app."))?;
     let mut session = Session::new(cwd, chat["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(model));
+    session.app_title = chat["title"].as_str().filter(|t| !t.trim().is_empty()).map(String::from);
     session.app_chat = chat["id"].as_str().map(String::from);
     for m in chat["messages"].as_array().into_iter().flatten() {
         let content = m["content"].as_str().unwrap_or_default();

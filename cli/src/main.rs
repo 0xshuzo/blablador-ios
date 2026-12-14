@@ -60,7 +60,9 @@ Options:
   -t, --thinking        show the model's thinking
   -c, -C, --continue    continue the last session in this folder, shown again
   -r, --resume [ID|WORDS]  resume a session: alone, a picker of bla's sessions and the app's chats;
-                        with words, the picker searching everything said for them
+                        with a session's exact name, that session; with other words, the picker
+                        searching everything said for them
+      --all             with -r, include all projects and Mac app chats
       --mode MODE       permissions: default (edits allowed), careful, plan or yolo
   -y, --yes             approve everything that would ask (careful)
       --no-tools        just answer, without tools
@@ -87,6 +89,7 @@ struct Args {
     thinking: bool,
     continue_last: bool,
     resume: Option<String>,
+    all: bool,
     mode: Option<String>,
     yes: bool,
     no_tools: bool,
@@ -119,6 +122,12 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "-c" | "-C" | "--continue" | "-continue" => a.continue_last = true,
             // Alone, or with words that aren't a session id: the picker (searching for those words).
             "-r" | "--resume" => a.resume = Some(if it.peek().is_some_and(|v| !v.starts_with('-')) { it.next().unwrap_or_default() } else { String::new() }),
+            "--all" => {
+                a.all = true;
+                if a.resume.as_deref() == Some("") && it.peek().is_some_and(|v| !v.starts_with('-')) {
+                    a.resume = it.next();
+                }
+            }
             "--mode" => a.mode = Some(value(&mut it, &arg)?),
             "-y" | "--yes" => a.yes = true,
             "--no-tools" => a.no_tools = true,
@@ -150,6 +159,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             _ => a.words.push(arg),
         }
     }
+    if a.all && a.resume.is_none() { return Err("--all requires --resume".into()); }
     Ok(a)
 }
 
@@ -259,8 +269,13 @@ fn main() {
         // Not an id: choose (or search for) the conversation in the picker.
         let id = if id.starts_with("app:") || Session::exists(id) {
             id.clone()
+        } else if let Some(named) = Session::by_name(id) {
+            named
         } else {
-            picker::pick(id).unwrap_or_else(|| std::process::exit(0))
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() || args.json {
+                fail("An interactive terminal is required to pick a session. Use bla sessions, then bla -r ID.");
+            }
+            picker::pick(&cwd, id, args.all).unwrap_or_else(|| std::process::exit(0))
         };
         let id = &id;
         Some(if id.starts_with("app:") {
@@ -664,15 +679,36 @@ fn serve(agent: &mut Agent, settings: &Settings, args: &Args) -> Result<(), Stri
     )
 }
 
+fn window_of(agent: &Agent) -> (u64, &'static str) {
+    let reported = agent.provider.context_length(&agent.model);
+    (context::resolve(&agent.model, reported), if reported.is_some() { "reported" } else { "estimated" })
+}
+
+/// 42358 -> "42,358".
+fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 const CHAT_HELP: &str = "/help         this list
 /new          start a new session
 /sessions     recent sessions
-/resume ID    continue a session
+/resume [ID|WORDS]  pick or resume a conversation
+/rename [NAME]  name this session (--reset restores the automatic title)
+/status       show session, model and token counts
+/context      show how full the model's context window is
 /login        give or change the API key
 /model [ID [EFFORT]]  list the provider's models, or switch (shows its context size)
 /models       list the models
 /decide [SITUATION]  ask the decision model (alias-clef) a few questions, step by step
-/effort LEVEL thinking effort: off, low, medium, high, max
+/effort [LEVEL]  choose the thinking effort (off, low, medium, high, max)
 /voice [LANG] talk instead of typing (/voice off ends it)
 /steer TEXT   tell the model something while it answers, without stopping it
 /tools        the tools the model has
@@ -815,16 +851,109 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         screen.notice("Key saved. Ask your question.");
                     }
                 }
-                "resume" => match if args.starts_with("app:") { app_chats::open(args, &agent.session.cwd, &agent.model) } else { Session::open(args) } {
-                    // Another folder has its own settings, trust and plugins: start bla there instead.
-                    Ok(s) if s.cwd != agent.session.cwd => screen.error(&format!("That session is in {}; run bla -r {args} there.", s.cwd.display())),
-                    Ok(s) => {
-                        let n = s.messages.len();
-                        agent.switch(s);
-                        screen.notice(&format!("Resumed ({n} messages)."));
+                "rename" => {
+                    let name = if args.is_empty() {
+                        let Some(name) = screen.session_dialog(picker::Dialog::rename(agent.session.title())) else { continue };
+                        name
+                    } else {
+                        args.to_owned()
+                    };
+                    match agent.session.rename(&name) {
+                        Ok(()) => screen.notice(&format!("Session: {}", agent.session.title())),
+                        Err(e) => screen.error(&e),
                     }
-                    Err(e) => screen.error(&e),
-                },
+                }
+                "context" | "status" => {
+                    let (_, output) = screen.usage_counts();
+                    let (window, source) = window_of(agent);
+                    // What a request carries besides the conversation: the system prompt and every tool's schema.
+                    let system = agent.system_prompt().chars().count() as u64 / 4;
+                    let tools = serde_json::to_string(&agent.host.schemas()).map(|t| t.chars().count() as u64 / 4).unwrap_or(0);
+                    let messages = agent.session.estimated_tokens();
+                    let guess = system + tools + messages;
+                    let (used, how) = match &agent.session.usage {
+                        Some((model, n)) if *model == agent.model => (*n, "measured on the last request".to_string()),
+                        Some((model, _)) => (guess, format!("estimated; the last measurement was on {model}")),
+                        None => (guess, "estimated, about 4 characters a token".into()),
+                    };
+                    let mut context = vec![picker::Row::Pair("Window", format!("{} tokens ({source})", group(window)))];
+                    context.push(picker::Row::Pair("In context", format!("{} tokens ({how})", group(used))));
+                    if window > 0 {
+                        let fraction = (used as f64 / window as f64).min(1.0);
+                        context.push(picker::Row::Meter(fraction, format!("{:.1}%", fraction * 100.0)));
+                    }
+                    let breakdown = if name == "status" {
+                        // /status is one page: the three parts share a row.
+                        vec![picker::Row::Pair("Made of", format!("system ≈ {} · tools ≈ {} · messages ≈ {}", group(system), group(tools), group(messages)))]
+                    } else {
+                        vec![
+                            picker::Row::Pair("System", format!("≈ {} tokens: instructions, memory, skills", group(system))),
+                            picker::Row::Pair("Tools", format!("≈ {} tokens: definitions of the tools it can call", group(tools))),
+                            picker::Row::Pair("Messages", format!("≈ {} tokens: {} messages and tool results", group(messages), agent.session.messages.len())),
+                            picker::Row::Note("Every request sends all three. Drops after /compact.".into()),
+                        ]
+                    };
+                    context.extend(breakdown);
+                    let mut sections = Vec::new();
+                    if name == "status" {
+                        let permissions = match (agent.host.immediate())("mode", "") {
+                            Some(Ok(text)) => text.trim_start_matches("Permission mode:").trim().to_string(),
+                            _ => "unavailable".into(),
+                        };
+                        let project = config::project_root(&agent.session.cwd);
+                        let branch = plugins::context::git_branch(&agent.session.cwd).map(|b| format!(" · ⎇ {b}")).unwrap_or_default();
+                        let project_name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        sections.push(("Session".to_string(), vec![
+                            picker::Row::Pair("Name", agent.session.title()),
+                            picker::Row::Pair("ID", agent.session.id.clone()),
+                            picker::Row::Pair("Project", format!("{project_name}{branch}")),
+                            picker::Row::Pair("Folder", agent.session.cwd.display().to_string()),
+                        ]));
+                        sections.push(("Model".to_string(), vec![picker::Row::Pair(
+                            "Model", format!("{} · effort {}", agent.model, agent.effort.as_deref().unwrap_or("default")))]));
+                        sections.push(("Context".to_string(), context));
+                        sections.push(("Usage".to_string(), vec![
+                            picker::Row::Pair("Messages", format!("{} · {} output tokens since opening", agent.session.messages.len(), group(output))),
+                            picker::Row::Pair("Permissions", permissions),
+                        ]));
+                    } else {
+                        sections.push(("Model".to_string(), vec![
+                            picker::Row::Pair("Model", agent.model.clone()),
+                            picker::Row::Pair("Effort", agent.effort.clone().unwrap_or_else(|| "default".into())),
+                        ]));
+                        sections.push(("Context".to_string(), context));
+                    }
+                    let title = if name == "status" { "Session status" } else { "Context" };
+                    let panel = picker::Panel { title: title.into(), sections };
+                    // /context is plain output, so scripted and queued input never waits on a window.
+                    if name == "context" {
+                        screen.say(&panel.text());
+                    } else {
+                        screen.session_dialog(picker::Dialog::panel(panel));
+                    }
+                }
+                "resume" => {
+                    let id = if args.starts_with("app:") || Session::exists(args) {
+                        args.to_string()
+                    } else {
+                        let dialog = picker::Dialog::new(&agent.session.cwd, if args == "--all" { "" } else { args }, args == "--all").keeping(&agent.session.id);
+                        let Some(id) = screen.session_dialog(dialog) else { continue };
+                        id
+                    };
+                    let args = id.as_str();
+                    match if args.starts_with("app:") { app_chats::open(args, &agent.session.cwd, &agent.model) } else { Session::open(args) } {
+                        // Another folder has its own settings, trust and plugins: start bla there instead.
+                        Ok(s) if s.cwd != agent.session.cwd => screen.error(&format!("That session is in {}; run bla -r {args} there.", s.cwd.display())),
+                        Ok(s) => {
+                            let n = s.messages.len();
+                            agent.switch(s);
+                            screen.clear();
+                            replay(&mut screen, &agent);
+                            screen.notice(&format!("Resumed ({n} messages)."));
+                        }
+                        Err(e) => screen.error(&e),
+                    }
+                }
                 // Embedders, image models and the molecular job APIs are all in /v1/models; none of them answers a question.
                 "model" | "models" if args.is_empty() => match agent.provider.models_with_context() {
                     Ok(list) => {
@@ -886,7 +1015,23 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     screen.set_info(&agent.model, agent.effort.as_deref(), &cwd);
                     screen.notice(&format!("Effort: {args}"));
                 }
-                "effort" => screen.say(&format!("Effort: {} (off, low, medium, high, max)", agent.effort.as_deref().unwrap_or("the model's default"))),
+                // Every level is offered for every model: the endpoint's /models doesn't say which models think.
+                // TODO: Blablador aliases change which model they point to, and /models reports no effort levels, so every
+                // level is offered for every model and some are ignored or refused. Show only the levels a model takes
+                // once /models reports them, as it does max_model_len.
+                "effort" if args.is_empty() => {
+                    let current = agent.effort.as_deref();
+                    let note = |level: &str| match level {
+                        "off" => "no thinking, fastest",
+                        "low" => "a little thinking",
+                        "medium" => "balanced",
+                        "high" => "thorough",
+                        _ => "sent as high for now",
+                    };
+                    let choices = EFFORTS.iter().map(|e| (e.to_string(), e.to_string(), note(e).to_string(), current == Some(*e))).collect();
+                    screen.pick(tui::Picker::new("Thinking effort", "effort", choices));
+                }
+                "effort" => screen.error(&format!("Effort is one of {}.", EFFORTS.join(", "))),
                 "voice" if args == "off" || args == "stop" => {
                     if screen.stop_voice() {
                         agent.spoken = false;
