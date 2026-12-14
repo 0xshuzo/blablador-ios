@@ -77,6 +77,10 @@ for development.
 
 ## Installation
 
+[Documentation](https://surak.github.io/blablador-ios/guide.html) ·
+[Examples](https://surak.github.io/blablador-ios/guide.html#examples) ·
+[Terminal walkthrough](https://surak.github.io/blablador-ios/guide.html#cli)
+
 ### Mac with Homebrew
 
 ```bash
