@@ -8,8 +8,8 @@ description: Trace a Blablador feature across clients to find differences in beh
 Start with a user action and expected result, for example changing thinking effort on the selected model. Use
 `docs/architecture/README.md` and `.claude/rules/cross-platform.md` from the repository root.
 
-1. Locate the visible entry points in each relevant client. Search menu labels, slash names, aliases and
-   settings. A missing slash command can coexist with a working picker.
+1. For command changes, first find the row in `docs/commands.md`. Locate the visible entry points in each
+   relevant client. Search menu labels, slash names, aliases and settings. A missing slash command can coexist with a working picker.
 2. Trace the action through parsing, state mutation, persistence and the outgoing request. Distinguish an
    independent implementation from a shared library call or a `bla` subprocess. For JSON events check both
    producers and readers.

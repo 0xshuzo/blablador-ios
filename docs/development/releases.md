@@ -45,7 +45,8 @@ tagline from the release name for their banners. Check [Swift](../../Tests/Blabl
 
 - [Desktop](../../.github/workflows/desktop.yml) packages the Rust app and matching `bla` together for Windows
   and Linux x86-64/ARM64 and macOS ARM64. It also builds standalone CLI assets, including macOS x86-64, and
-  updates the checksum manifest. Check both CLI archives and the bare `bla-<version>-<platform>` executables
+  updates the checksum manifest. Check that CLI archives include `README.md`, `PLUGINS.md` and the
+  [CLI guides](../../cli/docs/) alongside the executable. Check both CLI archives and the bare `bla-<version>-<platform>` executables
   used by [bla update](../../cli/src/update.rs).
 - Windows ARM64 uses the `windows-11-arm` runner. [Inno Setup](../../desktop/windows/blablador.iss) receives
   architecture and suffix definitions. Keep `Blablador-windows-setup.exe` and

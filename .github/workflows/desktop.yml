@@ -175,7 +175,7 @@ jobs:
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           name="Blablador-$version-bla-${{ matrix.platform }}"
           mkdir "$name"
-          cp README.md PLUGINS.md "$name/"
+          cp -R README.md PLUGINS.md docs "$name/"
           # The bare program is released next to the archive: `bla update` downloads it, checks it against
           # SHA256SUMS.txt and writes it over itself, without needing a tar or zip library to unpack it.
           if [ "$RUNNER_OS" = Windows ]; then

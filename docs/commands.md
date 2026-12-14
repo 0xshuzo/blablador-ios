@@ -1,0 +1,100 @@
+# Which commands work in each client?
+
+[Choose a client](../README.md) · [Terminal guide](../cli/README.md) · [How dispatch works](architecture/agent-engine.md)
+
+**Trying `/effort high` on Mac?** In a Rust `bla` chat, type it at the prompt. In the native Mac app,
+open the model menu and choose **Thinking effort → High** for a supported model. In the Swift fallback
+CLI, use `--effort high` when starting the program. These paths save preferences differently.
+
+This map compares **interactive slash commands**. Mac means the SwiftUI app. Desktop means the Rust
+GUI on Windows, Linux, Raspberry Pi and macOS. iOS includes iPadOS. See [other inputs](#other-inputs)
+for the Swift CLI, Xbox, Telegram and shell commands.
+
+- **Yes** means the client recognizes that spelling. Arguments and effects can differ.
+- **via bla** means the GUI recognizes the command and needs a Rust `bla` executable to run it.
+- A named control or another `/command` is an alternative, sometimes only partial.
+- **—** means no matching slash entry and no direct alternative listed. The model may still have a
+  tool for the task. Unrecognized text in a GUI can go to the model as a question.
+
+## Starting from bla
+
+These names come from interactive `/help` and the built-in plugins. Availability depends on which
+plugins are enabled. `/system` is handled directly even though it is absent from the help list.
+
+| Terminal | Mac | Desktop | iOS | Android | What changes across clients |
+| --- | --- | --- | --- | --- | --- |
+| `/model` `/models` | Model menu | Model picker | Model menu | Model picker | List or select a model. The CLI can save a default. |
+| `/effort` | Model menu | Thinking selector | Model menu | Model picker | CLI saves its default. GUI levels depend on the model. |
+| `/new` | New chat | New chat | New chat | New chat | Starts a new session or conversation. |
+| `/sessions` `/resume` | History | History | History | History | Only the native Mac app has a [chat bridge](architecture/storage.md#interactive-cli-history-on-mac) with the CLI. |
+| `/login` | Settings | Settings | Settings | Settings | Authenticate or replace a key. |
+| `/voice` | `/talk` | `/talk` | `/talk` | `/talk` | Live conversation. Audio engines and interruption rules differ. |
+| `/steer` | Steer button | — | Steer button | Steer button | CLI injects a message during the turn. The button stops the reply and sends the queued message. |
+| `/memory` | Yes | Yes | Yes | Yes | **Different effect.** CLI shows facts or forgets them. The apps toggle memory. |
+| `/skills` | Yes | — | Yes | Yes | CLI lists skills. The apps open a manager. |
+| `/mcp` | `/connect` | — | `/connect` | `/connect` | Server management. Local stdio servers require Mac or CLI. |
+| `/mode` | `/permissions` | `/careful`, `/default` | `/permissions` | `/permissions` | App rules are per tool. Desktop modes govern shell commands. |
+| `/yolo` | — | Yes | — | — | Desktop changes command approval. CLI changes the session permission mode. |
+| `/safe` | — | `/default` | — | — | Return to default approval behavior. |
+| `/goal` | Yes | — | Yes | Yes | Use `/goal TEXT` to start. In apps, use the banner to end a goal. |
+| `/plan` | Plan card | — | Plan card | Plan card | Display progress. CLI `/mode plan` is a separate permission mode. |
+| `/decide` | Yes | — | Yes | Yes | CLI asks questions in sequence. The apps open the Clef form. |
+| `/audit` | via bla | via bla | — | — | A GUI starts or follows an audit and renders events. |
+| `/proof` | via bla | via bla | — | — | A GUI keeps the CLI session for follow-up messages. |
+| `/undo` | File change review | — | — | — | CLI restores checkpoints. Mac can undo recorded file changes. |
+| `/compact` | Automatic | — | Automatic | Automatic | Manual summarization in CLI, threshold-based in Apple and Android. |
+| `/jobs` `/swarm` | — | — | — | — | Background shell jobs and coordinated agents belong to the CLI. |
+| `/cron` `/cron-run` | — | — | — | — | Optional Hermes integration. App tasks use a separate scheduler. |
+| `/tools` `/plugins` `/system` | — | — | — | — | Inspect the agent's available tools, plugins or prompt. |
+| `/help` `/exit` | — | — | — | — | CLI help and session controls. Type `/` in a GUI to browse its list. |
+
+Aliases such as `/?`, `/q`, `/quit` and `/clear`, user skills and external plugin commands are excluded.
+A fresh `bla /command` invocation and an interactive chat have different dispatch paths.
+
+## Starting from an app
+
+These spellings are absent from the standard CLI slash list. They include shortcuts for GUI actions,
+platform integrations and alternate names for CLI features.
+
+| App command | Mac | Desktop | iOS | Android | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| `/btw` | Yes | Yes | Yes | Yes | Ask a side question without steering the main reply. |
+| `/files` `/paste` | Yes | Yes | Yes | Yes | Attach files or clipboard content. Accepted types vary. |
+| `/photos` `/scan` | Yes | — | Yes | Yes | Photo selection and text extraction. |
+| `/camera` | Yes | — | Yes | Yes | Capture a photo. Apple filters this by camera availability. |
+| `/text` `/image` `/video` `/speech` | Yes | Yes | Yes | Yes | Select a reply mode. `/text` ends a media mode. |
+| `/talk` | Yes | Yes | Yes | Yes | Voice conversation, corresponding to CLI `/voice`. |
+| `/clone` `/voices` | Yes | — | Yes | Yes | Create or manage voices. |
+| `/web` | Yes | Yes | Yes | Yes | Toggle search. CLI search is a tool. |
+| `/images` `/python` `/calendar` | Yes | — | Yes | Yes | Toggle tools. `/images` differs from `/image`. |
+| `/knowledge` | Yes | Yes | Yes | Yes | Manage or select knowledge bases. |
+| `/connect` `/permissions` `/tasks` | Yes | — | Yes | Yes | Open connected tools, permissions or scheduled tasks. |
+| `/room` `/proteins` | Yes | Yes | Yes | Yes | Open dedicated service panels. |
+| `/folder` | Yes | Yes | — | — | Native Mac workspace tools vs. desktop shell working folder. |
+| `/telegram` | Settings | Yes | Settings | Yes | Computers configure the service. Mobile clients explain setup and open the bot. |
+| `/drive` | Yes | — | — | — | Mac only, when Google Drive roots are available. |
+| `/commands` `/careful` `/default` | — | Yes | — | — | Desktop shell controls. |
+| `/memories` `/settings` | — | Yes | — | — | Desktop memory manager and settings. |
+
+## Other inputs
+
+- **Swift CLI fallback.** The [bundled shell script](../Blablador/Blablador/bla) calls
+  [Blablador --cli](../Blablador/Blablador/Bla.swift). It handles `--model`, `--effort`, `--system`,
+  `--thinking`, `--models` and `--help`. It sends interactive lines as questions. Run `bla --help`
+  to identify your binary. The Rust help lists `sessions` and `plugins`.
+- **Shell.** `bla telegram` sets up a bot, `bla swarm` monitors a team and `bla audit` runs an audit.
+  In a terminal chat `/swarm` coordinates a team and `/audit` starts a background job.
+- **Telegram.** The [bot](../cli/src/telegram.rs) handles `/new`, `/speak`, `/whoami`, `/start` and `/help` itself.
+- **Xbox.** [Chat::send](../xbox/src/chat.rs) sends text directly. There is no slash parser.
+
+## Maintaining the map
+
+For every command change, compare [the dispatch paths](architecture/agent-engine.md#where-a-command-goes)
+with [CLI plugins](../cli/src/plugins) and the [desktop table](../desktop/src/commands.rs).
+Check a real invocation, including arguments, persistence, approval and unsupported inputs.
+When a GUI gains a CLI spelling, change its cell and keep any remaining semantic difference in the last
+column. Move an app-only row into the first table if it becomes a terminal command.
+
+A useful first comparison for Mac and desktop is `/model`, `/effort` and `/new`. Each already has a
+control that can supply the behavior. Permission changes and `/memory` require a separate decision
+about semantics. Keep the table as a user reference even after the gaps close.
