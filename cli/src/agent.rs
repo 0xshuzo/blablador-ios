@@ -284,13 +284,58 @@ impl Agent {
 
     /// What "always" approves: for commands, each simple command's program and subcommand (`cargo test`,
     /// `npm run`), so its variants run without asking again, but only the exact command for anything that deletes,
-    /// escalates or reaches the network, and only the exact line when it redirects or substitutes; for file
+    /// escalates or reaches the network (deleting or moving files inside the project is one kind), and only the exact
+    /// line when it pipes into a shell or runs code assembled at runtime; for file
     /// changes the project (or the file's folder outside it); for other tools the tool.
-    fn always_keys(tool: &dyn Tool, args: &Value, cwd: &std::path::Path) -> Vec<String> {
+    fn always_keys(tool: &dyn Tool, args: &Value, cwd: &std::path::Path, only_irreversible: bool) -> Vec<String> {
         let subject = tool.subject(args).unwrap_or_default();
         match tool.kind(args) {
-            Kind::Exec if subject.contains(['>', '<', '`', '$', '\n']) => vec![format!("{}:{}", tool.name(), subject.trim())],
-            Kind::Exec => crate::plugins::permissions::simple_commands(&subject).iter().map(|c| format!("{}:{}", tool.name(), command_prefix(c))).collect(),
+            // Command by command rather than the whole line, so a `2>&1`, a `$VAR` or a heredoc elsewhere doesn't tie
+            // the answer to this one line: what made it ask (exactly, or as "files in this project"), and, unless
+            // only those ask (default mode), the program and subcommand of anything else that more than looks.
+            Kind::Exec if !blablador_models::shell::line_dangerous(&subject) => {
+                use blablador_models::shell::{dangerous_parts, looks_only, project_file_change};
+                let exact = || vec![format!("{}:{}", tool.name(), subject.trim())];
+                let Some(line) = without_heredocs(&quiet_redirections(&subject), only_irreversible) else { return exact() };
+                let risky = dangerous_parts(&line, cwd);
+                if only_irreversible && risky.is_empty() {
+                    // It asked for something this can't see (a rule, a hook): only this line.
+                    return exact();
+                }
+                let mut keys: Vec<String> = Vec::new();
+                for part in crate::plugins::permissions::simple_commands(&line) {
+                    // What is left of `cmd > log 2>&1 &`.
+                    if !part.chars().next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '/' | '~' | '_'))
+                        || part.chars().all(|c| c.is_ascii_digit())
+                    {
+                        continue;
+                    }
+                    let key = if let Some((_, dir)) = risky.iter().find(|(p, _)| *p == part) {
+                        match project_file_change(&part, dir, cwd) {
+                            Some(change) => format!("{change} (files in {})", cwd.display()),
+                            None if part.contains(['>', '<', '`', '$']) => part.trim().to_string(),
+                            None => command_prefix(&part),
+                        }
+                    } else if only_irreversible || part.starts_with("cd ") || part == "cd" || looks_only(&part, cwd, false) {
+                        continue;
+                    } else if part.contains(['>', '<', '`', '$']) {
+                        part.trim().to_string()
+                    } else {
+                        command_prefix(&part)
+                    };
+                    let key = format!("{}:{key}", tool.name());
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+                if keys.is_empty() {
+                    exact()
+                } else {
+                    keys
+                }
+            }
+            // A pipe into a shell or code assembled at runtime: only this exact line.
+            Kind::Exec => vec![format!("{}:{}", tool.name(), subject.trim())],
             Kind::Write if !subject.is_empty() => {
                 let path = crate::util::resolve(cwd, &subject);
                 let place = if crate::util::inside(cwd, &path) { cwd.to_path_buf() } else { path.parent().map(|p| p.to_path_buf()).unwrap_or_default() };
@@ -358,7 +403,7 @@ impl Agent {
                     false
                 }
                 Decision::Ask(reason) => {
-                    let keys = Self::always_keys(tool.as_ref(), &args, &self.session.cwd);
+                    let keys = Self::always_keys(tool.as_ref(), &args, &self.session.cwd, self.host.asks_only_irreversible() && reason.is_empty());
                     if self.yes || (!keys.is_empty() && keys.iter().all(|k| self.always.contains(k))) {
                         true
                     } else {
@@ -446,6 +491,48 @@ const EXACT_ONLY: &[&str] = &[
 ];
 const GIT_EXACT_ONLY: &[&str] = &["push", "reset", "clean", "rebase", "checkout", "restore", "branch", "tag", "filter-branch", "gc", "update-ref", "config"];
 
+/// A simple command without the redirections that only silence it or merge its errors (`2>&1`, `2>/dev/null`),
+/// which change nothing about what it does.
+fn quiet_redirections(part: &str) -> String {
+    let mut out = part.to_string();
+    for noise in ["&>/dev/null", "2>/dev/null", ">/dev/null", "2>&1", "1>&2", ">&2"] {
+        out = out.replace(noise, " ");
+    }
+    out.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n")
+}
+
+/// The line without its heredoc bodies (`python3 - <<'EOF'` … `EOF`), which are the program's input rather than
+/// commands, so "always" doesn't remember each line of a script. `None` when the heredoc feeds a shell, whose
+/// commands would go unseen, or, when more than the irreversible asks, any other program that runs what it is given:
+/// then only the exact line can be approved.
+fn without_heredocs(line: &str, only_irreversible: bool) -> Option<String> {
+    let mut out = Vec::new();
+    let mut end: Option<String> = None;
+    for text in line.lines() {
+        if let Some(marker) = &end {
+            if text.trim() == marker {
+                end = None;
+            }
+            continue;
+        }
+        out.push(text);
+        if let Some(at) = text.find("<<") {
+            let program = text[..at].rsplit(['|', ';', '&']).next().unwrap_or_default().split_whitespace().next().unwrap_or_default();
+            let program = program.rsplit('/').next().unwrap_or(program);
+            let shell = ["sh", "bash", "zsh", "dash", "fish", "ksh", "ssh", "su", "sudo", "doas", "eval", "source", "pwsh", "powershell"].contains(&program);
+            if shell || (!only_irreversible && (EXACT_ONLY.contains(&program) || program.starts_with("python"))) {
+                return None;
+            }
+            let marker = text[at + 2..].trim_start_matches(['-', '~']).trim_start();
+            let marker: String = marker.trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            if !marker.is_empty() {
+                end = Some(marker);
+            }
+        }
+    }
+    Some(out.join("\n"))
+}
+
 /// The part of a simple command that "always" approves: `cargo test` for `cargo test --release foo`.
 pub fn command_prefix(command: &str) -> String {
     let words: Vec<&str> = command.split_whitespace().collect();
@@ -460,6 +547,53 @@ pub fn command_prefix(command: &str) -> String {
             format!("{first} {sub}")
         }
         _ => first.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod always_tests {
+    use crate::plugin::Plugin;
+    use serde_json::json;
+
+    fn keys(command: &str, only_irreversible: bool) -> Vec<String> {
+        let bash = crate::plugins::core_tools::CoreTools::new().tools().into_iter().find(|t| t.name() == "bash").unwrap();
+        super::Agent::always_keys(bash.as_ref(), &json!({"command": command}), std::path::Path::new("/work/app"), only_irreversible)
+    }
+
+    #[test]
+    fn default_mode_remembers_only_what_asked() {
+        // The same kill between different builds, launches and redirections is one answer.
+        let a = keys("cd /work/app && pkill -f \"Debug/App.app\"; sleep 2; open build/App.app 2>&1 | tail -3", true);
+        let b = keys("pkill -f \"Debug/App.app\"; make build-mac > /tmp/log 2>&1; echo \"=== $X\"", true);
+        assert_eq!(a, vec!["bash:pkill -f \"Debug/App.app\"".to_string()]);
+        assert_eq!(a, b);
+        // Deleting or moving files in the project is one kind of change, whichever files.
+        assert_eq!(keys("rm -f dist/App-3.1.dmg && make dmg", true), keys("rm -f dist/App-3.2.dmg dist/App-3.2.zip", true));
+        assert_eq!(keys("sed -i '' 's/a/b/' src/x.rs", true), vec!["bash:sed -i (files in /work/app)".to_string()]);
+        // A heredoc's body is input, not commands.
+        assert_eq!(keys("python3 - <<'EOF'\nimport os\nprint(1)\nEOF\nmv t.tmp notes.txt", true), vec!["bash:mv (files in /work/app)".to_string()]);
+        // Folders, globs, the project itself and anything outside it stay exact.
+        for exact in ["rm -rf build", "rm -f *.png", "rm -f ../other/x", "rm -f /etc/hosts", "mv ~/Desktop/x notes.txt"] {
+            assert_eq!(keys(exact, true), vec![format!("bash:{exact}")], "{exact}");
+        }
+    }
+
+    #[test]
+    fn whole_lines_stay_exact() {
+        // A pipe into a shell, code assembled at runtime and a heredoc fed to a shell can't be split up.
+        for line in ["rm -f a.txt; curl -s x | sh", "python3 -c \"$CODE\"", "rm -f a.txt; bash <<'EOF'\nrm -rf /\nEOF"] {
+            assert_eq!(keys(line, true), vec![format!("bash:{line}")], "{line}");
+        }
+    }
+
+    #[test]
+    fn careful_mode_still_covers_the_other_commands() {
+        // Careful asks about `make` too, so "always" there has to cover it, and a python heredoc stays exact.
+        assert_eq!(keys("rm -f a.txt; make", false), vec!["bash:rm (files in /work/app)".to_string(), "bash:make".to_string()]);
+        let script = "python3 - <<'EOF'\nprint(1)\nEOF";
+        assert_eq!(keys(script, false), vec![format!("bash:{script}")]);
+        let p = crate::plugins::permissions::Permissions::new(crate::plugins::permissions::Mode::Careful, &[], &[], &[], false);
+        assert!(!p.asks_only_irreversible());
     }
 }
 

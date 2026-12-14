@@ -218,15 +218,41 @@ pub fn simple_commands(command: &str) -> Vec<String> {
 /// Whether a command line can lose work or change the machine: something in it deletes or overwrites, escalates,
 /// rewrites git history, or splices a download into a shell. These ask even in default mode; nothing else does.
 pub fn dangerous(command: &str, cwd: &Path) -> bool {
+    line_dangerous(command) || !dangerous_parts(command, cwd).is_empty()
+}
+
+/// What makes the line as a whole dangerous rather than one command in it: a string assembled at runtime and handed
+/// to a shell or interpreter (`eval "$x"`, `bash -c "$SCRIPT"`), or a pipe into one (`curl … | sh`). Nothing short
+/// of the exact line can be approved for good.
+pub fn line_dangerous(command: &str) -> bool {
     let masked = unquoted(command);
-    // A string assembled at runtime and handed to a shell or interpreter can't be read here: `eval "$x"`,
-    // `bash -c "$SCRIPT"`.
-    if command.contains(['$', '`']) && runs_assembled_code(command) {
+    // Each simple command of the line, judged by its own words: `K=$(…); curl "$u" | python3 -c "…"` hands python
+    // nothing assembled, while `python3 -c "$CODE"` or `python3 -c $(cat f)` does. A single-quoted string is
+    // literal, so `sh -c 'echo $HOME'` and `ssh host 'python3 -c …'` hand over nothing assembled either.
+    let literal = without_single_quoted(command);
+    let mut start = 0;
+    let mut pieces = Vec::new();
+    for ((i, _), c) in literal.char_indices().zip(masked.chars()) {
+        if matches!(c, ';' | '\n' | '&' | '|' | '(' | ')') {
+            pieces.push(&literal[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    pieces.push(&literal[start..]);
+    if pieces.iter().any(|s| s.contains(['$', '`']) && runs_assembled_code(s)) {
         return true;
     }
-    // `cd /tmp/rec && rm -f *.png` is judged where it runs: the parts are followed in order, each in the folder the
-    // ones before it left behind.
+    // `curl … | sh`: a pipe, not `||`, that feeds a program which runs what it is given. `echo; ssh host` feeds
+    // nothing.
+    let piped = masked.replace("||", "  ");
+    piped.split([';', '\n', '&']).any(|pipeline| pipeline.split('|').skip(1).any(|part| part_is_interpreter(part.trim())))
+}
+
+/// The simple commands of a line that can lose work, each with the folder it runs in. `cd /tmp/rec && rm -f *.png`
+/// is judged where it runs: the parts are followed in order, each in the folder the ones before it left behind.
+pub fn dangerous_parts(command: &str, cwd: &Path) -> Vec<(String, PathBuf)> {
     let mut dir = cwd.to_path_buf();
+    let mut out = Vec::new();
     for part in simple_commands(command) {
         if let Some(rest) = part.trim().strip_prefix("cd ") {
             let target = rest.trim().trim_matches(['"', '\'']);
@@ -236,12 +262,69 @@ pub fn dangerous(command: &str, cwd: &Path) -> bool {
             continue;
         }
         if part_dangerous(&part, &dir, cwd) {
-            return true;
+            out.push((part, dir.clone()));
         }
     }
-    // `curl … | sh`: a pipe that feeds a program which runs what it is given.
-    let parts: Vec<&str> = masked.split(['|', ';', '\n']).map(str::trim).filter(|p| !p.is_empty()).collect();
-    parts.iter().enumerate().any(|(i, part)| i > 0 && part_is_interpreter(part))
+    out
+}
+
+/// What "always" may remember for one dangerous command, beyond its exact text: deleting, moving or rewriting files
+/// (not folders) inside the project is one kind of change, whichever files they are, so `rm -f dist/a-3.1.dmg` today
+/// covers `rm -f dist/a-3.2.dmg` next release. `None` for anything else.
+pub fn project_file_change(part: &str, dir: &Path, project: &Path) -> Option<&'static str> {
+    let words: Vec<String> = part.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).collect();
+    let program = program_name(words.first()?);
+    let (name, args): (&'static str, &[String]) = match program {
+        "rm" => ("rm", &words[1..]),
+        "unlink" => ("unlink", &words[1..]),
+        "mv" => ("mv", &words[1..]),
+        "rmdir" => ("rmdir", &words[1..]),
+        // The first value is the script, unless it came with -e.
+        "sed" if words[1..].iter().any(|w| STREAM_WRITES.contains(&w.as_str())) => ("sed -i", &words[1..]),
+        _ => return None,
+    };
+    if args.iter().any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(['r', 'R']) || w == "--recursive") && name != "sed -i" {
+        return None;
+    }
+    let mut values: Vec<&String> = args.iter().filter(|w| !w.starts_with('-')).collect();
+    if name == "sed -i" && !args.iter().any(|w| w == "-e" || w == "--expression") && !values.is_empty() {
+        values.remove(0);
+    }
+    let inside = |w: &&String| {
+        let path = util::resolve(dir, w);
+        util::inside(project, &path)
+            && path != project
+            && !w.contains(['*', '?', '$', '`', '~'])
+            && !w.split(['/', '\\']).any(|c| c == "..")
+            && !w.starts_with(".git")
+    };
+    (!values.is_empty() && values.iter().all(inside)).then_some(name)
+}
+
+/// The line with what is inside single quotes blanked, character for character, so its `$` and words don't count.
+fn without_single_quoted(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    for c in command.chars() {
+        if single {
+            single = c != '\'';
+            out.push(' ');
+            continue;
+        }
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            double = !double;
+        } else if c == '\'' && !double {
+            single = true;
+            out.push(' ');
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Whether a command line hands a string to a shell or interpreter: `eval …`, `sh -c …`, `python3 -c …`.
@@ -270,6 +353,12 @@ fn part_dangerous(command: &str, dir: &Path, project: &Path) -> bool {
     let words: Vec<String> = command.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).collect();
     let Some(first) = words.first().map(String::as_str) else { return false };
     let program = program_name(first);
+    // `launchctl list` and `print` only report.
+    if program == "launchctl"
+        && words.get(1).is_some_and(|w| ["list", "print", "print-disabled", "print-cache", "blame", "version", "help"].contains(&w.as_str()))
+    {
+        return false;
+    }
     if DANGEROUS.contains(&program) {
         // Deleting scratch files is how a job cleans up after itself; anything else a dangerous program is given
         // still asks.

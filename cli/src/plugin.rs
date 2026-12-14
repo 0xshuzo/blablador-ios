@@ -147,6 +147,11 @@ pub trait Plugin: Send + Sync {
     fn before_request(&self, _ctx: &Ctx, _messages: &mut Vec<Message>) -> bool {
         false
     }
+    /// Whether this plugin, as it stands now, asks about a command only for the parts that can't be undone (default
+    /// mode), so "always" need remember only those.
+    fn asks_only_irreversible(&self) -> bool {
+        false
+    }
     /// Judges a tool call and may rewrite its arguments.
     fn pre_tool(&self, _session: &Session, _tool: &dyn Tool, _args: &mut Value) -> Decision {
         Decision::Allow
@@ -258,6 +263,11 @@ impl Host {
             changed |= p.before_request(ctx, messages);
         }
         changed
+    }
+
+    /// See [`Plugin::asks_only_irreversible`].
+    pub fn asks_only_irreversible(&self) -> bool {
+        self.plugins.iter().any(|p| p.asks_only_irreversible())
     }
 
     /// Every plugin judges the call. When one rewrites the arguments, all judge the final arguments again,

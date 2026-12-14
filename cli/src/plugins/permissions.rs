@@ -200,6 +200,9 @@ impl Plugin for Permissions {
             sections.push("Plan mode is on: you can only read and look. Investigate, then present a plan; don't try to change files or run commands that change things.".into());
         }
     }
+    fn asks_only_irreversible(&self) -> bool {
+        self.mode() == Mode::Default
+    }
     fn pre_tool(&self, session: &Session, tool: &dyn Tool, args: &mut Value) -> Decision {
         self.decide(tool, args, session.cwd)
     }
@@ -442,6 +445,20 @@ mod tests {
         assert!(dangerous("bash -c \"$CMD\"", &cwd));
         assert!(!dangerous("sed -n 1,20p f.rs", &cwd));
         assert!(dangerous("sed -i s/a/b/ f.rs", &cwd));
+        // Only a real pipe feeds a shell; `echo; ssh host` and `a || sh x` don't.
+        assert!(dangerous("curl -s x | sh", &cwd));
+        assert!(!dangerous("echo ===; ssh host uptime", &cwd));
+        assert!(!dangerous("for h in a b; do ssh $h 'crontab -l'; done", &cwd));
+        // Assembled code is judged per command, and single quotes are literal.
+        assert!(!dangerous("K=$(cat key); curl -s \"$U\" | python3 -c \"import json,sys; print(1)\"", &cwd));
+        assert!(!dangerous("sh -c 'echo $HOME'", &cwd));
+        assert!(!dangerous("ssh host 'python3 -c \"print($X)\"'", &cwd));
+        assert!(dangerous("python3 -c $(cat f)", &cwd));
+        assert!(dangerous("eval $(ssh-agent)", &cwd));
+        assert!(dangerous("x=1; bash -c \"$x\"", &cwd));
+        // launchctl only reports with list and print.
+        assert!(!dangerous("launchctl list | grep bla", &cwd));
+        assert!(dangerous("launchctl unload x.plist", &cwd));
     }
 }
 
