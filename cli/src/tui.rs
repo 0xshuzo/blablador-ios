@@ -228,6 +228,16 @@ struct Info {
     congestion: Option<crate::speed::Congestion>,
 }
 
+impl Info {
+    fn switch_model(&mut self, model: &str) {
+        if self.model != model {
+            self.input_tokens = 0;
+            self.speed = None;
+            self.model = model.to_string();
+        }
+    }
+}
+
 /// A list to choose from with the arrows, the wheel or a click (`/model`). Choosing one sends `/{command} {value}`
 /// as if it had been typed; typing narrows the list.
 pub struct Picker {
@@ -287,6 +297,7 @@ struct State {
     commands: Vec<(String, String)>,
     suggestion: usize,
     picker: Option<Picker>,
+    sessions: Option<(crate::picker::Dialog, Sender<String>)>,
     /// An empty Enter is an answer too (`/decide` ends its questions with one).
     accept_empty: bool,
     /// The suggestions were closed with Esc for this input.
@@ -346,6 +357,7 @@ impl State {
             now: None,
             suggestion: 0,
             picker: None,
+            sessions: None,
             accept_empty: false,
             hide_suggestions: false,
             selection: None,
@@ -460,6 +472,7 @@ impl Screen {
             now: None,
             suggestion: 0,
             picker: None,
+            sessions: None,
             accept_empty: false,
             hide_suggestions: false,
             selection: None,
@@ -497,7 +510,7 @@ impl Screen {
 
     pub fn set_info(&self, model: &str, effort: Option<&str>, cwd: &str) {
         self.with(|s| {
-            s.info.model = model.to_string();
+            s.info.switch_model(model);
             s.info.congestion = crate::speed::congestion(model);
             s.info.effort = effort.unwrap_or_default().to_string();
             s.info.cwd = cwd.to_string();
@@ -507,6 +520,18 @@ impl Screen {
     /// The commands that run at once, also while an answer is being written.
     pub fn set_immediate(&self, now: crate::plugin::Immediate) {
         self.state.lock().unwrap().now = Some(now);
+    }
+
+    pub fn usage_counts(&self) -> (u64, u64) {
+        let s = self.state.lock().unwrap();
+        (s.info.input_tokens, s.info.output_tokens)
+    }
+
+    /// Keep a single owner of terminal input. Closing the picker drops its sender.
+    pub fn session_dialog(&self, dialog: crate::picker::Dialog) -> Option<String> {
+        let (send, receive) = channel();
+        self.with(|s| s.sessions = Some((dialog, send)));
+        receive.recv().ok()
     }
 
     pub fn set_commands(&self, commands: Vec<(String, String)>) {
@@ -1037,7 +1062,7 @@ fn welcome(text: &str, width: usize) -> Vec<Row> {
 
 /// The pinned logo, 14 × 6 characters: blablador-ng-notext.svg (28 × 30 pixels) an eighth of its height, drawn in
 /// the terminal's own colour so it is dark on light terminals and light on dark ones, like the SVG's dark mode.
-const SMALL_LOGO: [&str; 6] = ["▄▀▀▀▀▀▀▀▀▀▀▀▀▄", "█ ▄█▄  ▄█    █", "█   ▄▄▄   ██ █", "█    ▀    ██ █", "▀▄▄▄▄▄▄▄▄▄██ █", "            ▀█"];
+pub const SMALL_LOGO: [&str; 6] = ["▄▀▀▀▀▀▀▀▀▀▀▀▀▄", "█ ▄█▄  ▄█    █", "█   ▄▄▄   ██ █", "█    ▀    ██ █", "▀▄▄▄▄▄▄▄▄▄██ █", "            ▀█"];
 
 /// The same logo with the eyes shut — a lid where each pupil was, the usual way block art blinks. Same width, so it
 /// covers the logo exactly.
@@ -1207,6 +1232,10 @@ fn input_lines(input: &[char], width: usize) -> Vec<String> {
 // ---------- Drawing ----------
 
 fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
+    if let Some((picker, _)) = &mut s.sessions {
+        picker.draw(frame);
+        return;
+    }
     let area = frame.area();
     let dim = Style::default().fg(Color::DarkGray);
     let mut hits = Hits::default();
@@ -1731,6 +1760,17 @@ fn answer(s: &mut State, a: Approval) {
 }
 
 fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &AtomicBool) {
+    if let Some((picker, send)) = &mut s.sessions {
+        match picker.key(k) {
+            crate::picker::Action::Stay => {}
+            crate::picker::Action::Close => s.sessions = None,
+            crate::picker::Action::Open(id) => {
+                let _ = send.send(id);
+                s.sessions = None;
+            }
+        }
+        return;
+    }
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let alt = k.modifiers.contains(KeyModifiers::ALT);
     let shift = k.modifiers.contains(KeyModifiers::SHIFT);
@@ -2383,9 +2423,11 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
             match event::read() {
                 Err(_) => terminal_gone(),
                 Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => key(&mut s, k, &lines, &cancel),
-                Ok(Event::Mouse(m)) => mouse(&mut s, m, &lines),
+                Ok(Event::Mouse(m)) if s.sessions.is_none() => mouse(&mut s, m, &lines),
                 Ok(Event::Paste(text)) => {
-                    if s.question.is_none() {
+                    if let Some((picker, _)) = &mut s.sessions {
+                        picker.paste(&text);
+                    } else if s.question.is_none() {
                         delete_input_selection(&mut s);
                         insert(&mut s, &text);
                     }
@@ -2453,6 +2495,20 @@ mod tests {
         let all: Vec<char> = SMALL_LOGO.concat().chars().collect();
         assert!(all.iter().any(|c| *c == '█' || *c == '▀' || *c == '▄'));
         assert!(SMALL_LOGO.iter().all(|l| l.chars().count() == 14));
+    }
+
+    #[test]
+    fn model_switch_invalidates_last_input_but_keeps_output_total() {
+        let mut state = State::empty();
+        let info = &mut state.info;
+        info.switch_model("large");
+        info.input_tokens = 120_000;
+        info.output_tokens = 280;
+        info.switch_model("large");
+        assert_eq!(info.input_tokens, 120_000);
+        info.switch_model("small");
+        assert_eq!(info.input_tokens, 0);
+        assert_eq!(info.output_tokens, 280);
     }
 
     #[test]

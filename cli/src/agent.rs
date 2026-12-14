@@ -240,6 +240,7 @@ impl Agent {
             };
             if let Some(usage) = &reply.usage {
                 ui.usage(usage);
+                self.session.record_usage(&self.model, usage.input);
             }
             let calls = reply.message.tool_calls.clone();
             self.session.push(reply.message);

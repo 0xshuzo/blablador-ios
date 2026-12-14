@@ -32,7 +32,7 @@ pub fn instruction_files(cwd: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn git_branch(cwd: &Path) -> Option<String> {
+pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
     let root = crate::config::project_root(cwd);
     let head = std::fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
     head.trim().strip_prefix("ref: refs/heads/").map(String::from).or_else(|| Some(format!("detached at {}", util::clip(head.trim(), 12))))
