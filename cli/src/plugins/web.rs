@@ -328,7 +328,9 @@ pub fn decode_entities(text: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // An entity is short; look no further than 12 bytes, without cutting a character in two.
+        let window = (0..=rest.len().min(12)).rev().find(|&i| rest.is_char_boundary(i)).unwrap_or(0);
+        let Some(end) = rest[..window].find(';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -662,6 +664,17 @@ impl Plugin for Web {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ampersand_before_wide_characters_does_not_cut_one() {
+        // NVIDIA's CUDA docs: an icon-font glyph (3 bytes) straddles the 12-byte entity window.
+        let page = "a &lt;&lt; 1 &x\u{f0c1}\u{f0c1}\u{f0c1}\u{f0c1} b &amp; c";
+        assert_eq!(super::decode_entities(page), "a << 1 &x\u{f0c1}\u{f0c1}\u{f0c1}\u{f0c1} b & c");
+        for n in 0..16 {
+            let text = format!("&{}{}", "x".repeat(n), "é😀\u{f0c1}");
+            assert_eq!(super::decode_entities(&text), text);
+        }
+    }
+
     use super::*;
 
     #[test]
