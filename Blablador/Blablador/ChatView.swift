@@ -32,6 +32,7 @@ struct ChatView: View {
     @State private var shareArrived = Date.distantPast
     @State private var dropTargeted = false
     @State private var showSettings = false
+    @State private var renamingChat: Conversation?
     /// Settings opened because there was no key yet, so a key from the hand-off closes the whole setup.
     @State private var settingsForMissingKey = false
     @State private var showDecision = false
@@ -320,6 +321,9 @@ struct ChatView: View {
         .onChange(of: store.currentID) { _, _ in store.sendQueued() }
         .background(Theme.background)
         .toolbar { toolbar }
+        .sheet(item: $renamingChat) { chat in
+            RenameChatSheet(chat: chat)
+        }
 #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
 #endif
@@ -352,6 +356,14 @@ struct ChatView: View {
         }
 #endif
         ToolbarItemGroup(placement: .primaryAction) {
+            if let current = store.current, !current.isEphemeral {
+                Button {
+                    renamingChat = current
+                } label: {
+                    Label("Rename chat", systemImage: "pencil")
+                }
+                .help("Rename this chat")
+            }
             Button {
                 store.newChat()
                 draft = ""

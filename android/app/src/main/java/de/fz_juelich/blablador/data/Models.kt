@@ -111,6 +111,8 @@ data class Conversation(
     val ephemeral: Boolean = false,
     /** What was said in the chat an aside (/btw) was asked in, sent ahead of its own messages. */
     val context: List<ChatMessage> = emptyList(),
+    /** The user chose the title: the helper model leaves it alone. */
+    val customTitle: Boolean = false,
 ) {
     /** Chats that go when the user leaves them. */
     val isEphemeral: Boolean get() = ephemeral

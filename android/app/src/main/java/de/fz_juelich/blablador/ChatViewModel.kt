@@ -498,6 +498,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         chatIndex.forget(conversation.allMessages.map { it.id })
     }
 
+    /** Names a chat. A name the user chose stays: the helper model only names a chat that still has its first words. */
+    fun rename(conversation: Conversation, name: String): Boolean {
+        val clean = name.trim()
+        if (clean.isEmpty() || clean.length > 120 || '\n' in clean) return false
+        val index = conversations.indexOfFirst { it.id == conversation.id }
+        if (index < 0) return false
+        conversations[index] = conversations[index].copy(title = clean, customTitle = true)
+        persist()
+        return true
+    }
+
     fun deleteAll() {
         running.values.toList().forEach { it.cancel() }
         running.clear()
@@ -1746,7 +1757,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val name = runCatching { api.complete(BlabladorApi.helperModel(model), system, text.take(2000)) }.getOrNull()
                 ?.trim()?.trim('"', '\'', '“', '”', '«', '»', '*', '#', '.')?.trim() ?: return@launch
             val index = conversations.indexOfFirst { it.id == id }
-            if (name.isEmpty() || name.length > 80 || '\n' in name || isRefusal(name) || index < 0 || conversations[index].title != provisional) return@launch
+            if (name.isEmpty() || name.length > 80 || '\n' in name || isRefusal(name) || index < 0 || conversations[index].title != provisional || conversations[index].customTitle) return@launch
             conversations[index] = conversations[index].copy(title = name)
             persist()
         }

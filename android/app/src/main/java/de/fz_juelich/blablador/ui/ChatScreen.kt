@@ -601,6 +601,10 @@ private fun ModelMenu(vm: ChatViewModel) {
 @Composable
 private fun HistoryDrawer(vm: ChatViewModel, onPick: () -> Unit) {
     var query by remember { mutableStateOf("") }
+    var renaming by remember { mutableStateOf<Conversation?>(null) }
+    renaming?.let { chat ->
+        NameDialog("Rename chat", chat.title, onDismiss = { renaming = null }) { vm.rename(chat, it); renaming = null }
+    }
     ModalDrawerSheet(Modifier.width(320.dp)) {
         Column(Modifier.padding(12.dp)) {
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), placeholder = { Text("Search chats") },
@@ -634,6 +638,7 @@ private fun HistoryDrawer(vm: ChatViewModel, onPick: () -> Unit) {
                         },
                     )
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text("Rename") }, onClick = { renaming = conversation; menu = false })
                         DropdownMenuItem(text = { Text("Delete chat", color = MaterialTheme.colorScheme.error) },
                             onClick = { vm.delete(conversation); menu = false })
                     }
