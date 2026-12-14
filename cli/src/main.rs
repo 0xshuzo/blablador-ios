@@ -713,6 +713,7 @@ const CHAT_HELP: &str = "/help         this list
 /steer TEXT   tell the model something while it answers, without stopping it
 /tools        the tools the model has
 /plugins      the plugins that are on
+/feedback     open a GitHub issue to report a problem or idea
 /exit         quit (or Ctrl-D)
 !command      run a shell command and show the model its output
 @path         attach a file to your message";
@@ -1073,6 +1074,11 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     .say(&agent.host.tools().iter().map(|t| format!("{:<12} {}", t.name(), util::clip(t.description(), 100))).collect::<Vec<_>>().join("\n")),
                 "plugins" => screen.say(&agent.host.plugins.iter().map(|p| format!("{:<13} {}", p.name(), p.description())).collect::<Vec<_>>().join("\n")),
                 "system" => screen.say(agent.system_prompt()),
+                "feedback" => {
+                    let url = blablador_models::feedback_url(env!("CARGO_PKG_VERSION"), blablador_models::platform_name());
+                    let how = if util::open_url(&url) { "Opened in your browser" } else { "Open this in a browser" };
+                    screen.say(&format!("{how} to send feedback:\n{url}"));
+                }
                 _ => match agent.command(name, args) {
                     Some(Ok(CommandResult::Output(text))) => screen.say(&text),
                     Some(Ok(CommandResult::Prompt(prompt))) => {

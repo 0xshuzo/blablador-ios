@@ -13,6 +13,18 @@ final class AppUpdater: ObservableObject {
     static let shared = AppUpdater()
 
     static let releasesURL = URL(string: "https://github.com/surak/blablador-ios/releases/latest")!
+
+    /// A new GitHub issue, with the version and platform filled in.
+    static var feedbackURL: URL {
+#if os(macOS)
+        let platform = "Mac"
+#else
+        let platform = "iOS"
+#endif
+        var components = URLComponents(string: "https://github.com/surak/blablador-ios/issues/new")!
+        components.queryItems = [URLQueryItem(name: "body", value: "\n\n---\nBlablador \(currentVersion) on \(platform)")]
+        return components.url!
+    }
     private static let latestAPI = URL(string: "https://api.github.com/repos/surak/blablador-ios/releases/latest")!
     private static let checkInterval: TimeInterval = 6 * 60 * 60
 

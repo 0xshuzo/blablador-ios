@@ -55,7 +55,7 @@ comma       := ,
         run run-mac sim install-sim uninstall-sim log-sim deploy \
         phone install-phone uninstall-phone devices \
         lint test test-app test-android test-cli test-desktop test-all \
-        apk android release release-mac release-app apk-release dmg zip \
+        apk android release release-mac release-app apk-release apk-cert-check dmg zip \
         clean clean-mac clean-sim clean-device clean-xcode distclean
 
 .DEFAULT_GOAL := help
@@ -338,7 +338,18 @@ apk-release:
 	mkdir -p dist
 	cd android && ./gradlew :app:assembleRelease
 	cp android/app/build/outputs/apk/release/app-release.apk dist/Blablador-$(VERSION)-android.apk
+	@$(MAKE) --no-print-directory apk-cert-check APK=dist/Blablador-$(VERSION)-android.apk
 	@cd dist && shasum -a 256 Blablador-$(VERSION)-android.apk
+
+# The signing certificate published in android/README.md must be the one the APK is signed with.
+APKSIGNER ?= $(lastword $(sort $(wildcard $(or $(ANDROID_HOME),$(HOME)/Library/Android/sdk)/build-tools/*/apksigner)))
+apk-cert-check:
+	@test -n "$(APKSIGNER)" || { echo "apksigner not found; set APKSIGNER or ANDROID_HOME" >&2; exit 1; }
+	@actual=$$("$(APKSIGNER)" verify --print-certs "$(APK)" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1 | tr a-f A-F | sed 's/../&:/g; s/:$$//'); \
+	documented=$$(grep -A3 'signing-certificate:' android/README.md | grep -Eo '([0-9A-F]{2}:){31}[0-9A-F]{2}'); \
+	if [ -z "$$actual" ] || [ "$$actual" != "$$documented" ]; then \
+		echo "Signing certificate $$actual does not match android/README.md ($$documented)" >&2; exit 1; fi; \
+	echo "Signing certificate matches android/README.md"
 
 # ---------------------------------------------------------------- cleaning
 

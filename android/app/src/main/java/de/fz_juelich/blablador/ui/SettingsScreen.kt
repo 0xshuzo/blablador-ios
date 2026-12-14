@@ -206,7 +206,12 @@ fun SettingsScreen(vm: ChatViewModel, onOpenKnowledge: () -> Unit, onOpenVoices:
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
             val context = LocalContext.current
-            Section("About") { Link("What's new", "", onWhatsNew) }
+            Section("About") {
+                Link("What's new", "", onWhatsNew)
+                Link("Send feedback", "") {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Updates.feedbackUrl(context))))
+                }
+            }
             Text("Blablador ${Updates.currentVersion(context)}", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
                 textAlign = TextAlign.Center)

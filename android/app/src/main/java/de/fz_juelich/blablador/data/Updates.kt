@@ -27,6 +27,11 @@ object Updates {
         return rest
     }
 
+    /** A new GitHub issue, with the version and platform filled in. */
+    fun feedbackUrl(context: Context): String =
+        "https://github.com/surak/blablador-ios/issues/new?body=" +
+            android.net.Uri.encode("\n\n---\nBlablador ${currentVersion(context)} on Android")
+
     fun currentVersion(context: Context): String =
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "0"
 

@@ -38,6 +38,8 @@ struct AgentStepsView: View {
                     if expanded.contains(step.id), let change = step.change {
                         FileChangeView(change: change, onUndo: onToggleChange.map { toggle in { toggle(step.id) } })
                             .frame(maxHeight: 360)
+                    } else if expanded.contains(step.id), step.tool == "python", let run = PythonRun(step.detail) {
+                        PythonRunView(run: run)
                     } else if expanded.contains(step.id), !step.detail.isEmpty {
                         ScrollView([.horizontal, .vertical]) {
                             Text(highlighted(step.detail))
@@ -192,3 +194,68 @@ func chooseWorkspace() -> URL? {
     return panel.runModal() == .OK ? panel.url : nil
 }
 #endif
+
+/// A Python step's detail split into the code that ran and what it printed.
+struct PythonRun {
+    static let separator = "\n\n───\n\n"
+    let code: String
+    let output: String
+
+    /// Nil while the step is running and its detail is only the code.
+    init?(_ detail: String) {
+        guard let range = detail.range(of: Self.separator) else { return nil }
+        code = String(detail[..<range.lowerBound])
+        output = String(detail[range.upperBound...])
+    }
+}
+
+/// The code and its output in separate panes; the code can be copied or saved as a .py file.
+struct PythonRunView: View {
+    let run: PythonRun
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("Code").scaledFont(.caption2).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button { Clipboard.copy(run.code) } label: { Image(systemName: "doc.on.doc") }
+                    .help("Copy the code")
+                if let file = scriptFile {
+                    ShareLink(item: file) { Image(systemName: "square.and.arrow.down") }
+                        .help("Save the code as a .py file")
+                }
+            }
+            .buttonStyle(.plain)
+            .scaledFont(.caption)
+            pane(run.code, maxHeight: 220)
+            Text("Output").scaledFont(.caption2).foregroundStyle(.secondary)
+            pane(run.output.isEmpty ? "(no output)" : run.output, maxHeight: 180)
+        }
+    }
+
+    private func pane(_ text: String, maxHeight: CGFloat) -> some View {
+        ScrollView([.horizontal, .vertical]) {
+            Text(text)
+                .scaledFont(.caption2, design: .monospaced)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+        }
+        .frame(maxHeight: maxHeight)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    /// The code in a temporary script.py, for the share sheet or Save.
+    private var scriptFile: URL? {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("python-\(abs(run.code.hashValue))")
+        let url = folder.appendingPathComponent("script.py")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(run.code.utf8).write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+}

@@ -2066,6 +2066,9 @@ impl App {
             });
             ui.separator();
             ui.weak(format!("Blablador {} · data in {}", env!("CARGO_PKG_VERSION"), storage::data_dir().display()));
+            if ui.link("Send feedback").on_hover_text("Opens a new GitHub issue with your version filled in").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(blablador_models::feedback_url(env!("CARGO_PKG_VERSION"), blablador_models::platform_name())));
+            }
             ui.weak("Everything saved is encrypted; the key is in the system keyring.");
         });
         if !open {

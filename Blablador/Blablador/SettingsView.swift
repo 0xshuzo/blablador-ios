@@ -286,6 +286,7 @@ struct SettingsView: View {
                         }
                     }
                     Button("Check for updates") { Task { await AppUpdater.shared.check(force: true) } }
+                    Link("Send feedback", destination: AppUpdater.feedbackURL)
                 }
             }
             .formStyle(.grouped)

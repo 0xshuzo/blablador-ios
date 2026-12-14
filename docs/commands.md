@@ -28,6 +28,7 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/new` | New chat | New chat | New chat | New chat | Starts a new session or conversation. |
 | `/sessions` `/resume` | History | History | History | History | The CLI opens a picker of this project's sessions. Only the native Mac app has a [chat bridge](architecture/storage.md#interactive-cli-history-on-mac) with the CLI. |
 | `/rename` | History menu, toolbar pencil | — | History menu | History drawer | Names a session or chat. The CLI also tells the Mac app. |
+| `/feedback` | Settings > About "Send feedback", Help > "Send Feedback…" | Settings "Send feedback" link | Settings > About "Send feedback" | Settings > About "Send feedback" | Opens a GitHub issue prefilled with version and platform. The CLI also prints the address. Xbox has no equivalent. |
 | `/status` `/context` | — | — | — | — | CLI only: session, model and how full the context window is. |
 | `/login` | Settings | Settings | Settings | Settings | Authenticate or replace a key. |
 | `/voice` | `/talk` | `/talk` | `/talk` | `/talk` | Live conversation. Audio engines and interruption rules differ. |

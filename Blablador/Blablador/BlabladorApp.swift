@@ -128,6 +128,9 @@ private struct AppCommands: Commands {
         CommandGroup(after: .appInfo) {
             Button("Check for Updates…") { Task { await AppUpdater.shared.check(force: true) } }
         }
+        CommandGroup(after: .help) {
+            Link("Send Feedback…", destination: AppUpdater.feedbackURL)
+        }
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { store?.settingsRequested = true }
                 .keyboardShortcut(",", modifiers: .command)

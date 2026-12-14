@@ -12,6 +12,20 @@ Download `Blablador-<version>-android.apk` from the
 source. It is signed with a development key, so installing a later build from another source may require
 uninstalling first.
 
+### Verifying the APK
+
+Every release is signed with the same certificate. Before installing, you can check that an APK came from this
+project with [AppVerifier](https://github.com/soupslurpr/AppVerifier) or with `apksigner verify --print-certs`
+from the Android SDK build tools. You should see:
+
+<!-- signing-certificate: `make apk-release` checks this against the signed APK -->
+```
+de.fz_juelich.blablador
+5D:1A:A0:C7:A7:9B:10:67:90:1F:BC:9D:1E:58:EA:28:04:6C:66:A3:23:78:56:F0:86:F2:1D:0B:54:08:6C:9E
+```
+
+If the fingerprint differs, don't install the APK.
+
 ## Requirements
 
 - Android 8.0 (API 26) or later

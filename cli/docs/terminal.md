@@ -59,6 +59,7 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | Ask the Clef decision model | `/decide`, then follow the prompts. Press Enter on an empty line to finish. |
 | Restore files changed by the last turn | `/undo` for checkpointed edits |
 | Summarize older messages | `/compact` |
+| Report a problem or suggest something | `/feedback` opens a GitHub issue with your version and platform filled in |
 | Stop the answer or quit | Esc or Ctrl-C to stop, Ctrl-C twice or Ctrl-D to quit |
 
 ### While the agent works

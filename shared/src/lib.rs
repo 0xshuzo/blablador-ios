@@ -172,6 +172,22 @@ pub fn new_token_url(name: &str, description: &str, days: u32) -> String {
     )
 }
 
+/// GitHub's new-issue page, with the body ending in "Blablador <version> on <platform>" so a report says where it came from.
+pub fn feedback_url(version: &str, platform: &str) -> String {
+    format!("https://github.com/surak/blablador-ios/issues/new?body={}", url_encode(&format!("\n\n---\nBlablador {version} on {platform}")))
+}
+
+/// The operating system's name as people know it, for feedback reports.
+pub fn platform_name() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "freebsd" => "FreeBSD",
+        other => other,
+    }
+}
+
 /// The description a new key gets: "API key for <name>, made <date>".
 pub fn token_description(name: &str, date: &str) -> String {
     format!("API key for {name}, made {date}")
@@ -223,6 +239,14 @@ pub fn token_user_name(json: &str) -> Option<String> {
 #[cfg(test)]
 mod token_tests {
     use super::*;
+
+    #[test]
+    fn feedback_url_carries_version_and_platform() {
+        assert_eq!(
+            feedback_url("1.2.3", "Linux"),
+            "https://github.com/surak/blablador-ios/issues/new?body=%0A%0A---%0ABlablador%201.2.3%20on%20Linux"
+        );
+    }
 
     #[test]
     fn new_token_url_is_encoded() {

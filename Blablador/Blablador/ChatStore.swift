@@ -1286,7 +1286,7 @@ final class ChatStore: ObservableObject {
         }
         func finish(_ state: AgentStep.State, _ result: String) {
             step.state = state
-            step.detail = String((code + "\n\n───\n\n" + result).prefix(8_000))
+            step.detail = code + PythonRun.separator + String(result.prefix(8_000))
             updateMessage(replyID) { message in
                 if let index = message.steps.firstIndex(where: { $0.id == step.id }) { message.steps[index] = step }
             }
