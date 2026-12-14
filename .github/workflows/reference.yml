@@ -1,0 +1,63 @@
+name: Build documentation
+
+on:
+  pull_request:
+    paths:
+      - 'cli/**/*.md'
+      - 'docs/**'
+      - 'scripts/site/**'
+      - '.github/workflows/reference.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'cli/**/*.md'
+      - 'docs/**'
+      - 'scripts/site/**'
+      - '.github/workflows/reference.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      published_artifact: ${{ steps.upload.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r scripts/site/build-requirements.txt
+      - run: python scripts/site/build.py
+      - name: Validate the generated tree when website checks are installed
+        if: hashFiles('scripts/site/check.py') != ''
+        run: |
+          python -m pip install -r scripts/site/check-requirements.txt
+          python scripts/site/check.py build/site
+      - uses: actions/upload-pages-artifact@v4
+        id: upload
+        if: github.ref == 'refs/heads/main' && vars.PUBLISH_GENERATED_DOCS == 'true' && hashFiles('scripts/site/check.py') != ''
+        with:
+          path: build/site
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && vars.PUBLISH_GENERATED_DOCS == 'true' && needs.build.outputs.published_artifact == 'success'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment

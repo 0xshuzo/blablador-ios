@@ -1,0 +1,28 @@
+:root { color-scheme: light dark; --text: #17191f; --link: #235db2; --line: #dedfe6; --panel: #f4f5f8; }
+@media (prefers-color-scheme: dark) {
+  :root { --text: #f6f7fa; --link: #9dc3ff; --line: #40414b; --panel: #24252d; }
+}
+* { box-sizing: border-box; }
+body { margin: auto; padding: 0 1.25rem 5rem; max-width: 76rem; color: var(--text);
+  font: 1.05rem/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+a { color: var(--link); text-underline-offset: .18em; }
+header, nav { display: flex; flex-wrap: wrap; gap: .6rem 1rem; }
+header { padding: 1.3rem 0; justify-content: space-between; border-bottom: 1px solid var(--line); }
+header a { text-decoration: none; font-weight: 600; }
+header > a { color: var(--text); }
+.layout { display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: 2rem; }
+aside nav { position: sticky; top: 1rem; margin-top: 2rem; flex-direction: column; font-size: .94rem; }
+main { overflow-wrap: anywhere; }
+h1, h2, h3 { line-height: 1.2; margin-top: 2rem; scroll-margin-top: 1rem; }
+h2 { border-top: 1px solid var(--line); padding-top: 1rem; }
+code { padding: .08em .24em; font-size: .9em; border-radius: .25rem; background: var(--panel); }
+pre { padding: 1rem; overflow: auto; background: #17171c; color: #fff; border-radius: .7rem; }
+pre code { padding: 0; background: transparent; }
+table { display: block; overflow-x: auto; border-collapse: collapse; }
+td, th { padding: .6rem; text-align: left; vertical-align: top; border: 1px solid var(--line); }
+th { background: var(--panel); }
+@media (max-width: 780px) {
+  .layout { display: block; }
+  aside nav { position: static; flex-direction: row; margin-top: 1rem; }
+  table { overflow-wrap: normal; font-size: .94rem; }
+}

@@ -98,10 +98,21 @@ help:
 	@echo "    make release          DMG, Mac zip and release APK as Blablador-$(VERSION)-… in dist/"
 	@echo "    make dmg              only the DMG (zip: only the zip)"
 	@echo
+	@echo "  Documentation"
+	@echo "    make docs             generate build/site (see docs/development/publishing.md)"
+	@echo "    make docs-serve       build and preview at http://127.0.0.1:8000"
+	@echo
 	@echo "  Cleaning"
 	@echo "    make clean            the build products of every platform here"
 	@echo "    make clean-xcode      xcodebuild clean as well"
 	@echo "    make distclean        also .build, cargo targets and the Android build folders (dist/ stays)"
+
+.PHONY: docs docs-serve
+docs:
+	python3 scripts/site/build.py
+
+docs-serve: docs
+	python3 -m http.server 8000 --bind 127.0.0.1 --directory build/site
 
 version:
 	@echo $(VERSION)
