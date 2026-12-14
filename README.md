@@ -23,6 +23,10 @@ terminal or Xbox. Ask a question about a PDF, speak to a model or work on a code
 | Terminal | [Install the bla coding agent](cli/README.md#install) |
 | Xbox | [Developer Mode guide](xbox/README.md) |
 
+[Documentation](https://surak.github.io/blablador-ios/guide.html) ·
+[Examples](https://surak.github.io/blablador-ios/guide.html#examples) ·
+[Terminal walkthrough](https://surak.github.io/blablador-ios/guide.html#cli)
+
 ### Mac with Homebrew
 
 ```sh

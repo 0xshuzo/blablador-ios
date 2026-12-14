@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentation · Blablador</title>
+  <meta name="description" content="Sign in to Blablador, try prompts in the apps, run bla in a terminal and find the model API reference.">
+  <link rel="icon" href="logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/guides.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="index.html"><img src="logo.svg" alt="">Blablador</a>
+      <nav aria-label="Main">
+        <a href="index.html#install">Install</a>
+        <a href="#examples">Examples</a>
+        <a href="#cli">CLI</a>
+        <a href="model-shims.html">API reference</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <h1>Documentation</h1>
+    <p class="intro">Choose where you want to work. You can use the apps and the command line with the same Blablador account.</p>
+    <nav class="routes" aria-label="Guides">
+      <a href="#apps"><span>01</span>In the app <b aria-hidden="true">↓</b></a>
+      <a href="#cli"><span>02</span>In a terminal <b aria-hidden="true">↓</b></a>
+      <a href="#api"><span>03</span>From code <b aria-hidden="true">↓</b></a>
+    </nav>
+
+    <section aria-labelledby="apps">
+      <h2 id="apps">Start a conversation</h2>
+      <ol>
+        <li><a href="index.html#install">Install Blablador</a> and open <strong>Settings → Get a Blablador API key</strong>.</li>
+        <li>Sign in with your institution. Check that the code in the browser matches the app, then approve.
+          If you already have a key, paste it into Settings instead.</li>
+        <li>Choose a model and send a question. Use <strong>+</strong> to add a file or type <code>/</code> to browse commands.</li>
+      </ol>
+      <p class="links">
+        <a href="https://github.com/surak/blablador-ios/tree/main/Blablador">Mac, iPhone &amp; iPad</a>
+        <a href="https://github.com/surak/blablador-ios/tree/main/android">Android</a>
+        <a href="https://github.com/surak/blablador-ios/tree/main/desktop">Rust desktop</a>
+        <a href="https://github.com/surak/blablador-ios/tree/main/xbox">Xbox setup</a>
+      </p>
+    </section>
+
+    <section aria-labelledby="examples">
+      <h2 id="examples">Examples to try</h2>
+      <p>Use a sample document you can share with the model.
+        <a href="https://github.com/surak/blablador-ios/blob/main/docs/architecture/storage.md#what-leaves-the-device">What leaves my device?</a></p>
+      <div class="examples">
+        <article>
+          <h3>Check a report</h3>
+          <p>Attach a PDF from the <strong>+</strong> menu. Ask a question like this one.</p>
+          <blockquote>Summarize the three main findings. Quote a short passage supporting each one and flag any missing evidence.</blockquote>
+        </article>
+        <article>
+          <h3>Ask a side question</h3>
+          <p>Type this while the app is writing a long reply.</p>
+          <blockquote><code>/btw</code> What does the term “confidence interval” mean in this report?</blockquote>
+        </article>
+        <article>
+          <h3>Compare documents</h3>
+          <p>Add two reports to a knowledge base, then select it in the chat.</p>
+          <blockquote>Compare the two reports in a table. Cite the passage behind each number. Mark anything you cannot verify.</blockquote>
+        </article>
+        <article>
+          <h3>Turn a description into an image</h3>
+          <p>Use image mode, then type <code>/text</code> to return to chat.</p>
+          <blockquote><code>/image</code> A watercolor of a tiny potato tending a rooftop garden in the rain.</blockquote>
+        </article>
+      </div>
+    </section>
+
+    <section aria-labelledby="cli">
+      <h2 id="cli">Use bla in a terminal</h2>
+      <p><a href="index.html#cli">Install bla</a> and open a terminal in a project you trust.
+        The Rust CLI can edit files and run commands by default. Start in plan mode to explore.</p>
+      <h3>1. Sign in and inspect the project</h3>
+      <pre><code>bla login
+bla --mode plan "Explain the project layout and find the tests."</code></pre>
+      <p>Approve the matching code in the browser. The second command asks one question and exits.</p>
+      <h3>2. Start an interactive chat</h3>
+      <pre><code>bla --mode careful</code></pre>
+      <p>Inside the chat, try the following lines one at a time. Review requests before allowing changes.</p>
+      <pre><code>/help
+/models
+/effort high
+Which files control the command menu? Explain without editing.</code></pre>
+      <p><code>/effort</code> changes the CLI default. In the native Mac app, choose thinking effort
+        from the model menu. See the <a href="https://github.com/surak/blablador-ios/blob/main/docs/commands.md">command map</a>
+        for the other clients.</p>
+      <h3>3. Return to your work</h3>
+      <p>Leave the chat with <code>/exit</code>. From the shell, use <code>bla -c</code> to continue
+        the last session in this folder or <code>bla -r</code> to choose one. Background shell jobs end
+        with their session.</p>
+      <h3>CLI reference on GitHub</h3>
+      <ul class="reference">
+        <li><a href="https://github.com/surak/blablador-ios/blob/main/cli/docs/terminal.md">Terminal controls</a> Keyboard shortcuts, voice and Telegram</li>
+        <li><a href="https://github.com/surak/blablador-ios/blob/main/cli/docs/configuration.md">Configuration</a> Credentials, updates, permissions and trust</li>
+        <li><a href="https://github.com/surak/blablador-ios/blob/main/cli/docs/plugins.md">Plugins and workers</a> Skills, MCP, subagents, swarms and hooks</li>
+        <li><a href="https://github.com/surak/blablador-ios/blob/main/cli/docs/tasks.md">Specialized tasks</a> Lean proofs and audit reports</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="api">
+      <h2 id="api">Connect from code</h2>
+      <p>Use <code>https://api.blablador.fz-juelich.de/v1</code> as the base URL in an OpenAI-compatible client.
+        For specialized endpoints, check the alias, request format and response type in the
+        <a href="model-shims.html">model API reference</a>.</p>
+      <p class="links">
+        <a href="model-shims.html#authentication">Authentication</a>
+        <a href="model-shims.html#images">Images</a>
+        <a href="model-shims.html#speech">Speech</a>
+        <a href="model-shims.html#retrieval">Retrieval</a>
+      </p>
+    </section>
+  </main>
+  <footer class="wrap links">
+    <a href="index.html">Home</a>
+    <a href="privacy.html">Privacy</a>
+    <a href="https://github.com/surak/blablador-ios/blob/main/CONTRIBUTING.md">Contribute</a>
+    <a href="https://github.com/surak/blablador-ios/tree/main/docs">All repository guides</a>
+  </footer>
+</body>
+</html>
