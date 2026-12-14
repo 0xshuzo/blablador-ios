@@ -73,7 +73,7 @@ platform integrations and alternate names for CLI features.
 | `/knowledge` | Yes | Yes | Yes | Yes | Manage or select knowledge bases. |
 | `/connect` `/permissions` `/tasks` | Yes | — | Yes | Yes | Open connected tools, permissions or scheduled tasks. |
 | `/room` `/proteins` | Yes | Yes | Yes | Yes | Open dedicated service panels. |
-| `/folder` | Yes | Yes | — | — | Native Mac workspace tools vs. desktop shell working folder. |
+| `/folder` | Yes | Yes | — | — | Native Mac workspace tools vs. desktop shell working folder. Both GUIs also have an "Agent mode" toolbar button that picks the folder, or stops working in it. |
 | `/telegram` | Settings | Yes | Settings | Yes | Computers configure the service. Mobile clients explain setup and open the bot. |
 | `/drive` | Yes | — | — | — | Mac only, when Google Drive roots are available. |
 | `/commands` `/careful` `/default` | — | Yes | — | — | Desktop shell controls. |

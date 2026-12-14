@@ -1388,14 +1388,27 @@ impl App {
             ui.separator();
             let mut changed = ui.toggle_value(&mut self.settings.web_search, "Web").on_hover_text("Search the web and read pages").changed();
             changed |= ui.toggle_value(&mut self.settings.memory, "Memory").on_hover_text("Remember facts about you across chats").changed();
-            let has_folder = self.settings.workspace.is_some();
-            let commands = ui
-                .add_enabled(has_folder, egui::Button::new("Commands").selected(self.settings.commands))
-                .on_hover_text("Run shell commands in the folder chosen in Settings, after you approve each one")
-                .on_disabled_hover_text("Choose a folder in Settings first");
-            if commands.clicked() {
-                self.settings.commands = !self.settings.commands;
-                changed = true;
+            // Agent mode in one click: choose a folder and let the agent work in it, or stop.
+            let agent_on = self.settings.workspace.is_some() && self.settings.commands;
+            let label = match (agent_on, self.settings.workspace.as_deref()) {
+                (true, Some(folder)) => format!("Agent · {}", std::path::Path::new(folder).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.to_string())),
+                _ => "Agent mode".to_string(),
+            };
+            let agent = ui.add(egui::Button::new(label).selected(agent_on)).on_hover_text(if agent_on {
+                "Stop working in this folder"
+            } else {
+                "Agent mode: choose a folder the agent can read, edit and run commands in, after you approve each one"
+            });
+            if agent.clicked() {
+                if agent_on {
+                    self.settings.workspace = None;
+                    self.settings.commands = false;
+                    changed = true;
+                } else if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.settings.workspace = Some(folder.display().to_string());
+                    self.settings.commands = true;
+                    changed = true;
+                }
             }
             if changed {
                 self.settings.save();

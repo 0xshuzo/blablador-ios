@@ -347,6 +347,9 @@ struct ChatView: View {
         ToolbarItem(placement: .navigation) {
             knowledgeMenu
         }
+        ToolbarItem(placement: .navigation) {
+            agentModeButton
+        }
 #else
         ToolbarItem(placement: .principal) {
             HStack(spacing: 12) {
@@ -390,6 +393,26 @@ struct ChatView: View {
 #endif
         }
     }
+
+#if os(macOS)
+    /// Agent mode in one click: pick a folder for the agent to work in, or stop working in it.
+    private var agentModeButton: some View {
+        let folder = store.workspace
+        return Button {
+            if folder != nil {
+                store.workspace = nil
+            } else if let url = chooseWorkspace() {
+                store.workspace = url
+            }
+        } label: {
+            Label(folder.map { "Agent · \($0.lastPathComponent)" } ?? "Agent mode",
+                  systemImage: folder == nil ? "terminal" : "terminal.fill")
+                .labelStyle(.titleAndIcon)
+        }
+        .help(folder == nil ? "Agent mode: choose a folder the agent can read, edit and run code in"
+                            : "Stop working in \(folder!.path)")
+    }
+#endif
 
     /// Knowledge bases for this chat, plus creating a new one.
     private var knowledgeMenu: some View {
