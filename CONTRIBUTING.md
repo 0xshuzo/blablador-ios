@@ -20,6 +20,35 @@ Read the [component guide](CLAUDE.md#before-editing) for each affected target. C
 functionality. When a behavior is implemented more than once, check the equivalent flows and explain any
 intentional difference.
 
+## Style and lint
+
+Use an EditorConfig-aware editor. [The shared settings](.editorconfig) select four spaces for Swift,
+Kotlin, Rust and Python, two for Markdown, JavaScript and YAML, and tabs for Make recipes.
+Follow the existing layout around an edit, including [CLI rustfmt settings](cli/rustfmt.toml).
+Avoid formatting unrelated files. Review both staged and unstaged diffs before committing.
+
+Run from the root with Git, Make and Python 3. No package install is needed.
+
+```sh
+make lint                         # staged and unstaged changes against HEAD
+make lint LINT_BASE="$(git merge-base upstream/main HEAD)"  # include the branch
+```
+
+Stage new files first so Git can see them. The checks are read-only.
+
+- Git flags whitespace errors in changed lines and tab indentation in Swift, Kotlin, Rust, Python
+  and YAML. These checks do not enforce a line width or rewrite existing code.
+- [The docs check](scripts/check-docs.py) checks ordinary inline links to local files and folders,
+  fenced code blocks and the command map when present (`docs/commands.md`). It scans tracked Markdown even when
+  the diff is empty. Preview anchors, external links and diagrams separately.
+- If command registration moves, update the matching source pattern and inspect the dispatch path.
+  The first column holds slash names. Only `Yes` and `via bla` count as the same spelling in an app column.
+  Put alternate commands in backticks and split grouped rows when support diverges.
+  A spelling check cannot verify behavior or permissions.
+
+In the PR workflow, lint compares the merged tree with the first parent, the PR base.
+Run the relevant component tests below in addition to lint.
+
 ## Building and testing
 
 Run these commands from the repository root. Start with the row for your change. `make help` lists shortcuts
