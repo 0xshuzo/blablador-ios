@@ -36,8 +36,10 @@ impl Tool for UpdatePlan {
         "update_plan"
     }
     fn description(&self) -> &str {
-        "Keep a short plan for work with several steps: send the whole list each time, each step with status pending, \
-         in_progress (one at a time) or done. Update it as you go; skip it for simple one-step tasks."
+        "Keep a short plan for work with three or more distinct steps: send the whole list each time, each step with \
+         status pending, in_progress (exactly one at a time) or done. Mark a step done as soon as it is, and only once it \
+         is checked; if what you learn changes the work, change the plan before going on. Skip it for simple tasks and \
+         don't pad it with obvious steps. Don't repeat the plan in your reply."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {"plan": {"type": "array", "items": {"type": "object", "properties": {

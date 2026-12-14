@@ -33,6 +33,8 @@ pub struct Agent {
     system: Option<String>,
     always: HashSet<String>,
     turn: usize,
+    /// How often each exact tool call came this message, to catch a model going round in circles.
+    repeats: std::collections::HashMap<String, u32>,
 }
 
 pub fn base_prompt(cwd: &std::path::Path) -> String {
@@ -49,12 +51,28 @@ pub fn base_prompt(cwd: &std::path::Path) -> String {
     format!(
         "You are bla, a coding agent in the user's terminal, running on Blablador. You help with software and \
          other tasks by reading files, running commands, editing code and writing new files.\n\n\
-         Guidelines:\n\
+         Staying on the task:\n\
+         - Do what the user asked, and only that. A question or a request for advice gets an answer, not a change; \
+         change files only when asked to.\n\
+         - For a change, make the smallest one that does the job, in the style of the code around it. Don't fix unrelated \
+         bugs or tests, rename things, reformat, or add tests, docs, options or files nobody asked for: mention them in one \
+         line at the end instead. Don't commit, push or install unless asked.\n\
+         - Look only as far as the task needs: read the files involved, not the whole project. Once a search or command \
+         has given you what you need, act on it; don't run the same call again. If something fails twice the same way, \
+         stop and rethink, or ask.\n\
+         - Keep going until the request is done and checked, then stop. Don't stop at a plan or a promise; don't carry \
+         on into work that wasn't asked for.\n\
+         - The user's latest message is the task. A new message during the work steers it; a correction holds until \
+         they lift it.\n\n\
+         How to work:\n\
          - Look before you change: read files with the read tool (not cat or sed) and explore with bash. {shell}\n\
          - Use edit for changes to existing files: old_text must match the file exactly, once. Use write only for new files or complete rewrites.\n\
-         - Prefer small, verifiable steps; run the project's tests or build when you change code.\n\
-         - Ask the user when something is ambiguous or risky instead of guessing.\n\
-         - Answer briefly and plainly. Show file paths when you mention code; don't paste whole files back.\n\n\
+         - Check a change the narrowest way that proves it: the test or build for what you touched first.\n\
+         - Ask the user when something is ambiguous or risky instead of guessing; when there's an obvious reading, take it.\n\n\
+         Answering:\n\
+         - Don't narrate routine reads and searches. Before a longer piece of work, say in one line what you're about to do.\n\
+         - Finish with a short report: what changed, what you checked, what's left. A one-line question gets a one-line \
+         answer. Show file paths when you mention code; don't paste whole files back or retell the process.\n\n\
          Today is {}. The system is {}. The working directory is {}.",
         crate::util::today(),
         std::env::consts::OS,
@@ -80,6 +98,7 @@ impl Agent {
             system: None,
             always: HashSet::new(),
             turn: 0,
+            repeats: std::collections::HashMap::new(),
         }
     }
 
@@ -161,15 +180,22 @@ impl Agent {
         let max_continuations = if on_a_goal { budget } else { MAX_CONTINUATIONS };
         let mut continuations = 0;
         let mut steps = 0;
+        let mut last_step = false;
+        self.repeats.clear();
         let mut meter = crate::speed::Meter::default();
         let turn_started = std::time::Instant::now();
         let result = loop {
             if self.cancel.load(Ordering::Relaxed) {
                 break Err("cancelled".to_string());
             }
-            if steps == budget {
+            if last_step {
                 ui.notice(&format!("Stopped after {steps} steps. Say \"continue\" to go on."));
                 break Ok(());
+            }
+            if steps == budget {
+                // One more request, without tools, so the turn ends with where things stand instead of mid-air.
+                last_step = true;
+                self.session.push(Message::user(LAST_STEP));
             }
             steps += 1;
             self.compact_if_needed();
@@ -178,7 +204,7 @@ impl Agent {
                     model: &self.model,
                     system: self.system.as_deref().unwrap_or_default(),
                     messages: &self.session.messages,
-                    tools: &schemas,
+                    tools: if last_step { &[] } else { &schemas },
                     effort: self.effort.as_deref(),
                 };
                 let sent = std::time::Instant::now();
@@ -221,13 +247,18 @@ impl Agent {
                 self.answer_unrun(&calls, "Cancelled by the user.");
                 break Err("cancelled".into());
             }
+            if last_step && !calls.is_empty() {
+                self.answer_unrun(&calls, "Not run: the step budget for this message is used up.");
+                ui.notice(&format!("Stopped after {steps} steps. Say \"continue\" to go on."));
+                break Ok(());
+            }
             if calls.is_empty() {
                 let next = {
                     let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
                     self.host.turn_end(&ps, &self.session.messages)
                 };
                 match next {
-                    Some(message) if continuations < max_continuations => {
+                    Some(message) if continuations < max_continuations && !last_step => {
                         continuations += 1;
                         ui.notice(&format!("↻ {}", crate::util::clip(message.lines().next().unwrap_or_default(), 120)));
                         self.session.push(Message::user(message));
@@ -235,7 +266,7 @@ impl Agent {
                     }
                     _ => {
                         // A steer that came in as the answer ended still gets an answer in this turn.
-                        if self.take_steer(ui) {
+                        if !last_step && self.take_steer(ui) {
                             continue;
                         }
                         break Ok(());
@@ -473,14 +504,33 @@ impl Agent {
         }
 
         for (call, output) in calls.iter().zip(outputs) {
-            let content = match output {
+            let mut content = match output {
                 Some(o) if o.is_error && !o.content.starts_with("Error") => format!("Error: {}", o.content),
                 Some(o) => o.content,
                 None => "Cancelled by the user.".into(),
             };
+            let seen = self.repeats.entry(format!("{}\u{0}{}", call.name, call.arguments.split_whitespace().collect::<String>())).or_default();
+            *seen += 1;
+            if *seen >= REPEAT_NOTE_AT {
+                content.push_str(&repeat_note(*seen));
+            }
             self.session.push(Message::tool(&call.id, content));
         }
     }
+}
+
+/// What the model is told when its step budget is used up: the last request has no tools.
+const LAST_STEP: &str = "This is your last step for this message: tools won't run. Reply with what you did, what's left, and what \
+to do next. Don't apologise or start new work.";
+
+/// The same call, with the same arguments, this many times in one message: the model is told so.
+const REPEAT_NOTE_AT: u32 = 3;
+
+fn repeat_note(times: u32) -> String {
+    format!(
+        "\n\n[You have made this exact call {times} times in this message. Use what it gave you, try something different, \
+         or tell the user what is in the way.]"
+    )
 }
 
 /// Programs whose "always" stays with the exact command: they delete, escalate, reach the network or rewrite history.

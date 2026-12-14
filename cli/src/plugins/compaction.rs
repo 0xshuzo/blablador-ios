@@ -8,8 +8,10 @@ use crate::util;
 const KEEP_CHARS: usize = 40_000;
 
 const SUMMARY_PROMPT: &str = "You summarise a coding session so it can continue with only your summary. Keep: the user's goals and \
-requests in their words, decisions and their reasons, files changed and how, commands and test results that matter, errors met \
-and how they were solved, and what is left to do. Be specific (paths, names, numbers); leave out chatter. Write plain text.";
+requests in their words, the limits and corrections they set (these still hold), decisions and their reasons, files changed and \
+how, commands and test results that matter, errors met and how they were solved, and what is left to do. Say which request is \
+still open, word for word; requests already answered are history. Be specific (paths, names, numbers); leave out chatter. Write \
+plain text. Only summarise: don't carry on the work.";
 
 pub struct Compaction {
     pub threshold: usize,
@@ -63,7 +65,8 @@ pub fn compact(ctx: &Ctx, messages: &mut Vec<Message>, keep: usize) -> Result<us
     if summary.trim().is_empty() {
         return Err("The summary came back empty.".into());
     }
-    let mut next = vec![Message::user(format!("Summary of the conversation so far (earlier messages were compacted):\n\n{}", summary.trim()))];
+    let mut next = vec![Message::user(format!("Summary of the conversation so far (earlier messages were compacted). Carry on from it: don't redo finished work or \
+         answer requests it says were answered; the open request, and any newer message after this one, is the task.\n\n{}", summary.trim()))];
     next.extend_from_slice(&messages[cut..]);
     *messages = next;
     Ok(cut)

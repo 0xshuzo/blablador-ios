@@ -237,8 +237,8 @@ impl Plugin for Skills {
     fn system_prompt(&self, _session: &Session, sections: &mut Vec<String>) {
         let found = self.found.read().unwrap();
         let mut text = String::from(
-            "Skills hold instructions for particular tasks. When a task matches a skill's description, load it with the skill tool (view) before you start. \
-             After you finish a task that took real effort or that the user will want again, save the procedure and its pitfalls as a skill (create), so next time is faster.",
+            "Skills hold instructions for particular tasks. When a task matches a skill's description, load it with the skill tool (view) before you start; don't load one only because a word matches. \
+             Save a procedure as a skill (create) when the user asks, or, once a long task is finished and checked, when it is plainly one they will want again: never in the middle of the work.",
         );
         if !found.is_empty() {
             text.push_str("\n\n<skills>");

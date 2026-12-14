@@ -413,7 +413,7 @@ impl Plugin for Memory {
     fn system_prompt(&self, _session: &Session, sections: &mut Vec<String>) {
         let snapshot = self.snapshot.lock().unwrap();
         sections.push(format!(
-            "You have a long-term memory shared with the Blablador apps, carried over between sessions and chats. When you learn something durable about the user or their work, save it with the memory tool.{}",
+            "You have a long-term memory shared with the Blablador apps, carried over between sessions and chats. When you learn something durable about the user or their work (a preference, a correction, a fact you'd need next time), save it with the memory tool in passing; don't go looking for things to save.{}",
             snapshot
         ));
     }

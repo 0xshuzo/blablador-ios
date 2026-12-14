@@ -201,15 +201,16 @@ fn scripted_tool_calls(count: usize) -> Vec<Vec<Value>> {
 #[test]
 fn a_goal_gets_the_goal_step_budget() {
     let dir = temp();
-    let (address, seen) = fake_server(scripted_tool_calls(4));
+    let (address, seen) = fake_server(scripted_tool_calls(5));
     let mut agent = agent(&address, &dir, permissions::Mode::Default);
     agent.host.plugins.push(Arc::new(AlwaysOnAGoal));
     agent.max_steps = 2;
     agent.goal_max_steps = 4;
     let mut ui = Recorder::default();
     agent.turn("work on the goal", &mut ui).unwrap();
-    // The ordinary limit of 2 does not apply, and the budget bounds the continuations too.
-    assert_eq!(seen.lock().unwrap().len(), 4);
+    // The ordinary limit of 2 does not apply, and the budget bounds the continuations too: 4 steps and the
+    // wrap-up request without tools.
+    assert_eq!(seen.lock().unwrap().len(), 5);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -222,7 +223,8 @@ fn without_a_goal_the_ordinary_limit_applies() {
     agent.goal_max_steps = 4;
     let mut ui = Recorder::default();
     agent.turn("just do these two", &mut ui).unwrap();
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    // Two steps, then the wrap-up request without tools.
+    assert_eq!(seen.lock().unwrap().len(), 3);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -605,4 +607,48 @@ fn the_app_gets_questions_and_answers() {
     assert_eq!(chat["title"], "fix the history");
     assert_eq!(chat["messages"].as_array().unwrap().len(), 2);
     assert_eq!(chat["cliSession"], s.id.as_str());
+}
+
+#[test]
+fn the_last_step_reports_instead_of_stopping_mid_air() {
+    let dir = temp();
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    let (address, seen) = fake_server(vec![
+        vec![call("c1", "read", json!({"path": "a.txt"}))],
+        vec![call("c2", "read", json!({"path": "a.txt", "offset": 1}))],
+        // Asked to wrap up, it tries one more call anyway: that call is not run.
+        vec![call("c3", "write", json!({"path": "b.txt", "content": "b"}))],
+    ]);
+    let mut agent = agent(&address, &dir, permissions::Mode::Default);
+    agent.max_steps = 2;
+    let mut ui = Recorder::default();
+    agent.turn("look at a.txt", &mut ui).unwrap();
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    // The extra request has no tools and says why.
+    assert!(requests[2].get("tools").is_none_or(|t| t.as_array().is_none_or(|a| a.is_empty())), "{}", requests[2]["tools"]);
+    let messages = requests[2]["messages"].as_array().unwrap();
+    assert!(messages.last().unwrap()["content"].as_str().unwrap().contains("last step"));
+    assert!(!dir.join("b.txt").exists());
+    // Its call still gets an answer, so the history stays valid for the next message.
+    assert_eq!(agent.session.messages.last().unwrap().role, "tool");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_same_call_over_and_over_is_pointed_out() {
+    let dir = temp();
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    let same = || vec![call("c", "read", json!({"path": "a.txt"}))];
+    let (address, seen) = fake_server(vec![same(), same(), same(), vec![text("ok")]]);
+    let mut agent = agent(&address, &dir, permissions::Mode::Default);
+    let mut ui = Recorder::default();
+    agent.turn("look", &mut ui).unwrap();
+    let requests = seen.lock().unwrap();
+    let results = |i: usize| -> Vec<String> {
+        requests[i]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap().to_string()).collect()
+    };
+    assert!(!results(2).iter().any(|r| r.contains("exact call")), "twice is fine");
+    assert!(results(3).last().unwrap().contains("this exact call 3 times"));
+    let _ = std::fs::remove_dir_all(dir);
 }
