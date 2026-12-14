@@ -54,7 +54,7 @@ comma       := ,
         build build-mac mac build-sim build-device \
         run run-mac sim install-sim uninstall-sim log-sim deploy \
         phone install-phone uninstall-phone devices \
-        test test-app test-android test-cli test-desktop test-all \
+        lint test test-app test-android test-cli test-desktop test-all \
         apk android release release-mac release-app apk-release dmg zip \
         clean clean-mac clean-sim clean-device clean-xcode distclean
 
@@ -87,6 +87,7 @@ help:
 	@echo "    make ls               where the built apps are"
 	@echo
 	@echo "  Tests"
+	@echo "    make lint             check tracked edits, doc links and command tables"
 	@echo "    make test             swift test — the app's sources as BlabladorCore"
 	@echo "    make test-all         and the Android, cli and desktop tests"
 	@echo "    make test-android     cd android && ./gradlew :app:testDebugUnitTest"
@@ -253,6 +254,13 @@ devices:
 	@if command -v adb >/dev/null; then adb devices | sed 's/^/  /'; else echo "  adb not installed"; fi
 
 # ---------------------------------------------------------------- tests
+
+# CI compares the merge checkout with its first parent. Local checks include staged and unstaged edits.
+LINT_BASE ?= HEAD
+lint:
+	git diff --check "$(LINT_BASE)" --
+	git -c core.whitespace=tab-in-indent diff --check "$(LINT_BASE)" -- '*.swift' '*.kt' '*.kts' '*.rs' '*.py' '*.yml' '*.yaml'
+	python3 scripts/check-docs.py
 
 test: test-app
 

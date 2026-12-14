@@ -27,10 +27,10 @@ starting at the repository root. Paths in this table are relative to the root.
 
 ## Verify the change
 
-Follow [building and testing](CONTRIBUTING.md) for the affected targets. Reproduce the behavior, exercise the
-change and check an adjacent failure case. For Apple source changes, run `make build-sim` before editing and
-`make sim` for shared UI changes. Review the diff and report what ran, what failed and what remains
-unverified.
+Run [`make lint`](CONTRIBUTING.md#style-and-lint) and the [checks for affected targets](CONTRIBUTING.md#building-and-testing).
+Reproduce the behavior, exercise the change and check an adjacent failure case. For Apple source changes,
+run `make build-sim` before editing and `make sim` for shared UI changes. Review the diff and report what
+ran, what failed and what remains unverified.
 
 Use the [contributor skills](.claude/skills) for test selection, cross-platform comparisons or PR review. The
 apps ship a separate set in [shared/skills](shared/skills).
