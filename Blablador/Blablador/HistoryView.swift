@@ -3,6 +3,7 @@ import SwiftUI
 struct HistoryView: View {
     @EnvironmentObject private var store: ChatStore
     @State private var search = ""
+    @State private var renaming: Conversation?
     var closable = false
     let onClose: () -> Void
 
@@ -95,8 +96,15 @@ struct HistoryView: View {
                         Button(role: .destructive) { store.delete(conversation) } label: {
                             Label("Delete", systemImage: "trash")
                         }
+                        Button { startRenaming(conversation) } label: {
+                            Label("Rename", systemImage: "pencil")
+                        }
+                        .tint(.orange)
                     }
                     .contextMenu {
+                        Button { startRenaming(conversation) } label: {
+                            Label("Rename…", systemImage: "pencil")
+                        }
                         Button(role: .destructive) { store.delete(conversation) } label: {
                             Label("Delete", systemImage: "trash")
                         }
@@ -114,5 +122,76 @@ struct HistoryView: View {
             }
         }
         .padding()
+        .sheet(item: $renaming) { chat in
+            RenameChatSheet(chat: chat)
+        }
+    }
+
+    private func startRenaming(_ conversation: Conversation) {
+        renaming = conversation
+    }
+}
+
+/// The window for naming a chat, from the history and from the pencil in the toolbar.
+struct RenameChatSheet: View {
+    let chat: Conversation
+    @EnvironmentObject private var store: ChatStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @FocusState private var focused: Bool
+    private let limit = 120
+
+    init(chat: Conversation) {
+        self.chat = chat
+        _name = State(initialValue: chat.title)
+    }
+
+    private var clean: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var tooLong: Bool { clean.count > limit }
+    private var valid: Bool { !clean.isEmpty && !tooLong && !clean.contains(where: \.isNewline) && clean != chat.title }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 12) {
+                Image(systemName: "pencil.circle.fill")
+                    .font(.system(size: 34))
+                    .foregroundStyle(Theme.gradient)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Rename chat").scaledFont(.title3, weight: .semibold)
+                    Text("A name you choose stays, and shows in the history and in bla.")
+                        .scaledFont(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            TextField("Chat name", text: $name)
+                .textFieldStyle(.plain)
+                .scaledFont(.body)
+                .padding(12)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(focused ? Color.accentColor : Color.clear, lineWidth: 1.5))
+                .focused($focused)
+                .onSubmit(save)
+            HStack {
+                Text("\(clean.count)/\(limit)")
+                    .scaledFont(.caption)
+                    .foregroundStyle(tooLong ? Color.red : Color.secondary)
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!valid)
+            }
+        }
+        .padding(22)
+        .frame(minWidth: 360)
+        .onAppear { focused = true }
+    }
+
+    private func save() {
+        guard valid else { return }
+        store.rename(chat, to: clean)
+        dismiss()
     }
 }

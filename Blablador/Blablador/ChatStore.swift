@@ -139,7 +139,7 @@ final class ConversationLibrary: ObservableObject {
 
 /// `Blablador --chats …`: how bla shares the app's chat history, since only the app can open its key in the Keychain.
 /// `put` reads a chat as JSON on stdin (`cliSession`, `title`, `model`, `cwd`, `messages` of `role`/`content`) and adds
-/// or updates it; `list` and `get ID` give bla the app's chats to resume.
+/// or updates it; `list` and `get ID` give bla the app's chats to resume; `rename SESSION NAME` gives a chat the name the user chose in bla.
 enum ChatsCommand {
     struct Incoming: Decodable {
         struct Message: Decodable { let role: String; let content: String }
@@ -193,19 +193,28 @@ enum ChatsCommand {
             let full = arguments.count == 2 && arguments[1] == "full"
             output(all.filter { !$0.isEphemeral }.prefix(400).map { c -> [String: Any] in
                 var item: [String: Any] = ["id": c.id.uuidString, "title": c.title, "updated": c.updatedAt.timeIntervalSince1970,
-                                           "messages": c.messages.count, "cli": c.cliSession ?? ""]
+                                           "messages": c.messages.count, "cli": c.cliSession ?? "", "named": c.customTitle == true]
                 if full {
                     item["text"] = String(c.messages.filter { $0.role != .system }.map(\.content).joined(separator: "\n").prefix(40_000))
                 }
                 return item
             })
+        case ("rename", 3):
+            // `rename SESSION NAME`: the user named the chat in bla. That name stays, like one chosen in the app.
+            guard let index = all.firstIndex(where: { $0.cliSession == arguments[1] }) else { return fail("No such chat.") }
+            let name = arguments[2].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name.count <= 120, !name.contains(where: \.isNewline) else { return fail("Choose a single-line name of 1–120 characters.") }
+            all[index].title = name
+            all[index].customTitle = true
+            guard ConversationLibrary.writeFile(all) else { return fail("Couldn't save the chat.") }
+            output(["id": all[index].id.uuidString])
         case ("get", 2):
             guard let chat = all.first(where: { $0.id.uuidString == arguments[1].uppercased() }) else { return fail("No such chat.") }
-            output(["id": chat.id.uuidString, "title": chat.title, "model": chat.model, "cli": chat.cliSession ?? "",
+            output(["id": chat.id.uuidString, "title": chat.title, "named": chat.customTitle == true, "model": chat.model, "cli": chat.cliSession ?? "",
                     "messages": chat.messages.filter { ($0.role == .user || $0.role == .assistant) && !$0.isError }
                         .map { ["role": $0.role.rawValue, "content": $0.content] }])
         default:
-            FileHandle.standardError.write(Data("Usage: Blablador --chats put < chat.json | list [full] | get ID\n".utf8))
+            FileHandle.standardError.write(Data("Usage: Blablador --chats put < chat.json | list [full] | get ID | rename SESSION NAME\n".utf8))
             return 2
         }
         return 0
@@ -510,6 +519,18 @@ final class ChatStore: ObservableObject {
         conversations.removeAll { $0.id == conversation.id }
         persist()
         ChatIndex.shared.forget(conversation.allMessages.map(\.id))
+    }
+
+    /// Names a chat. A name the user chose stays: the helper model only names a chat that still has its first words.
+    @discardableResult
+    func rename(_ conversation: Conversation, to name: String) -> Bool {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 120, !name.contains(where: \.isNewline),
+              let index = conversations.firstIndex(where: { $0.id == conversation.id }) else { return false }
+        conversations[index].title = name
+        conversations[index].customTitle = true
+        persist()
+        return true
     }
 
     func deleteAll() {
@@ -1734,7 +1755,8 @@ final class ChatStore: ObservableObject {
             var name = Self.splitThinking(reply).answer.trimmingCharacters(in: .whitespacesAndNewlines)
             name = name.trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”«»*#.")).trimmingCharacters(in: .whitespaces)
             guard !name.isEmpty, name.count <= 80, !name.contains("\n"), !Self.isRefusal(name),
-                  let index = conversations.firstIndex(where: { $0.id == id }), conversations[index].title == provisional else { return }
+                  let index = conversations.firstIndex(where: { $0.id == id }), conversations[index].title == provisional,
+                  conversations[index].customTitle != true else { return }
             conversations[index].title = name
             persist()
         }

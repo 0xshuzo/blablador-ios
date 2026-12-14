@@ -101,6 +101,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 struct Conversation: Identifiable, Codable, Equatable {
     var id = UUID()
     var title: String
+    /// The user chose the title (here, in the history or with `/rename` in bla): the helper model leaves it alone.
+    var customTitle: Bool?
     var model: String
     var messages: [ChatMessage] = []
     var updatedAt = Date()

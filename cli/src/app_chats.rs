@@ -12,6 +12,10 @@ use std::process::{Command, Stdio};
 
 /// The Mac app's binary, when there is one (macOS only).
 fn app() -> Option<std::path::PathBuf> {
+    // Tests never reach the user's installed app, only a stand-in named by BLABLADOR_APP.
+    if cfg!(test) {
+        return std::env::var_os("BLABLADOR_APP").map(std::path::PathBuf::from).filter(|p| p.is_file());
+    }
     if cfg!(target_os = "macos") {
         crate::plugins::memory::mac_app()
     } else {
@@ -79,21 +83,42 @@ pub fn list() -> Vec<(String, String, f64)> {
         .collect()
 }
 
-/// The same with text for search and preview (`Blablador --chats list full`).
-pub fn list_full() -> Vec<(String, String, f64, String)> {
-    let Some(Value::Array(chats)) = run(&["list", "full"]) else { return Vec::new() };
-    chats
-        .iter()
-        .filter(|c| c["cli"].as_str().unwrap_or_default().is_empty())
-        .map(|c| {
-            (
+/// What `Blablador --chats list full` knows: the chats that didn't start in bla, with their text for search and
+/// preview, and the names chosen in the app for chats that are bla sessions (by session id).
+#[derive(Default)]
+pub struct Chats {
+    pub unlinked: Vec<(String, String, f64, String)>,
+    pub names: std::collections::HashMap<String, String>,
+}
+
+pub fn list_full_with_names() -> Chats {
+    let Some(Value::Array(chats)) = run(&["list", "full"]) else { return Chats::default() };
+    let mut out = Chats::default();
+    for c in &chats {
+        let cli = c["cli"].as_str().unwrap_or_default();
+        let title = c["title"].as_str().unwrap_or_default().to_string();
+        if cli.is_empty() {
+            out.unlinked.push((
                 format!("app:{}", c["id"].as_str().unwrap_or_default()),
-                c["title"].as_str().unwrap_or_default().to_string(),
+                title,
                 c["updated"].as_f64().unwrap_or(0.0),
                 c["text"].as_str().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect()
+            ));
+        } else if c["named"].as_bool() == Some(true) && !title.trim().is_empty() {
+            out.names.insert(cli.to_string(), title);
+        }
+    }
+    out
+}
+
+/// Tells the app the user named this session, so the chat it keeps has the same name. Quiet when the app isn't
+/// there or hasn't got the session yet: the name is kept here either way.
+pub fn rename(session_id: &str, name: &str) {
+    let Some(app) = app() else { return };
+    let (id, name) = (session_id.to_string(), name.to_string());
+    std::thread::spawn(move || {
+        let _ = Command::new(app).args(["--chats", "rename", &id, &name]).env_remove("BLABLADOR_API_KEY").output();
+    });
 }
 
 /// An app chat as a new bla session in `cwd`, linked to it so what follows goes back into the same chat.
@@ -112,4 +137,49 @@ pub fn open(id: &str, cwd: &std::path::Path, model: &str) -> Result<Session, Str
         }
     }
     Ok(session)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A stand-in for `Blablador --chats …`: lists one app-only chat and one named chat that is a bla session,
+    /// and records what `rename` was asked.
+    #[test]
+    fn names_chosen_in_the_app_are_read_and_names_chosen_here_are_sent() {
+        let dir = crate::util::test_home().join(crate::util::random_hex(8));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("calls");
+        let script = dir.join("app");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = rename ]; then echo \"$3|$4\" >> '{}'; exit 0; fi\n\
+                 echo '[{{\"id\":\"A1\",\"title\":\"Only in app\",\"updated\":5,\"cli\":\"\",\"named\":false,\"text\":\"hello\"}},\
+                 {{\"id\":\"A2\",\"title\":\"Renamed in app\",\"updated\":6,\"cli\":\"sess-1\",\"named\":true,\"text\":\"x\"}},\
+                 {{\"id\":\"A3\",\"title\":\"Automatic\",\"updated\":7,\"cli\":\"sess-2\",\"named\":false,\"text\":\"y\"}}]'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let saved = std::env::var_os("BLABLADOR_APP");
+        std::env::set_var("BLABLADOR_APP", &script);
+        let chats = list_full_with_names();
+        rename("sess-9", "My name");
+        for _ in 0..50 {
+            if std::fs::read_to_string(&log).is_ok_and(|t| t.lines().any(|l| l == "sess-9|My name")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        match saved { Some(v) => std::env::set_var("BLABLADOR_APP", v), None => std::env::remove_var("BLABLADOR_APP") }
+        assert_eq!(chats.unlinked.len(), 1);
+        assert_eq!(chats.unlinked[0].1, "Only in app");
+        assert_eq!(chats.names.len(), 1);
+        assert_eq!(chats.names["sess-1"], "Renamed in app");
+        // Other tests may rename while the stand-in is set, so look for this call among the lines.
+        assert!(std::fs::read_to_string(&log).unwrap().lines().any(|l| l == "sess-9|My name"));
+    }
 }

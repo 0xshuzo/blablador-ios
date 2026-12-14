@@ -51,6 +51,13 @@ such as audits and `--json` runs stay out of app history. [ChatsCommand](../../B
 matches `cliSession` or an existing app chat ID, preserves unchanged messages and writes through the app's
 encrypted conversation library. This ID serves a different purpose from `blaSession` in a proof chat.
 
+A chat can be renamed in the app (history context menu or swipe, or the pencil in the toolbar) and in bla
+(`/rename` or the picker). The app stores a name the user chose as `customTitle` on the conversation, and its
+helper model only names a chat that still has its first words. `bla` tells the app with
+`Blablador --chats rename SESSION NAME`, and `--chats list` reports `named` for chats whose title was chosen, so
+the picker can show the app's name for a chat that is also a bla session. Android has the same `customTitle`.
+The Rust desktop app keeps its own chats, and its automatic title applies only while the title is "New chat".
+
 `bla sessions` can also list app conversations. [The picker](../../cli/src/picker.rs) supports searching
 them with `bla -r`. `bla -r app:<id>` imports the conversation into a CLI session in the current folder
 and links subsequent turns back to that chat. For isolated tests set `BLABLADOR_APP` to an existing

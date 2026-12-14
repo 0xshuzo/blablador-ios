@@ -859,7 +859,12 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         args.to_owned()
                     };
                     match agent.session.rename(&name) {
-                        Ok(()) => screen.notice(&format!("Session: {}", agent.session.title())),
+                        Ok(()) => {
+                            if name != "--reset" {
+                                app_chats::rename(&agent.session.id, &agent.session.title());
+                            }
+                            screen.notice(&format!("Session: {}", agent.session.title()));
+                        }
                         Err(e) => screen.error(&e),
                     }
                 }

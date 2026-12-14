@@ -27,7 +27,7 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/effort` | Model menu | Thinking selector | Model menu | Model picker | CLI saves its default. GUI levels depend on the model. |
 | `/new` | New chat | New chat | New chat | New chat | Starts a new session or conversation. |
 | `/sessions` `/resume` | History | History | History | History | The CLI opens a picker of this project's sessions. Only the native Mac app has a [chat bridge](architecture/storage.md#interactive-cli-history-on-mac) with the CLI. |
-| `/rename` | — | — | — | — | CLI only: names the session. |
+| `/rename` | History menu, toolbar pencil | — | History menu | History drawer | Names a session or chat. The CLI also tells the Mac app. |
 | `/status` `/context` | — | — | — | — | CLI only: session, model and how full the context window is. |
 | `/login` | Settings | Settings | Settings | Settings | Authenticate or replace a key. |
 | `/voice` | `/talk` | `/talk` | `/talk` | `/talk` | Live conversation. Audio engines and interruption rules differ. |

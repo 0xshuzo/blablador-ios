@@ -50,7 +50,16 @@ fn entries(project: Option<&Path>) -> Vec<Entry> {
             id: s.id,
         });
     }
-    for (id, title, when, text) in crate::app_chats::list_full() {
+    let app = crate::app_chats::list_full_with_names();
+    // A name chosen in the app for a chat that is also a bla session replaces the local one, so both show the same.
+    for e in out.iter_mut() {
+        if let Some(name) = app.names.get(&e.id).filter(|n| **n != e.title) {
+            if crate::session::rename(&e.id, name).is_ok() {
+                e.title = name.clone();
+            }
+        }
+    }
+    for (id, title, when, text) in app.unlinked {
         out.push(Entry {
             id, title, place: "Blablador app".into(), when, branch: None, local: false,
             preview: text.chars().take(2000).collect(), text: text.to_lowercase(),
@@ -410,6 +419,7 @@ impl Dialog {
                         let id = e.id.clone();
                         match crate::session::rename(&id, &name) {
                             Ok(()) => {
+                                crate::app_chats::rename(&id, name.trim());
                                 self.entries.iter_mut().find(|e| e.id == id).unwrap().title = name.trim().into();
                                 self.query.clear();
                                 self.selected = self.matches().iter().position(|e| e.id == id).unwrap_or(0);
