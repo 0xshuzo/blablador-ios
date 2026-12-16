@@ -86,9 +86,13 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     if on("blablador") {
         plugins.push(Arc::new(blablador::Blablador::new(&s.endpoint, o.api_key.clone(), &o.model)));
     }
+    // Held by the swarm plugin too, so an agent added while the parent is in plan mode runs in plan mode as well.
+    let mut permissions = None;
     if on("permissions") {
         let p = &s.permissions;
-        plugins.push(Arc::new(permissions::Permissions::new(o.mode, &p.allow, &p.ask, &p.deny, s.project_trusted)));
+        let perms = Arc::new(permissions::Permissions::new(o.mode, &p.allow, &p.ask, &p.deny, s.project_trusted));
+        permissions = Some(perms.clone());
+        plugins.push(perms);
     }
     if on("core-tools") {
         plugins.push(Arc::new(core_tools::CoreTools::new()));
@@ -144,7 +148,14 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         plugins.push(Arc::new(aside::Aside));
     }
     if on("swarm") {
-        plugins.push(Arc::new(swarm::Swarm::new(&o.model, o.settings.max_agents, o.settings.max_agent_depth, o.cwd, s.project_trusted)));
+        plugins.push(Arc::new(swarm::Swarm::new(
+            &o.model,
+            o.settings.max_agents,
+            o.settings.max_agent_depth,
+            o.cwd,
+            s.project_trusted,
+            permissions.clone(),
+        )));
     }
     if on("mcp") {
         let mcp = mcp::Mcp::new(&crate::config::project_root(o.cwd), s.project_trusted);

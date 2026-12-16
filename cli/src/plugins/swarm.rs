@@ -20,6 +20,7 @@
 
 use crate::plugin::{CommandResult, CommandSpec, Ctx, Kind, Plugin, Session, Tool, ToolCtx, ToolOutput};
 use crate::llm::Message;
+use crate::plugins::permissions::{Mode, Permissions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -431,6 +432,9 @@ struct Shared {
 
 pub struct Swarm {
     model: String,
+    /// The session's permission plugin, when it is on: an agent added while the parent is in plan mode runs in
+    /// plan mode too, so starting a subagent is not a way round the read-only mode.
+    permissions: Option<Arc<Permissions>>,
     max_agents: usize,
     max_depth: usize,
     /// Where the conversation is, for finding a project's own recipes and for raising a team in the right place.
@@ -476,7 +480,8 @@ impl Swarm {
         let r = shared.running.as_mut().expect("just set");
         let mut added = Vec::new();
         for member in &recipe.members {
-            let mode = member.mode.as_deref().unwrap_or("accept-edits");
+            // A parent in plan mode stays read-only: its team runs in plan mode too.
+            let mode = if self.parent_in_plan() { "plan" } else { member.mode.as_deref().unwrap_or("accept-edits") };
             match add_member(r, &self.model, &member.name, &member.brief, mode, member.model.as_deref(), member.worktree, member.verifies.clone(), member.wait) {
                 Ok(_) => added.push(format!("@{}", member.name)),
                 // Say what went up before it failed, so nothing is left running unmentioned.
@@ -489,12 +494,33 @@ impl Swarm {
         Ok(CommandResult::Prompt(format!("{}\n\n{}\n\n{}", GUIDE, models_guide(), recipe.briefing(task))))
     }
 
-    pub fn new(model: &str, max_agents: usize, max_depth: usize, cwd: &Path, project_trusted: bool) -> Swarm {
+    /// Whether the conversation this swarm belongs to is in plan mode.
+    fn parent_in_plan(&self) -> bool {
+        self.permissions.as_ref().is_some_and(|p| p.mode() == Mode::Plan)
+    }
+
+    pub fn new(
+        model: &str,
+        max_agents: usize,
+        max_depth: usize,
+        cwd: &Path,
+        project_trusted: bool,
+        permissions: Option<Arc<Permissions>>,
+    ) -> Swarm {
         let member = match (std::env::var_os(ENV_BOARD), std::env::var(ENV_NAME)) {
             (Some(dir), Ok(name)) => Some((Board { dir: PathBuf::from(dir) }, name)),
             _ => None,
         };
-        Swarm { model: model.into(), max_agents, max_depth, cwd: cwd.to_path_buf(), project_trusted, shared: Arc::default(), member }
+        Swarm {
+            model: model.into(),
+            permissions,
+            max_agents,
+            max_depth,
+            cwd: cwd.to_path_buf(),
+            project_trusted,
+            shared: Arc::default(),
+            member,
+        }
     }
 }
 
@@ -544,11 +570,26 @@ fn profile_for(args: &Value) -> crate::profile::Profile {
     }
 }
 
+/// The permission mode an agent started from this tool runs in. A parent in plan mode stays read-only: its
+/// agent runs in plan mode too, so starting one is not a way round the read-only mode.
+fn mode_for(args: &Value, parent: Option<Mode>) -> &'static str {
+    if parent == Some(Mode::Plan) {
+        "plan"
+    } else if args["kind"].as_str() == Some("general") {
+        "accept-edits"
+    } else {
+        "careful"
+    }
+}
+
 struct AgentTool {
     shared: Arc<Mutex<Shared>>,
     model: String,
     max_agents: usize,
     max_depth: usize,
+    /// The session's permission plugin, when it is on: a child started while the parent is in plan mode runs in
+    /// plan mode too.
+    permissions: Option<Arc<Permissions>>,
 }
 
 impl Tool for AgentTool {
@@ -729,8 +770,9 @@ impl AgentTool {
         }
         let Some(r) = shared.running.as_mut() else { return ToolOutput::err("The board could not be started.") };
         // careful, not plan: plan refuses every command, so a reader could open whole files and never grep. It
-        // still declines anything that changes one, and a member has nobody to ask for an exception.
-        let mode = if args["kind"].as_str() == Some("general") { "accept-edits" } else { "careful" };
+        // still declines anything that changes one, and a member has nobody to ask for an exception. A parent
+        // in plan mode stays read-only: its agents run in plan mode too.
+        let mode = mode_for(args, self.permissions.as_ref().map(|p| p.mode()));
         let verifies = verifies_arg(args);
         match add_member(r, &self.model, name, brief, mode, text_arg(args, "model"), args["worktree"].as_bool().unwrap_or(false), verifies, false) {
             Ok(said) => ToolOutput::ok(format!("{said}. It is working; swarm_wait for its posts, or swarm_post to it.")),
@@ -1820,6 +1862,7 @@ impl Plugin for Swarm {
                 model: self.model.clone(),
                 max_agents: self.max_agents,
                 max_depth: self.max_depth,
+                permissions: self.permissions.clone(),
             }));
         }
         // Running a board is the conversation's job. An agent that is itself someone's worker may start
@@ -2290,7 +2333,7 @@ mod tests {
     /// `swarm_done` had nothing to wait for and answered "Verified." to work nobody had checked.
     #[test]
     fn the_agent_tool_lists_what_a_named_agent_can_be_given() {
-        let tool = AgentTool { shared: Arc::default(), model: "alias-code".into(), max_agents: 8, max_depth: 1 };
+        let tool = AgentTool { shared: Arc::default(), model: "alias-code".into(), max_agents: 8, max_depth: 1, permissions: None };
         let schema = tool.parameters();
         let listed = schema["properties"].as_object().expect("properties");
         for key in ["description", "prompt", "kind", "name", "verifies", "worktree", "model"] {
@@ -2421,6 +2464,18 @@ mod tests {
         assert!(!folder.exists(), "the worktree is gone");
         assert_eq!(sh(&repo, &["show", "swarm/the-swarm/fix-1:one.txt"]), "one", "its work is on the branch");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An agent started from this conversation is careful (or accept-edits for a general one), but a parent in
+    /// plan mode stays read-only: starting an agent is not a way round plan mode (SEC-03).
+    #[test]
+    fn an_agent_started_in_plan_mode_stays_in_plan_mode() {
+        assert_eq!(mode_for(&json!({"kind": "explore"}), None), "careful");
+        assert_eq!(mode_for(&json!({}), None), "careful");
+        assert_eq!(mode_for(&json!({"kind": "general"}), None), "accept-edits");
+        assert_eq!(mode_for(&json!({"kind": "explore"}), Some(Mode::Plan)), "plan");
+        assert_eq!(mode_for(&json!({"kind": "general"}), Some(Mode::Plan)), "plan");
+        assert_eq!(mode_for(&json!({"kind": "general"}), Some(Mode::Careful)), "accept-edits");
     }
 
     /// What `claim` writes is what `owned_by` reads, and a board without one belongs to nobody.
