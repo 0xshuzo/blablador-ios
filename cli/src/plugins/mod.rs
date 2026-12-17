@@ -94,7 +94,8 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     let mut permissions = None;
     if on("permissions") {
         let p = &s.permissions;
-        let perms = Arc::new(permissions::Permissions::new(o.mode, &p.allow, &p.ask, &p.deny, s.project_trusted));
+        let perms = Arc::new(permissions::Permissions::new(o.mode, &p.allow, &p.ask, &p.deny, s.project_trusted)
+            .with_foreign_instructions(!s.project_trusted && on("context") && context::project_has_instructions(o.cwd)));
         permissions = Some(perms.clone());
         plugins.push(perms);
     }
@@ -102,7 +103,7 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         plugins.push(Arc::new(core_tools::CoreTools::new()));
     }
     if on("context") {
-        plugins.push(Arc::new(context::Context));
+        plugins.push(Arc::new(context::Context { trusted: s.project_trusted }));
     }
     if on("hooks") {
         // The user's hooks and those of the packages that are on.

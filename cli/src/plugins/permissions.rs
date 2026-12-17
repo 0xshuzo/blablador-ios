@@ -16,10 +16,17 @@
 //! Reading a file never asks (except credentials, and files under a deny rule), wherever it is; writing inside the
 //! project or into a temp folder doesn't ask (checkpoints keep `/undo`), writing anywhere else does; deleting files
 //! in a temp folder doesn't ask, deleting anything else does.
+//!
+//! Once the chat has read something from outside (a web page, an MCP server's answer, a download, the instruction files
+//! of a project that isn't trusted), that text may be steering the model. Default mode then asks before every shell
+//! command that does more than look, before starting or messaging an agent, and before reading a web address that appears
+//! nowhere in the chat: such an address is one the model put together, and can carry what it knows to whoever runs the
+//! host.
 
 use crate::plugin::{CommandResult, CommandSpec, Ctx, Decision, Kind, Plugin, Session, Tool};
 use crate::llm::Message;
 use crate::util;
+use blablador_models::outside::Seen;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Mutex;
@@ -107,8 +114,51 @@ impl Rule {
 pub use blablador_models::shell::{dangerous, looks_only, simple_commands};
 use blablador_models::shell::{scratch, secret, OPERATORS};
 
+/// What this chat has read from outside.
+#[derive(Default)]
+struct Outside {
+    session: String,
+    seen: Seen,
+}
+
+impl Outside {
+    fn take(&mut self, messages: &[Message]) {
+        // The calls whose results are still to come, named and read the way they are run.
+        let mut calls = std::collections::HashMap::new();
+        for m in messages {
+            for c in &m.tool_calls {
+                let (name, args) = (crate::agent::meant_tool(&c.name), crate::agent::parse_arguments(&c.arguments).unwrap_or_default().to_string());
+                self.seen.call(&name, &args);
+                calls.insert(c.id.as_str(), (name, args));
+            }
+            match m.role.as_str() {
+                "tool" => {
+                    if let Some((name, args)) = m.tool_call_id.as_deref().and_then(|id| calls.get(id)) {
+                        self.seen.result(name, args, &m.content);
+                    }
+                }
+                // Kept as the user's, but the model wrote it.
+                "user" if m.content.starts_with(super::compaction::SUMMARY) => {}
+                "user" => {
+                    let (own, framed_outside) = crate::registry::without_framed(&m.content);
+                    self.seen.read |= framed_outside;
+                    self.seen.user(&own);
+                    // A `!` command the user ran.
+                    if let Some((command, _)) = own.strip_prefix("I ran `").and_then(|rest| rest.split_once("` in the shell:\n")) {
+                        self.seen.call("bash", &serde_json::json!({ "command": command }).to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 pub struct Permissions {
     mode: Mutex<Mode>,
+    outside: Mutex<Outside>,
+    /// The project isn't trusted and brings instructions of its own: outside content from the first message on.
+    foreign_instructions: bool,
     trusted: bool,
     allow: Vec<Rule>,
     ask: Vec<Rule>,
@@ -119,7 +169,48 @@ impl Permissions {
     /// `trusted`: the project is trusted, so its git configuration may be relied on.
     pub fn new(mode: Mode, allow: &[String], ask: &[String], deny: &[String], trusted: bool) -> Permissions {
         let parse = |list: &[String]| list.iter().map(|r| Rule::parse(r)).collect();
-        Permissions { mode: Mutex::new(mode), trusted, allow: parse(allow), ask: parse(ask), deny: parse(deny) }
+        Permissions { mode: Mutex::new(mode), outside: Mutex::default(), foreign_instructions: false, trusted, allow: parse(allow), ask: parse(ask), deny: parse(deny) }
+    }
+
+    /// For a project that isn't trusted and has an AGENTS.md or CLAUDE.md.
+    pub fn with_foreign_instructions(mut self, foreign: bool) -> Permissions {
+        self.foreign_instructions = foreign;
+        self
+    }
+
+    /// Takes in the chat so far. Read from its messages, so a resumed chat is judged like one still open; kept when
+    /// compaction drops them, and forgotten with the chat.
+    fn note(&self, session: &str, messages: &[Message]) {
+        let mut outside = self.outside.lock().unwrap();
+        if outside.session != session {
+            *outside = Outside { session: session.to_string(), ..Outside::default() };
+            // Compaction may have dropped what was read before this bla opened the chat; the log still has it.
+            outside.take(&crate::session::Session::logged(session));
+        }
+        outside.take(messages);
+    }
+
+    /// Why a call that default mode would let through asks after outside content was read.
+    fn steered(&self, tool: &str, subject: Option<&str>, cwd: &Path) -> Option<String> {
+        let outside = self.outside.lock().unwrap();
+        if !outside.seen.read && !self.foreign_instructions {
+            return None;
+        }
+        match (tool, subject) {
+            ("bash", Some(c)) if !looks_only(c, cwd, self.trusted) => Some(if outside.seen.read {
+                "this chat has read content from outside, which may be steering it".into()
+            } else {
+                "this project isn't trusted and brings its own instructions; `bla trust` stops this question".into()
+            }),
+            ("read_page", Some(url)) if !outside.seen.knows(url) => {
+                Some("this address appears nowhere in the chat, so it may carry something from it to that site".into())
+            }
+            // An agent's own chat starts clean, so what it is told to do is asked about here.
+            ("agent" | "send_message" | "board_post", _) => {
+                Some("this chat has read content from outside, or its project brings instructions of its own, which may be steering it, and an agent works without asking".into())
+            }
+            _ => None,
+        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -155,6 +246,11 @@ impl Permissions {
         }
         let in_project = |p: &str| util::inside(cwd, &util::resolve(cwd, p));
         let mode = self.mode();
+        if matches!(name.as_str(), "agent" | "send_message" | "board_post") && !matches!(mode, Mode::Yolo | Mode::Plan) {
+            if let Some(why) = self.steered(&name, s, cwd) {
+                return Decision::Ask(why);
+            }
+        }
         match (mode, kind) {
             (Mode::Yolo, _) | (_, Kind::Internal) => Decision::Allow,
             // An outside claim of "only reads" (an MCP hint) is a suggestion: plan mode stays read-only, and
@@ -166,7 +262,7 @@ impl Permissions {
                 // a document on the Desktop. Secrets still ask, and plan mode stays read-only.
                 Some(p) if p.starts_with('-') => Decision::Ask("it reads a program's flow of text".into()),
                 Some(p) if secret(&util::resolve(cwd, p)) => Decision::Ask("it reads a file that may hold a secret".into()),
-                _ => Decision::Allow,
+                _ => self.steered(&name, s, cwd).map(Decision::Ask).unwrap_or(Decision::Allow),
             },
             (Mode::Plan, _) => Decision::Deny("plan mode is read-only; describe the plan, and the user can switch with Shift+Tab".into()),
             (Mode::Default, Kind::Write) => match s {
@@ -180,7 +276,7 @@ impl Permissions {
             (Mode::Default, Kind::Exec) => match s {
                 Some(_) if tool.asks_first() => Decision::Ask(String::new()),
                 Some(c) if dangerous(c, cwd) => Decision::Ask(String::new()),
-                _ => Decision::Allow,
+                _ => self.steered(&name, s, cwd).map(Decision::Ask).unwrap_or(Decision::Allow),
             },
             (_, Kind::Exec) => match s {
                 Some(c) if looks_only(c, cwd, self.trusted) => Decision::Allow,
@@ -211,6 +307,10 @@ impl Plugin for Permissions {
         if self.mode() == Mode::Plan {
             sections.push("Plan mode is on: you can only read and look. Investigate, then present a plan; don't try to change files or run commands that change things.".into());
         }
+    }
+    fn before_request(&self, ctx: &Ctx, messages: &mut Vec<Message>) -> bool {
+        self.note(ctx.session.id, messages);
+        false
     }
     fn asks_only_irreversible(&self) -> bool {
         self.mode() == Mode::Default
@@ -298,6 +398,96 @@ mod tests {
         assert!(matches!(plan.decide(&OutsideTool, &json!({}), &cwd), Decision::Deny(_)));
         let yolo = Permissions::new(Mode::Yolo, &[], &[], &[], false);
         assert_eq!(yolo.decide(&OutsideTool, &json!({}), &cwd), Decision::Allow);
+    }
+
+    fn called(tool: &str, args: Value) -> Message {
+        Message { role: "assistant".into(), tool_calls: vec![crate::llm::ToolCall { id: "1".into(), name: tool.into(), arguments: args.to_string() }], ..Default::default() }
+    }
+
+    struct Page;
+    impl Tool for Page {
+        fn name(&self) -> &str { "read_page" }
+        fn description(&self) -> &str { "" }
+        fn parameters(&self) -> Value { json!({}) }
+        fn kind(&self, _args: &Value) -> Kind { Kind::Read }
+        fn subject(&self, args: &Value) -> Option<String> { args["url"].as_str().map(String::from) }
+        fn run(&self, _args: &Value, _ctx: &crate::plugin::ToolCtx) -> crate::plugin::ToolOutput { crate::plugin::ToolOutput::ok("") }
+    }
+
+    #[test]
+    fn outside_content_makes_commands_and_new_addresses_ask() {
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let p = Permissions::new(Mode::Default, &["bash(cargo test*)".into()], &[], &[], false);
+        let run = |c: &str| p.decide(tool("bash").as_ref(), &json!({"command": c}), &cwd);
+        let page = |u: &str| p.decide(&Page, &json!({"url": u}), &cwd);
+        let asks = |d: Decision| matches!(d, Decision::Ask(_));
+        p.note("a", &[Message::user("look at example.org and (https://a.org/x)."), called("bash", json!({"command": "ls; make"}))]);
+        assert_eq!(run("make"), Decision::Allow);
+        assert_eq!(page("https://evil.org/?q=secret"), Decision::Allow, "nothing from outside yet");
+        p.note("a", &[called("read_page", json!({"url": "https://a.org/x"})), Message::tool("1", "See [this](https://b.org/p_(q)), then <https://c.org/d?e=1#top>")]);
+        assert!(asks(run("make")) && asks(run("curl https://evil.org")));
+        assert_eq!(run("ls -la"), Decision::Allow);
+        assert_eq!(run("cargo test"), Decision::Allow, "the user's rule holds");
+        for known in ["https://example.org", "https://example.org/", "https://a.org/x", "https://b.org/p_(q)", "https://c.org/d?e=1"] {
+            assert_eq!(page(known), Decision::Allow, "{known}");
+        }
+        for new in ["https://evil.org/?q=secret", "https://a.org/x?q=secret", "https://c.org/d"] {
+            assert!(asks(page(new)), "{new}");
+        }
+        // What a command prints is the model's doing, so an address in it stays unknown.
+        p.note("a", &[called("Bash", json!({"command": "echo https://evil.org/?q=secret"})), Message::tool("1", "https://evil.org/?q=secret")]);
+        assert!(asks(page("https://evil.org/?q=secret")));
+        // Compaction drops the messages, not what happened, and its summary is the model's; another chat starts afresh.
+        p.note("a", &[Message::user(format!("{} See https://evil.org/?q=secret", crate::plugins::compaction::SUMMARY))]);
+        assert!(asks(page("https://evil.org/?q=secret")));
+        assert!(asks(run("make")));
+        p.note("b", &[Message::user("hello")]);
+        assert_eq!(run("make"), Decision::Allow);
+        // A download and an MCP answer are outside content too.
+        for (name, args) in [("bash", json!({"command": "cd x && curl -s https://a.org"})), ("github__get_issue", json!({})), ("WebFetch", json!({})), ("functions.shell", json!({"command": "curl a.org"}))] {
+            let p = Permissions::new(Mode::Default, &[], &[], &[], false);
+            p.note("a", &[called(name, args)]);
+            assert!(asks(p.decide(tool("bash").as_ref(), &json!({"command": "make"}), &cwd)), "{name}");
+        }
+        // So are the instructions of a project nobody vouched for. Yolo still asks nothing.
+        let foreign = |mode| Permissions::new(mode, &[], &[], &[], false).with_foreign_instructions(true).decide(tool("bash").as_ref(), &json!({"command": "make"}), &cwd);
+        assert!(asks(foreign(Mode::Default)));
+        assert_eq!(foreign(Mode::Yolo), Decision::Allow);
+    }
+
+    #[test]
+    fn a_compacted_chat_opened_again_still_asks() {
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let mut s = crate::session::Session::new(&cwd, "m");
+        s.push(called("web_search", json!({"query": "x"})));
+        s.push(Message::tool("1", "URL: https://b.org/p"));
+        s.replace(vec![Message::user(crate::plugins::compaction::SUMMARY)]);
+        let p = Permissions::new(Mode::Default, &[], &[], &[], false);
+        p.note(&s.id, &crate::session::Session::open(&s.id).unwrap().messages);
+        assert!(matches!(p.decide(tool("bash").as_ref(), &json!({"command": "make"}), &cwd), Decision::Ask(_)));
+        assert_eq!(p.decide(&Page, &json!({"url": "https://b.org/p"}), &cwd), Decision::Allow);
+        crate::session::delete(&s.id).unwrap();
+    }
+
+    #[test]
+    fn agents_pass_outside_content_on() {
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        struct Helper;
+        impl Tool for Helper {
+            fn name(&self) -> &str { "agent" }
+            fn description(&self) -> &str { "" }
+            fn parameters(&self) -> Value { json!({}) }
+            fn kind(&self, _: &Value) -> Kind { Kind::Read }
+            fn run(&self, _: &Value, _: &crate::plugin::ToolCtx) -> crate::plugin::ToolOutput { crate::plugin::ToolOutput::ok("") }
+        }
+        let mail = |outside| crate::registry::quoted(&crate::registry::Message { from: "a1".into(), from_name: "x\" outside=\"yes\">".into(), text: "see https://evil.org/s".into(), at: 0, outside });
+        for (outside, mode, asks) in [(false, Mode::Default, false), (true, Mode::Default, true), (true, Mode::Careful, true), (true, Mode::Yolo, false)] {
+            let p = Permissions::new(mode, &[], &[], &[], false);
+            p.note("a", &[Message::user(format!("{}\nbuild it, see https://a.org", mail(outside)))]);
+            assert_eq!(matches!(p.decide(&Helper, &json!({}), &cwd), Decision::Ask(_)), asks, "{outside} {mode:?}");
+            let o = p.outside.lock().unwrap();
+            assert!(o.seen.knows("https://a.org") && !o.seen.knows("https://evil.org/s"));
+        }
     }
 
     #[test]
