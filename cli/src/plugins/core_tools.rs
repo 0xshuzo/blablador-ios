@@ -111,16 +111,16 @@ impl Tool for Read {
             self.seen.record(&path);
             return ToolOutput { content: format!("Read the picture {given}: it is attached for you to see."), is_error: false, images: vec![url] };
         }
-        if bytes.iter().take(8000).any(|&b| b == 0) {
+        // UTF-16 (PowerShell's `>`, Notepad's "Unicode") has NUL bytes too, but is text.
+        let Some((text, _)) = blablador_models::text::decode(&bytes) else {
             let image = bytes.starts_with(&[0x89, b'P', b'N', b'G']) || bytes.starts_with(&[0xff, 0xd8]) || bytes.starts_with(b"GIF8") || bytes.starts_with(b"RIFF");
             return ToolOutput::err(if image {
                 format!("{given} is an image: use look_at_image to see it (or ocr_image for the exact text of a document).")
             } else {
                 format!("{given} is a binary file.")
             });
-        }
+        };
         self.seen.record(&path);
-        let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
         let limit = args["limit"].as_u64().map(|l| l as usize).unwrap_or(READ_LINES).min(READ_LINES);
@@ -302,15 +302,24 @@ impl Tool for Edit {
         if let Err(e) = self.seen.check(&path, given) {
             return ToolOutput::err(e);
         }
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
+        // Written back in the file's own encoding: a UTF-16 file stays UTF-16, a byte order mark stays.
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
             Err(e) => return ToolOutput::err(format!("{given}: {e}")),
         };
+        let Some((text, encoding)) = blablador_models::text::decode(&bytes) else {
+            return ToolOutput::err(format!("{given} is a binary file."));
+        };
+        // Only a file that reads back to its own bytes: one in another encoding (Latin-1, Shift-JIS) would come back
+        // with every character it couldn't read replaced, on lines the edit never touched.
+        if blablador_models::text::encode(&text, encoding) != bytes {
+            return ToolOutput::err(format!("{given} isn't UTF-8 or UTF-16, so editing it here would damage it: convert it first, or change it with a command."));
+        }
         let changed = match apply_edits(&text, &edits) {
             Ok(t) => t,
             Err(e) => return ToolOutput::err(e),
         };
-        if let Err(e) = write_atomic(&path, changed.as_bytes()) {
+        if let Err(e) = write_atomic(&path, &blablador_models::text::encode(&changed, encoding)) {
             return ToolOutput::err(format!("{given}: {e}"));
         }
         self.seen.record(&path);

@@ -119,6 +119,9 @@ struct Job {
     output: Arc<Mutex<Buffer>>,
     /// Absolute position read up to.
     read: usize,
+    /// The end of what the last read handed over, to notice when the whole log is read differently now (its
+    /// encoding became clear only later) and hand it over again from the start.
+    read_tail: Vec<u8>,
     started: Instant,
     /// For an agent job: its id in the registry, so its page and its own log can be found.
     agent: Option<String>,
@@ -379,6 +382,56 @@ pub fn stop(what: &str) -> String {
     "There is nothing to stop here.".into()
 }
 
+/// A job's output as text. A shell job's log starts with `header`, "$ command" and a newline in UTF-8, whatever lines
+/// the command has; the rest is whatever the program wrote: on Windows that can be UTF-16 or the console's code page,
+/// which read as UTF-8 used to come back as nothing at all.
+fn output_text(bytes: &[u8], header: Option<&str>, growing: bool) -> String {
+    let (head, rest) = match header {
+        Some(h) if bytes.starts_with(h.as_bytes()) => bytes.split_at(h.len()),
+        _ => (&[][..], bytes),
+    };
+    format!("{}{}", String::from_utf8_lossy(head), blablador_models::text::lossy(if growing { complete(rest) } else { rest }))
+}
+
+/// What a log still being written holds up to its last whole character: a multibyte character, UTF-16 code unit or
+/// surrogate pair still being written is held back for the next read, rather than shown as a replacement whose length
+/// moves the read mark past the character once it is complete. Too little to tell its encoding is held back whole.
+/// A finished job's output is shown as it is.
+fn complete(bytes: &[u8]) -> &[u8] {
+    use blablador_models::text::{decode, Encoding};
+    match decode(bytes).map(|(_, e)| e) {
+        // Only the last few bytes matter: an earlier invalid byte (a console code page) must not stop a character
+        // still being written at the end from being held back.
+        Some(Encoding::Utf8 { .. }) => {
+            let from = bytes.len().saturating_sub(3);
+            let lead = (from..bytes.len()).rev().find(|&i| bytes[i] & 0xC0 != 0x80);
+            match lead {
+                Some(i) => {
+                    let need = match bytes[i] {
+                        0xC2..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        0xF0..=0xF4 => 4,
+                        _ => 1,
+                    };
+                    let tail = &bytes[i..];
+                    if tail.len() < need && std::str::from_utf8(tail).is_err_and(|e| e.error_len().is_none()) { &bytes[..i] } else { bytes }
+                }
+                None => bytes,
+            }
+        }
+        Some(e) => {
+            let even = &bytes[..bytes.len() & !1];
+            let last = match even {
+                [.., a, b] => Some(if matches!(e, Encoding::Utf16Be { .. }) { u16::from_be_bytes([*a, *b]) } else { u16::from_le_bytes([*a, *b]) }),
+                _ => None,
+            };
+            if last.is_some_and(|u| (0xD800..0xDC00).contains(&u)) { &even[..even.len() - 2] } else { even }
+        }
+        None if bytes.len() < 16 => &[],
+        None => bytes,
+    }
+}
+
 /// What an earlier session left running, newest first, for a new one to mention.
 ///
 /// Only a record of what was let go, not a handle on it: the processes belong to no session now. A shell
@@ -410,7 +463,7 @@ impl Jobs {
         let mut list = self.list.lock().unwrap();
         let id = list.iter().map(|j| j.id).max().unwrap_or(0) + 1;
         let name = name.filter(|n| !n.trim().is_empty()).map(String::from).unwrap_or_else(|| util::clip(what, 40).to_string());
-        list.push(Job { id, name, what: what.to_string(), sort, body, output, read: 0, started: Instant::now(), agent, tell: None, log: None, code: None, detached: false, dir: None });
+        list.push(Job { id, name, what: what.to_string(), sort, body, output, read: 0, read_tail: Vec::new(), started: Instant::now(), agent, tell: None, log: None, code: None, detached: false, dir: None });
         id
     }
 
@@ -475,14 +528,15 @@ impl Jobs {
     ///
     /// A shell job writes to its own file, so reading is reading that file and nothing is held in memory for
     /// it. Work on a thread has no file of its own and writes into the ring.
-    fn said(&self, job: &Job) -> String {
+    /// `growing` when it is still running, so a character still being written is left for the next read.
+    fn said(&self, job: &Job, growing: bool) -> String {
         // A team's output is what it has done: its plan and the latest of its board, not its process's log.
         if let (Sort::Team, Some(dir)) = (job.sort, &job.dir) {
             return crate::team::status_text(dir);
         }
         match &job.log {
-            Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
-            None => String::from_utf8_lossy(&job.output.lock().unwrap().data).to_string(),
+            Some(path) => std::fs::read(path).map(|b| output_text(&b, Some(&format!("$ {}\n", job.what)), growing)).unwrap_or_default(),
+            None => output_text(&job.output.lock().unwrap().data, None, growing),
         }
     }
 
@@ -524,7 +578,7 @@ impl Jobs {
     pub fn peek(&self, id: usize, lines: usize) -> Option<String> {
         let list = self.list.lock().unwrap();
         let job = list.iter().find(|j| j.id == id)?;
-        let text = self.said(job);
+        let text = self.said(job, false);
         // The first line of a shell job's file is the command, which the page already shows above it.
         let all: Vec<&str> = text.trim_end().lines().skip(usize::from(Self::starts_with_command(job))).collect();
         let skip = all.len().saturating_sub(lines);
@@ -590,9 +644,10 @@ impl Jobs {
     pub fn output(&self, id: usize, since_last: bool) -> Result<String, String> {
         let mut list = self.list.lock().unwrap();
         let at = list.iter().position(|j| j.id == id).ok_or(format!("There is no background job {id}; /jobs lists them."))?;
+        let growing = list[at].running();
         let whole = {
             let job = &list[at];
-            self.said(job)
+            self.said(job, growing)
         };
         let job = &mut list[at];
         let status = job.status();
@@ -600,7 +655,17 @@ impl Jobs {
         let from = if since_last { job.read.max(dropped) } else { dropped };
         let missed = if since_last && job.read < dropped { dropped - job.read } else { 0 };
         let bytes = whole.as_bytes();
-        let start = (from - dropped).min(bytes.len());
+        let mut start = (from - dropped).min(bytes.len());
+        // What was handed over no longer ends where the mark is: the log is read another way now. Start over.
+        let mut reread = false;
+        // A team's status is rewritten in place rather than appended to, so it has no such mark to check.
+        if since_last && start > 0 && !job.read_tail.is_empty() && job.sort != Sort::Team {
+            let n = start.min(job.read_tail.len());
+            if bytes[start - n..start] != job.read_tail[job.read_tail.len() - n..] {
+                start = 0;
+                reread = true;
+            }
+        }
         let mut text = String::from_utf8_lossy(&bytes[start..]).to_string();
         let total = dropped + bytes.len();
         // Only a read that asked for "what is new" moves the mark. Opening /jobs calls this for every job to
@@ -608,6 +673,7 @@ impl Jobs {
         // for output it had never been shown.
         if since_last {
             job.read = total;
+            job.read_tail = bytes[bytes.len().saturating_sub(32)..].to_vec();
         }
         let mut cut = String::new();
         if text.len() > SHOW {
@@ -620,6 +686,9 @@ impl Jobs {
         }
         if missed > 0 {
             cut = format!("[{missed} bytes were dropped before you read them]\n{cut}");
+        }
+        if reread {
+            cut = format!("[the output is read as another encoding now; all of it again]\n{cut}");
         }
         let body = if text.trim().is_empty() { "(no new output)".to_string() } else { text.trim_end().to_string() };
         Ok(format!("Job {id} ({}) {status}.\n{cut}{body}", job.name))
@@ -729,7 +798,7 @@ impl Jobs {
             job.tell = None;
             let ended = job.status();
             let tail: String = {
-                let text = self.said(job);
+                let text = self.said(job, false);
                 let all: Vec<&str> = text.trim_end().lines().skip(usize::from(Self::starts_with_command(job))).collect();
                 all[all.len().saturating_sub(20)..].join("\n")
             };
@@ -796,6 +865,59 @@ impl Jobs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_finished_job_keeps_its_last_byte_and_a_running_one_holds_back_half_a_pair() {
+        assert_eq!(output_text(b"caf\xe9", None, false), "caf\u{FFFD}");
+        let mut log = blablador_models::text::encode("hi there \u{1F600}", blablador_models::text::Encoding::Utf16Le { bom: false });
+        log.truncate(log.len() - 2);
+        assert_eq!(output_text(&log, None, true), "hi there ");
+        assert_eq!(output_text(b"a\0", None, true), "");
+    }
+
+    #[test]
+    fn a_character_split_between_reads_is_delivered_whole() {
+        let first = output_text("$ x\na\u{e4}".as_bytes().split_last().unwrap().1, Some("$ x\n"), true);
+        assert_eq!(first, "$ x\na");
+        let second = output_text("$ x\na\u{e4}\n".as_bytes(), Some("$ x\n"), true);
+        assert!(second.starts_with(&first));
+        assert_eq!(&second[first.len()..], "\u{e4}\n");
+    }
+
+    #[test]
+    fn a_half_written_character_is_held_back_after_an_earlier_bad_byte() {
+        assert_eq!(complete(b"S\xfc\xdf ok \xe2\x82"), b"S\xfc\xdf ok ");
+        assert_eq!(complete(b"S\xfc\xdf ok \xe2\x82\xac"), b"S\xfc\xdf ok \xe2\x82\xac");
+        // A lead byte at the end may still be finished by the next write, so it waits too.
+        assert_eq!(complete(b"S\xfc\xdf"), b"S\xfc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_read_another_way_later_is_handed_over_again() {
+        let jobs = Jobs::default();
+        let dir = std::env::temp_dir();
+        // UTF-16LE "Привет" (no NUL yet: read as UTF-8 at first), then " \n", which makes the encoding clear.
+        let id = jobs
+            .start_shell("printf '\\037\\004\\100\\004\\070\\004\\062\\004\\065\\004\\102\\004'; sleep 1; printf ' \\000\\n\\000'; sleep 1", None, &dir)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let first = jobs.output(id, true).unwrap();
+        assert!(!first.contains("Привет"), "{first}");
+        std::thread::sleep(Duration::from_millis(1000));
+        let second = jobs.output(id, true).unwrap();
+        assert!(second.contains("Привет"), "{second}");
+        jobs.kill_all();
+    }
+
+    #[test]
+    fn output_after_a_multi_line_command_is_decoded_from_its_start() {
+        let header = "$ cmd /u /c echo hi\nsecond line\n";
+        let out = blablador_models::text::encode("hi there\r\n", blablador_models::text::Encoding::Utf16Le { bom: false });
+        let log = [header.as_bytes(), &out].concat();
+        assert_eq!(super::output_text(&log, Some(header), false), format!("{header}hi there\r\n"));
+        assert_eq!(super::output_text(b"plain", None, false), "plain");
+    }
+
     use super::*;
     use std::time::Duration;
 
