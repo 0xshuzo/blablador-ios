@@ -10,7 +10,7 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
     static let shared = PythonRunner()
     /// 0.26 and 0.27 hang forever on any dashed or dotted matplotlib line in WebKit (a lecture plot with the exact
     /// solution dashed spun the Mac at 100% CPU); 0.28.3 and 0.29.0 draw it at once.
-    static let pyodideURL = "https://cdn.jsdelivr.net/pyodide/v0.29.0/full/"
+    /// The version and its hashes are in shared/web/python-head.html.
     /// Longest run, including the first download of Pyodide and packages.
     static var timeout: Duration = .seconds(600)
 
@@ -48,7 +48,7 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
         ]
     ]
 
-    static let systemPrompt = "You can run Python with run_python for calculations, data analysis and plots; use it instead of computing by hand. Files the user attached are in /data: data files (CSV, Excel, JSON…) as they are, PDFs and other documents as .txt text. Figures you create with matplotlib are shown to the user automatically, so don't save them to files or include image links. Documents you save (PowerPoint, Word, Excel, PDF, CSV…) in the current folder or /out are given to the user as attachments, so say their name rather than a path; files stay in the folder for later runs in this session but variables don't; python-pptx, python-docx, openpyxl and xlsxwriter are installed when imported. There is no internet access from the code except sites that allow it."
+    static let systemPrompt = "You can run Python with run_python for calculations, data analysis and plots; use it instead of computing by hand. Files the user attached are in /data: data files (CSV, Excel, JSON…) as they are, PDFs and other documents as .txt text. Figures you create with matplotlib are shown to the user automatically, so don't save them to files or include image links. Documents you save (PowerPoint, Word, Excel, PDF, CSV…) in the current folder or /out are given to the user as attachments, so say their name rather than a path; files stay in the folder for later runs in this session but variables don't; python-pptx, python-docx, openpyxl and xlsxwriter are installed when imported. The code has no internet access, except to install packages with micropip."
 
     private var webView: WKWebView?
     private var ready = false
@@ -169,9 +169,17 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
 
     private func loadedWebView() async throws -> WKWebView {
         if let webView, ready { return webView }
+        // Compiled before the check below, so no other run can get in between the check and the new web view.
+        let rules = try await Self.rules()
         if webView == nil {
             let configuration = WKWebViewConfiguration()
-            configuration.websiteDataStore = .default() // caches Pyodide between runs
+            let store = WKWebsiteDataStore.default() // caches Pyodide between runs
+            store.proxyConfigurations = [OfflineRules.nowhere(except: Self.hosts)]
+            configuration.websiteDataStore = store
+            configuration.userContentController.addUserScript(OfflineRules.noPeers)
+            // The page's policy can be got round with its own nonce, which the code can read: the web view itself
+            // loads nothing outside Pyodide's folder and PyPI.
+            configuration.userContentController.add(rules)
             let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300), configuration: configuration)
             webView.navigationDelegate = self
 #if os(iOS)
@@ -204,14 +212,21 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
         ready = false
     }
 
+    /// Only the page itself loads: an address the code goes to could carry what it knows. (The page's own address leads
+    /// nowhere: its host goes to the proxy that isn't there.)
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(action.request.url?.host == "blablador.local" || action.request.url?.scheme == "about" ? .allow : .cancel)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         ready = true
         readyWaiters.forEach { $0.resume() }
         readyWaiters = []
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { fail(error) }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { fail(error) }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { if webView === self.webView { fail(error) } }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { if webView === self.webView { fail(error) } }
 
     private func fail(_ error: Error) {
         reset()
@@ -220,13 +235,44 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else { return }
         fail(RunnerError.failed("Python stopped unexpectedly."))
     }
 
-    private static let page = """
-    <!doctype html><html><head><meta charset="utf-8">
-    <script src="\(pyodideURL)pyodide.js"></script>
-    </head><body><script>
+    /// Where Pyodide and packages come from; the web view reaches no other host.
+    private static let hosts = ["cdn.jsdelivr.net", "pypi.org", "files.pythonhosted.org"]
+
+    /// The addresses the page may load: Pyodide's folder, as python-head.html names it, and PyPI.
+    static var reachable: [String] {
+        let head = WebBlock.asset("python-head.html")
+        let folder = head.range(of: #"const pyodideURL = '([^']+)'"#, options: .regularExpression)
+            .map { String(head[$0]).components(separatedBy: "'")[1] }
+        return (folder.map { [$0] } ?? []) + ["https://pypi.org/", "https://files.pythonhosted.org/"]
+    }
+
+    private static var compiledRules: WKContentRuleList?
+
+    /// Blocks every load but those from [reachable], whatever the page's policy lets through.
+    private static func rules() async throws -> WKContentRuleList {
+        if let compiledRules { return compiledRules }
+        let escape = { (url: String) in NSRegularExpression.escapedPattern(for: url) }
+        let allowed = ["^about:", "^data:", "^blob:", "^https://blablador\\.local/"] + reachable.map { "^" + escape($0) }
+        let entries: [[String: Any]] = [["trigger": ["url-filter": ".*"], "action": ["type": "block"]]]
+            + allowed.map { ["trigger": ["url-filter": $0], "action": ["type": "ignore-previous-rules"]] }
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: entries), as: UTF8.self)
+        guard let list = try await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "python", encodedContentRuleList: json) else {
+            throw CocoaError(.featureUnsupported)
+        }
+        compiledRules = list
+        return list
+    }
+
+    private static var page: String {
+        (WebBlock.asset("python-head.html") + body).replacingOccurrences(of: "%NONCE%", with: UUID().uuidString)
+    }
+
+    private static let body = """
+    <body><script nonce="%NONCE%">
     let pyodideReady = null;
     const handedBack = {};
     // python-pptx adds a notes master for speaker notes but never lists it in presentation.xml; PowerPoint shrugs,
@@ -300,7 +346,7 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
     `;
     function boot() {
       if (!pyodideReady) {
-        pyodideReady = loadPyodide({ indexURL: '\(pyodideURL)' }).then(py => {
+        pyodideReady = loadPyodide({ indexURL: pyodideURL }).then(py => {
           py.runPython(xlsxFix);
           py.runPython("import os, warnings; os.environ['MPLBACKEND'] = 'AGG'; warnings.filterwarnings('ignore', message='The NumPy module was reloaded')");
           return py;
@@ -350,10 +396,7 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
         if (/^\\s*(from|import)\\s+pptx\\b/m.test(code)) wanted.push('python-pptx');
         if (/^\\s*(from|import)\\s+docx\\b/m.test(code)) wanted.push('python-docx');
         if (/^\\s*(from|import)\\s+xlsxwriter\\b/m.test(code)) wanted.push('xlsxwriter');
-        if (wanted.length) {
-          await py.loadPackage('micropip', { messageCallback: () => {} });
-          await py.pyimport('micropip').install(py.toPy(wanted));
-        }
+        if (wanted.length) await installOffice(py, wanted);
         out = ''; // installing prints "Loading …" lines that aren't the code's output
         if (wanted.includes('python-pptx')) py.runPython(pptxFix);
         const value = await py.runPythonAsync(code, { globals });

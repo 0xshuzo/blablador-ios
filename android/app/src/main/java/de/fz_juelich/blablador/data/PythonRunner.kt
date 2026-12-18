@@ -7,12 +7,18 @@ import android.os.Looper
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -33,17 +39,13 @@ class PythonRunner(context: Context) {
                       val files: List<Pair<String, ByteArray>> = emptyList())
 
     companion object {
-        /** 0.29: 0.26 and 0.27 hang forever in WebKit on a dashed matplotlib line; kept the same as the Mac and iPhone. */
-        const val PYODIDE_URL = "https://cdn.jsdelivr.net/pyodide/v0.29.0/full/"
         /** Longest run, including the first download of Pyodide and packages. */
         const val TIMEOUT_MS = 600_000L
 
-        const val SYSTEM_PROMPT = "You can run Python with run_python for calculations, data analysis and plots; use it instead of computing by hand. Files the user attached are in /data: data files (CSV, Excel, JSON…) as they are, PDFs and other documents as .txt text. Figures you create with matplotlib are shown to the user automatically, so don't save them to files or include image links. Documents you save (PowerPoint, Word, Excel, PDF, CSV…) in the current folder or /out are given to the user as attachments, so say their name rather than a path; files stay in the folder for later runs in this session but variables don't; python-pptx, python-docx, openpyxl and xlsxwriter are installed when imported. There is no internet access from the code except sites that allow it."
+        const val SYSTEM_PROMPT = "You can run Python with run_python for calculations, data analysis and plots; use it instead of computing by hand. Files the user attached are in /data: data files (CSV, Excel, JSON…) as they are, PDFs and other documents as .txt text. Figures you create with matplotlib are shown to the user automatically, so don't save them to files or include image links. Documents you save (PowerPoint, Word, Excel, PDF, CSV…) in the current folder or /out are given to the user as attachments, so say their name rather than a path; files stay in the folder for later runs in this session but variables don't; python-pptx, python-docx, openpyxl and xlsxwriter are installed when imported. The code has no internet access, except to install packages with micropip."
 
         private val PAGE = """
-<!doctype html><html><head><meta charset="utf-8">
-<script src="${PYODIDE_URL}pyodide.js"></script>
-</head><body><script>
+<body><script nonce="%NONCE%">
 let pyodideReady = null;
 const handedBack = {};
 // python-pptx adds a notes master for speaker notes but never lists it in presentation.xml; PowerPoint shrugs,
@@ -117,7 +119,7 @@ def _blablador_fix_xlsx(path):
 `;
 function boot() {
   if (!pyodideReady) {
-    pyodideReady = loadPyodide({ indexURL: '${PYODIDE_URL}' }).then(py => {
+    pyodideReady = loadPyodide({ indexURL: pyodideURL }).then(py => {
       py.runPython(xlsxFix);
       py.runPython("import os, warnings; os.environ['MPLBACKEND'] = 'AGG'; warnings.filterwarnings('ignore', message='The NumPy module was reloaded')");
       return py;
@@ -167,10 +169,7 @@ async function runPython(code, files) {
     if (/^\s*(from|import)\s+pptx\b/m.test(code)) wanted.push('python-pptx');
     if (/^\s*(from|import)\s+docx\b/m.test(code)) wanted.push('python-docx');
     if (/^\s*(from|import)\s+xlsxwriter\b/m.test(code)) wanted.push('xlsxwriter');
-    if (wanted.length) {
-      await py.loadPackage('micropip', { messageCallback: () => {} });
-      await py.pyimport('micropip').install(py.toPy(wanted));
-    }
+    if (wanted.length) await installOffice(py, wanted);
     out = ''; // installing prints "Loading …" lines that aren't the code's output
     if (wanted.includes('python-pptx')) py.runPython(pptxFix);
     const value = await py.runPythonAsync(code, { globals });
@@ -254,6 +253,15 @@ boot();
 
     /** Runs code with the given files placed in /data, in the chat's own session. Cancelling stops the code. */
     suspend fun run(code: String, files: Map<String, ByteArray> = emptyMap(), session: String? = null): Result = lock.withLock {
+        // Without these the page can't be kept to Pyodide and PyPI: model code could reach any host.
+        if (!WebViewNetwork.canLock()) throw IllegalStateException("Python needs a newer Android System WebView; update it from the Play Store.")
+        val limited = CompletableDeferred<Unit>()
+        withContext(Dispatchers.Main) { WebViewNetwork.limit { limited.complete(Unit) } }
+        limited.await()
+        return@withLock runLocked(code, files, session)
+    }
+
+    private suspend fun runLocked(code: String, files: Map<String, ByteArray>, session: String?): Result {
         if (session != this.session) {
             withContext(Dispatchers.Main) { reset() }
             this.session = session
@@ -265,12 +273,17 @@ boot();
             kotlinx.serialization.json.JsonPrimitive(code),
             buildJsonObject { files.forEach { (name, bytes) -> put(name, Base64.encodeToString(bytes, Base64.NO_WRAP)) } },
         )))
-        withContext(Dispatchers.Main) {
-            // Waits for the page to load: the script runs once pyodide.js and start() exist.
-            webView().evaluateJavascript("(function wait(){ if (typeof start === 'function') { const a = $args; start($id, a[0], a[1]); } else setTimeout(wait, 100); })();", null)
-        }
+        // One deadline for loading the page and running the code; a page that never loads ends like a runaway run.
         val json = try {
-            withTimeout(TIMEOUT_MS) { answer.await() }
+            withTimeout(TIMEOUT_MS) {
+                withContext(Dispatchers.Main) {
+                    // The script runs once pyodide.js and start() exist.
+                    val view = webView()
+                    pageLoaded.await()
+                    if (webView === view) view.evaluateJavascript("(function wait(){ if (typeof start === 'function') { const a = $args; start($id, a[0], a[1]); } else setTimeout(wait, 100); })();", null)
+                }
+                answer.await()
+            }
         } catch (e: TimeoutCancellationException) {
             runs.remove(id)
             // A runaway loop blocks the page; start over with a fresh one next time.
@@ -292,7 +305,7 @@ boot();
                 o["name"]!!.jsonPrimitive.content to Base64.decode(o["data"]!!.jsonPrimitive.content, Base64.DEFAULT)
             }.getOrNull()
         }
-        Result(
+        return Result(
             output = result["out"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             value = result["result"]?.jsonPrimitive?.contentOrNull,
             error = result["error"]?.jsonPrimitive?.contentOrNull,
@@ -311,9 +324,77 @@ boot();
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         }
         view.addJavascriptInterface(Bridge(), "Bridge")
-        view.loadDataWithBaseURL("https://blablador.local/", PAGE, "text/html", "utf-8", null)
+        val finished = CompletableDeferred<Unit>()
+        pageLoaded = finished
+        // Only the page itself loads: an address the code goes to could carry what it knows.
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+            // The page's policy can be got round with its own nonce, which the code can read: nothing outside
+            // Pyodide's folder and PyPI loads, whatever the policy lets through.
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
+                val url = request.url.toString()
+                // The page itself comes as data: under its own address.
+                if (url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("https://blablador.local/")) return null
+                // The web view itself connects nowhere (WebViewNetwork): the app fetches what the page may load.
+                if (request.method == "GET" && reachable.any { url.startsWith(it) }) return fetch(request)
+                return refused()
+            }
+            override fun onPageFinished(view: WebView, url: String?) { finished.complete(Unit) }
+        }
+        WebViewCompat.addDocumentStartJavaScript(view, WebViewNetwork.NO_PEERS, setOf("*"))
+        val head = appContext.assets.open("python-head.html").use { it.readBytes().decodeToString() }
+        reachable = listOfNotNull(Regex("const pyodideURL = '([^']+)'").find(head)?.groupValues?.get(1)) +
+            listOf("https://pypi.org/", "https://files.pythonhosted.org/")
+        val page = (head + PAGE).replace("%NONCE%", UUID.randomUUID().toString())
         webView = view
+        // run() has set the dead proxy already.
+        view.loadDataWithBaseURL("https://blablador.local/", page, "text/html", "utf-8", null)
     }
+
+    private var pageLoaded = CompletableDeferred<Unit>()
+
+    /** Pyodide's files and packages, kept between runs: the web view's own cache is out of the way. */
+    private val client by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .cache(okhttp3.Cache(java.io.File(appContext.cacheDir, "pyodide"), 400L * 1024 * 1024))
+            .callTimeout(java.time.Duration.ofMinutes(5))
+            // Each hop is checked before it is asked for (fetch), never after.
+            .followRedirects(false).followSslRedirects(false)
+            .build()
+    }
+
+    private fun refused() = android.webkit.WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), java.io.ByteArrayInputStream(ByteArray(0)))
+
+    /** Fetches a file the page may load; one that is redirected elsewhere isn't handed over. On the web view's IO thread. */
+    private fun fetch(request: WebResourceRequest): android.webkit.WebResourceResponse {
+        val headers = request.requestHeaders.filterKeys { it.lowercase() in setOf("accept", "range") }
+        val call = okhttp3.Request.Builder().url(request.url.toString()).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
+        var next = call
+        var response: okhttp3.Response? = null
+        for (hop in 0..5) {
+            if (next.url.scheme != "https" || reachable.none { next.url.toString().startsWith(it) }) break
+            val got = runCatching { client.newCall(next).execute() }.getOrNull() ?: break
+            if (!got.isRedirect) { response = got; break }
+            val to = got.header("Location")?.let { got.request.url.resolve(it) }
+            got.close()
+            next = next.newBuilder().url(to ?: break).build()
+        }
+        if (response == null) return refused()
+        if (reachable.none { response.request.url.toString().startsWith(it) }) { response.close(); return refused() }
+        val body = response.body ?: run { response.close(); return refused() }
+        val type = body.contentType()
+        val out = response.headers.names().associateWith { response.header(it).orEmpty() }
+            .filterKeys { it.lowercase() !in setOf("set-cookie", "content-encoding", "content-length", "transfer-encoding", "content-type") }
+        return android.webkit.WebResourceResponse(
+            // WebAssembly compiles only as application/wasm, whatever the server or its cache said.
+            if (response.request.url.encodedPath.endsWith(".wasm")) "application/wasm" else type?.let { "${it.type}/${it.subtype}" } ?: "application/octet-stream",
+            type?.charset()?.name(),
+            response.code, response.message.ifEmpty { "OK" }, out, body.byteStream(),
+        )
+    }
+
+    /** What the page may load: Pyodide's folder, as python-head.html names it, and PyPI. */
+    @Volatile private var reachable = emptyList<String>()
 
     private fun reset() {
         webView?.destroy()
