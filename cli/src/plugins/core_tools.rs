@@ -267,13 +267,39 @@ fn char_matches(text: &str, old: &str, collapse: bool) -> Vec<(usize, usize)> {
     }
     // Byte offsets in `t` to character indices, so each hit maps back through `spans`.
     let index: HashMap<usize, usize> = t.char_indices().enumerate().map(|(n, (b, _))| (b, n)).collect();
+    let lead = collapse && old.starts_with(char::is_whitespace);
+    let trail = if collapse { &old[old.trim_end().len()..] } else { "" };
     t.match_indices(o.as_str())
         .filter_map(|(b, m)| {
             let first = *index.get(&b)?;
             let last = first + m.chars().count() - 1;
-            Some((spans[first].0, spans[last].1))
+            Some(widened(text, spans[first].0, spans[last].1, lead, trail))
         })
         .collect()
+}
+
+/// A collapsed match widened over the whitespace `old` had around its text: the line's indentation before it when
+/// `old` was indented, and trailing blanks plus one line break after it when `old` ended with them.
+fn widened(text: &str, mut a: usize, mut b: usize, lead: bool, trail: &str) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    if lead {
+        while a > 0 && matches!(bytes[a - 1], b' ' | b'\t') {
+            a -= 1;
+        }
+    }
+    if !trail.is_empty() {
+        while b < bytes.len() && matches!(bytes[b], b' ' | b'\t') {
+            b += 1;
+        }
+        if trail.contains('\n') {
+            if text[b..].starts_with("\r\n") {
+                b += 2;
+            } else if text[b..].starts_with('\n') {
+                b += 1;
+            }
+        }
+    }
+    (a, b)
 }
 
 /// Where the lines of `old` occur in `text` as whole lines, each line compared after `norm`. The range covers the
@@ -302,6 +328,9 @@ fn line_matches(text: &str, old: &str, norm: fn(&str) -> String) -> Vec<(usize, 
             let (a, mut b) = (lines[i].0, lines[i + want.len() - 1].1);
             if ends_nl && b < text.len() {
                 b += 1;
+            } else if b > a && b < text.len() && text.as_bytes()[b - 1] == b'\r' {
+                // The CRLF break stays whole when `old` stops before it.
+                b -= 1;
             }
             (a, b)
         })
@@ -840,6 +869,15 @@ mod tests {
         // CRLF file, LF old_text: the line breaks stay CRLF.
         let (t, _) = one("a\r\nb\r\nc\r\n", "a\nb\n", "x\ny\n").unwrap();
         assert_eq!(t, "x\r\ny\r\nc\r\n");
+        // CRLF file, old_text without a final break: the break after it stays CRLF.
+        assert_eq!(one("a\r\nb\r\nc\r\n", "a\nb", "x\ny").unwrap().0, "x\r\ny\r\nc\r\n");
+        assert_eq!(one("a = 1;\r\nb = 2;\r\n", "a = 1;   ", "a = 2;").unwrap().0, "a = 2;\r\nb = 2;\r\n");
+        // Collapsed match keeps the file's indentation for every new line.
+        assert_eq!(one("    x  = 1\n", "    x = 1", "    y = 2\n    z = 3").unwrap().0, "    y = 2\n    z = 3\n");
+        // Collapsed match takes the line break old_text ended with, so it is not doubled.
+        assert_eq!(one("let  total = a + b;\nlet y = 2;\n", "let total = a + b;\n", "let total = a - b;\n").unwrap().0, "let total = a - b;\nlet y = 2;\n");
+        assert_eq!(one("let  x = 1;   \nz\n", "let x = 1;  \n", "let x = 2;\n").unwrap().0, "let x = 2;\nz\n");
+        assert_eq!(one("let  x = 1;\r\nz\r\n", "let x = 1;\n", "let x = 2;\n").unwrap().0, "let x = 2;\r\nz\r\n");
         // Ambiguous after loosening: refused.
         let e = one("\tx = 1;\n  x = 1;\n", "    x = 1;\n", "y\n").unwrap_err();
         assert!(e.contains("2 places"), "{e}");
