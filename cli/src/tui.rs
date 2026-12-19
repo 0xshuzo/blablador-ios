@@ -498,6 +498,10 @@ struct State {
     graphics: Option<ratatui_image::picker::Picker>,
     /// Where pictures were drawn in the last frame, so turning colours into 256 leaves them alone.
     picture_areas: Vec<Rect>,
+    /// The session on screen, so a title made on the side for another one is not shown.
+    session_id: String,
+    /// The terminal is lent to another program (`/login`): nothing is drawn or written until it comes back.
+    suspended: bool,
     input: Vec<char>,
     cursor: usize,
     history: Vec<String>,
@@ -596,6 +600,8 @@ impl State {
             items: Vec::new(),
             graphics: None,
             picture_areas: Vec::new(),
+            session_id: String::new(),
+            suspended: false,
             input: Vec::new(),
             cursor: 0,
             history: Vec::new(),
@@ -786,6 +792,8 @@ impl Screen {
             items: Vec::new(),
             graphics,
             picture_areas: Vec::new(),
+            session_id: String::new(),
+            suspended: false,
             cursor: typed.len(),
             input: typed,
             history,
@@ -891,6 +899,35 @@ impl Screen {
     /// The title bar is where a person looks to tell one window from another, and with several bla terminals
     /// open they are otherwise indistinguishable. Set again after /rename and /resume, because that is
     /// exactly when which conversation you are in has just changed.
+    /// For another thread: sets the session's name as [Screen::set_session] does.
+    /// Only while `session` is still the one on screen, and still unnamed by the user: a title that comes late for a
+    /// chat left behind is dropped.
+    pub fn namer(&self, session: String, wanted: Arc<std::sync::atomic::AtomicBool>) -> impl Fn(&str) + Send + 'static {
+        let state = self.state.clone();
+        move |name: &str| {
+            {
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                // Checked under the lock, which closing or lending the screen also takes: never drawn on a terminal
+                // given back or lent to /login.
+                if s.suspended || !wanted.load(std::sync::atomic::Ordering::Relaxed) || s.session_id != session || crate::session::has_custom_name(&session) {
+                    return;
+                }
+                s.info.name = crate::util::clip(name.trim(), 60).to_string();
+                s.dirty = true;
+                // Still under the lock: the screen can't close between the check and this.
+                let clean: String = name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
+                let mut out = std::io::stdout();
+                let _ = write!(out, "\x1b]2;{clean} — bla\x07");
+                let _ = out.flush();
+            }
+        }
+    }
+
+    /// Which session is on screen now.
+    pub fn set_session_id(&self, id: &str) {
+        self.with(|s| s.session_id = id.to_string());
+    }
+
     pub fn set_session(&self, name: &str) {
         self.with(|s| s.info.name = crate::util::clip(name.trim(), 60).to_string());
         // OSC 2. Terminals that do not know it ignore it; the string is cleaned first so a conversation
@@ -1139,13 +1176,18 @@ impl Screen {
     /// Gives the terminal back for a moment, for something that talks to the user in the ordinary way (`/login`
     /// asks for a key with a hidden prompt). The screen comes back when the guard is dropped.
     pub fn suspend(&self) -> Suspend<'_> {
+        self.with(|s| s.suspended = true);
         restore();
         Suspend { screen: self, resumed: false }
     }
 
     /// Gives the terminal back.
     pub fn close(mut self) {
-        self.with(|s| s.stop = true);
+        // No session on screen any more: a title made on the side for one is not drawn after this.
+        self.with(|s| {
+            s.stop = true;
+            s.session_id.clear();
+        });
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -1176,7 +1218,11 @@ impl Suspend<'_> {
             let _ = execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
         }
         // Painted whole again: the other program wrote over the screen.
-        self.screen.with(|s| s.dirty = true);
+        self.screen.with(|s| {
+            s.suspended = false;
+            s.repaint = true;
+            s.dirty = true;
+        });
     }
 }
 
@@ -3734,13 +3780,14 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
             let animating = s.busy || s.items.iter().any(|i| !i.done);
             // The logo blinks even while nothing else on the screen changes.
             let blink = blinking(tick);
-            let drawing = full || s.dirty || blink != was_blinking || (animating && tick != last_tick);
+            let drawing = !s.suspended && (full || s.dirty || blink != was_blinking || (animating && tick != last_tick));
             // Every frame, not only the full repaints, goes out as one synchronized update: a terminal that shows the
             // screen while a frame is half written (Ghostty did, every few seconds, at the logo's blink) can't flicker.
             if drawing {
                 let _ = execute!(std::io::stdout(), ratatui::crossterm::terminal::BeginSynchronizedUpdate);
             }
-            if full {
+            // Not while /login has the terminal: switching screens and clearing would hide its prompt.
+            if full && !s.suspended {
                 s.repaint = false;
                 repainted = Instant::now();
                 // Not EnableFocusChange: Linux terminals (VTE, xterm) answer it with a FocusIn at once when the window has
