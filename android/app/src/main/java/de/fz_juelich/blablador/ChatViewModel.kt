@@ -12,6 +12,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import de.fz_juelich.blablador.data.AudioPlayback
 import de.fz_juelich.blablador.data.ReasoningReplay
+import de.fz_juelich.blablador.data.ReplyEnd
 import de.fz_juelich.blablador.data.KnownAddresses
 import de.fz_juelich.blablador.data.CongestionTracker
 import de.fz_juelich.blablador.data.Latency
@@ -1365,6 +1366,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         var checkedAnswer = ""
         var checkedPrefix = ""
         var nudges = 0
+        var continuations = 0
+        var emptyNudges = 0
+        // Where the answer began on screen, when it was continued after a cut-off.
+        var answerPrefix: String? = null
         fun goalStatus() = conversations.firstOrNull { it.id == chatId }?.goal?.status
         val replayKey = ReasoningReplay.key(BlabladorApi.endpoint, model)
         val replay = ReasoningReplay.Attempt(replayKey)
@@ -1391,6 +1396,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             var text = ""
             var reasoning = ""
             var calls: List<BlabladorApi.ToolCall> = emptyList()
+            var finishReason: String? = null
             // The screen is updated at most about 12 times a second: every update redraws the reply, and models send
             // many small pieces, so updating on each one gets slower as the reply grows.
             var shown = 0L
@@ -1430,6 +1436,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             show()
                         }
                         is BlabladorApi.StreamEvent.ToolCalls -> calls = event.calls
+                        is BlabladorApi.StreamEvent.Finish -> finishReason = event.reason
                         is BlabladorApi.StreamEvent.Usage -> updateMessage(replyId) { m ->
                             usageOut = (usageOut ?: 0) + event.completion
                             m.copy(trace = m.trace?.let { it.copy(promptTokens = it.promptTokens + event.prompt, completionTokens = it.completionTokens + event.completion) })
@@ -1470,14 +1477,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val answer = stripToolMarkup(splitThinking(text).second).trim()
             // This round's thinking goes back with its message, so the model keeps its plan between steps.
             val thought = joined(reasoning, splitThinking(text).first).trim()
+            // Cut off for length: a half-written tool call never runs, in any round; the model is told and continues.
+            // An empty reply is nudged once.
+            val end = ReplyEnd.of(finishReason, answer, calls.isNotEmpty())
+            calls = ReplyEnd.runnable(end, calls)
             if (checking && (isFinalRound || calls.isEmpty())) {
-                // The check's verdict: keep the answer, or show the corrected one in its place.
+                // The check's verdict: keep the answer, or show the corrected one in its place. A cut-off or empty
+                // verdict is not a correction.
                 val passed = SelfCheck.passed(answer) || (calls.isEmpty() && containsToolMarkup(text))
+                val replaces = ReplyEnd.verdictReplaces(end, passed)
                 updateMessage(replyId) { m ->
-                    m.copy(status = null, content = if (passed) checkedAnswer else checkedPrefix + answer,
-                        trace = m.trace?.copy(check = if (passed) SelfCheck.Result.passed else SelfCheck.Result.corrected))
+                    m.copy(status = null, content = if (replaces) checkedPrefix + answer else checkedAnswer,
+                        trace = m.trace?.let { t -> t.copy(check = if (passed) SelfCheck.Result.passed else if (replaces) SelfCheck.Result.corrected else t.check) })
                 }
                 return outsideContent[0]
+            }
+            if (!isFinalRound && !checking && (end == ReplyEnd.cutOff && continuations < ReplyEnd.MAX_CONTINUATIONS ||
+                    end == ReplyEnd.empty && emptyNudges < ReplyEnd.MAX_EMPTY_NUDGES)) {
+                if (end == ReplyEnd.cutOff) continuations++ else emptyNudges++
+                val kept = ReplyEnd.kept(answer)
+                if (kept.isNotEmpty()) messages += ReasoningReplay.assistant(kept, thought, endpoint = replayKey)
+                messages += buildJsonObject { put("role", "user"); put("content", if (end == ReplyEnd.cutOff) ReplyEnd.CUT_OFF_NOTE else ReplyEnd.EMPTY_NOTE) }
+                // The cut-off text stays on screen; the continuation follows it. A correction from a later self-check
+                // replaces it too, so the answer's start is remembered.
+                if (end == ReplyEnd.cutOff) {
+                    if (answerPrefix == null) answerPrefix = prefix
+                    if (kept.isNotEmpty()) updateMessage(replyId) { it.copy(content = prefix + kept) }
+                }
+                continue
             }
             if (isFinalRound || (calls.isEmpty() && containsToolMarkup(text))) {
                 if (stripToolMarkup(text).isEmpty()) updateMessage(replyId) { it.copy(content = prefix) }
@@ -1498,13 +1525,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 checking = true
                 checkedAnswer = message(replyId)?.content.orEmpty()
                 // A correction replaces this round's answer, keeping notes from earlier rounds.
-                checkedPrefix = prefix
+                checkedPrefix = answerPrefix ?: prefix
                 updateMessage(replyId) { it.copy(status = "Checking the result…") }
                 messages += buildJsonObject { put("role", "user"); put("content", SelfCheck.PROMPT) }
                 continue
             }
 
             messages += ReasoningReplay.assistant(text, thought, buildJsonArray { calls.forEach { add(it.wire) } }, replayKey)
+            answerPrefix = null
             // Preambles like "Let me look that up" are status, not part of the answer; notes between plan steps are kept.
             val note = stripToolMarkup(text)
             val keepsNotes = message(replyId)?.plan?.isNotEmpty() == true
