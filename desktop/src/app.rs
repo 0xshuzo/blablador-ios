@@ -147,6 +147,33 @@ impl App {
         let settings = Settings::load();
         cc.egui_ctx.set_visuals(if settings.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         add_system_fonts(&cc.egui_ctx);
+        // wgpu's own handler panics on any GPU error. After a sleep the driver can briefly have no memory left
+        // ("Not enough memory left" in Queue::write_buffer_with), which loses one frame, not the app: log it and
+        // draw again.
+        if let Some(state) = &cc.wgpu_render_state {
+            let ctx = cc.egui_ctx.clone();
+            state.device.on_uncaptured_error(std::sync::Arc::new(move |error| {
+                let text = format!("wgpu error (kept running): {error}\n");
+                eprint!("{text}");
+                let path = storage::data_dir().join("blablador-error.log");
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = std::io::Write::write_all(&mut file, text.as_bytes());
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }));
+            // CI makes the same kind of error on purpose (a write past the end of a buffer, which fails in
+            // Queue::write_buffer as the crash did) and checks the app is still running afterwards.
+            if std::env::var_os("BLABLADOR_GPU_ERROR_PROBE").is_some() {
+                let buffer = state.device.create_buffer(&eframe::wgpu::BufferDescriptor {
+                    label: Some("gpu error probe"),
+                    size: 4,
+                    usage: eframe::wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                state.queue.write_buffer(&buffer, 0, &[0; 8]);
+                state.queue.submit([]);
+            }
+        }
         let api_key = storage::api_key();
         let mut app = App {
             memory_refused: Default::default(),
