@@ -320,9 +320,88 @@ pub async fn run_command(command: &str, folder: &Path) -> Result<String> {
         text += &format!("\n[stderr]\n{errors}");
     }
     if text.chars().count() > MAX_COMMAND_OUTPUT {
-        text = text.chars().take(MAX_COMMAND_OUTPUT).collect::<String>() + "\n… (output cut)";
+        text = shortened(&text, MAX_COMMAND_OUTPUT, save_output(&text).as_deref());
     }
     Ok(format!("Exit status: {}\n{}", output.status.code().map_or("killed".into(), |c| c.to_string()), text.trim()))
+}
+
+/// Long output keeps its start (often the first compiler error) and its end (the summary), with a note between
+/// saying how much was left out and where the whole text is.
+pub fn shortened(text: &str, limit: usize, saved: Option<&Path>) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= limit {
+        return text.to_string();
+    }
+    let head = limit * 2 / 5;
+    let tail = limit - head;
+    let left_out = &chars[head..chars.len() - tail];
+    let lines = left_out.iter().filter(|&&c| c == '\n').count();
+    let whole = saved.map_or(String::new(), |path| format!(" The whole output is in {}; read parts of it with a command.", path.display()));
+    format!(
+        "{}\n\n… [{} characters ({} lines) left out.{whole}] …\n\n{}",
+        chars[..head].iter().collect::<String>(),
+        left_out.len(),
+        lines,
+        chars[chars.len() - tail..].iter().collect::<String>()
+    )
+}
+
+/// The start of the name of the folders that keep whole command outputs, one per run of the app.
+const OUTPUT_PREFIX: &str = "blablador-output-";
+
+/// This run's folder for whole command outputs: a random name under the user's temp folder, so another user of the
+/// machine cannot make it first, and owner-only.
+fn output_folder() -> &'static Path {
+    static FOLDER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    FOLDER.get_or_init(|| std::env::temp_dir().join(format!("{OUTPUT_PREFIX}{}", uuid::Uuid::new_v4())))
+}
+
+/// Saves a command's whole output in this run's private folder, readable only by the user; returns its path.
+fn save_output(text: &str) -> Option<std::path::PathBuf> {
+    save_output_in(output_folder(), text)
+}
+
+fn save_output_in(folder: &Path, text: &str) -> Option<std::path::PathBuf> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    if let Err(error) = builder.create(folder) {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return None;
+        }
+    }
+    // Made again by someone else after a clean-up: only a real folder nobody else can write into.
+    let meta = std::fs::symlink_metadata(folder).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
+        return None;
+    }
+    let path = folder.join(format!("{}.txt", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(&path).ok()?, text.as_bytes()).ok()?;
+    Some(path)
+}
+
+/// Deletes the saved whole outputs, this run's and those an earlier run left: at start, at quit and with "Forget
+/// everything". They may hold anything a command printed.
+pub fn clear_outputs() {
+    clear_outputs_in(&std::env::temp_dir());
+}
+
+fn clear_outputs_in(temp: &Path) {
+    let Ok(entries) = std::fs::read_dir(temp) else { return };
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir && entry.file_name().to_string_lossy().starts_with(OUTPUT_PREFIX) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Variables a child process never sees: kept in step with `cli/src/util.rs`.
@@ -331,6 +410,57 @@ pub const SECRET_ENV: &[&str] = &["BLABLADOR_API_KEY", "BLA_TELEGRAM_TOKEN", "BL
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Long output keeps both ends and says where the whole of it is (#194).
+    #[test]
+    fn long_output_keeps_its_head_and_tail() {
+        let text: String = (0..5_000).map(|i| format!("line {i}\n")).collect();
+        let short = shortened(&text, 1_000, Some(Path::new("/tmp/whole.txt")));
+        assert!(short.starts_with("line 0\n"), "the first error stays");
+        assert!(short.trim_end().ends_with("line 4999"), "the summary stays");
+        assert!(short.contains("left out") && short.contains("/tmp/whole.txt"), "{short}");
+        assert!(short.chars().count() < 1_200);
+        assert_eq!(shortened("short", 1_000, None), "short");
+    }
+
+    /// The whole output goes in a private folder of a name nobody can guess, and is cleared away (#194).
+    #[test]
+    fn whole_output_is_private_and_cleared() {
+        let temp = std::env::temp_dir().join(format!("blablador-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temp).unwrap();
+        let folder = temp.join(format!("{OUTPUT_PREFIX}{}", uuid::Uuid::new_v4()));
+        let path = save_output_in(&folder, "everything").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "everything");
+        assert_ne!(output_folder(), std::env::temp_dir().join("blablador-output"), "no fixed, shared name");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
+            // A folder others can write into is not used.
+            let open = temp.join(format!("{OUTPUT_PREFIX}open"));
+            std::fs::create_dir(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(save_output_in(&open, "x").is_none());
+        }
+        let other = temp.join("kept");
+        std::fs::create_dir(&other).unwrap();
+        clear_outputs_in(&temp);
+        assert!(!folder.exists() && other.exists());
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_long_command_output_is_saved_whole() {
+        let out = run_command("seq 1 30000", &std::env::temp_dir()).await.unwrap();
+        assert!(out.contains("\n1\n") && out.trim_end().ends_with("30000"), "head and tail");
+        let path = out.split(" The whole output is in ").nth(1).and_then(|r| r.split(';').next()).expect("a path");
+        let whole = std::fs::read_to_string(path).unwrap();
+        assert_eq!(whole.lines().count(), 30_000);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[tokio::test]
     async fn commands_do_not_see_the_secrets() {
