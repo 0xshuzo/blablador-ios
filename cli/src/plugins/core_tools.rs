@@ -225,9 +225,126 @@ fn closest(text: &str, old: &str) -> Option<String> {
     Some(shown.join("\n"))
 }
 
-/// Applies the replacements in order; each old text must occur exactly once unless `all` is set.
-pub fn apply_edits(text: &str, edits: &[Change]) -> Result<String, String> {
+/// Straight quotes and plain hyphens for their typographic look-alikes, one character for one.
+fn plain_char(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' => '"',
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}' | '\u{2212}' => '-',
+        '\u{00A0}' | '\u{2007}' | '\u{202F}' => ' ',
+        c => c,
+    }
+}
+
+/// `text` normalised, with the byte span in `text` each normalised character came from. With `collapse`, every run
+/// of whitespace becomes one space covering the whole run.
+fn normalised(text: &str, collapse: bool) -> (String, Vec<(usize, usize)>) {
+    let mut out = String::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        let c = plain_char(c);
+        if collapse && c.is_whitespace() {
+            if out.ends_with(' ') && spans.last().is_some_and(|s| s.1 == i) {
+                spans.last_mut().unwrap().1 = end;
+                continue;
+            }
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+        spans.push((i, end));
+    }
+    (out, spans)
+}
+
+/// Where `old` occurs in `text` once character-normalised, as byte ranges of `text`.
+fn char_matches(text: &str, old: &str, collapse: bool) -> Vec<(usize, usize)> {
+    let (t, spans) = normalised(text, collapse);
+    let (o, _) = normalised(if collapse { old.trim() } else { old }, collapse);
+    if o.is_empty() {
+        return Vec::new();
+    }
+    // Byte offsets in `t` to character indices, so each hit maps back through `spans`.
+    let index: HashMap<usize, usize> = t.char_indices().enumerate().map(|(n, (b, _))| (b, n)).collect();
+    t.match_indices(o.as_str())
+        .filter_map(|(b, m)| {
+            let first = *index.get(&b)?;
+            let last = first + m.chars().count() - 1;
+            Some((spans[first].0, spans[last].1))
+        })
+        .collect()
+}
+
+/// Where the lines of `old` occur in `text` as whole lines, each line compared after `norm`. The range covers the
+/// matched lines, and their final line break only if `old` ends with one.
+fn line_matches(text: &str, old: &str, norm: fn(&str) -> String) -> Vec<(usize, usize)> {
+    let ends_nl = old.ends_with('\n');
+    let want: Vec<String> = old.strip_suffix('\n').unwrap_or(old).split('\n').map(norm).collect();
+    if want.iter().all(|l| l.is_empty()) {
+        return Vec::new();
+    }
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            lines.push((start, i));
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        lines.push((start, text.len()));
+    }
+    let have: Vec<String> = lines.iter().map(|&(a, b)| norm(&text[a..b])).collect();
+    (0..have.len().saturating_sub(want.len() - 1))
+        .filter(|&i| have[i..i + want.len()] == want[..])
+        .map(|i| {
+            let (a, mut b) = (lines[i].0, lines[i + want.len() - 1].1);
+            if ends_nl && b < text.len() {
+                b += 1;
+            }
+            (a, b)
+        })
+        .collect()
+}
+
+fn plain(line: &str) -> String {
+    line.chars().map(plain_char).collect()
+}
+
+/// The ways a near miss may still match, loosest last; each must find exactly one place.
+const LOOSE: &[(&str, fn(&str, &str) -> Vec<(usize, usize)>)] = &[
+    ("typographic quotes and dashes", |t, o| char_matches(t, o, false)),
+    ("trailing whitespace ignored", |t, o| line_matches(t, o, |l| plain(l).trim_end().to_string())),
+    ("indentation ignored", |t, o| line_matches(t, o, |l| plain(l).trim().to_string())),
+    ("whitespace collapsed", |t, o| char_matches(t, o, true)),
+];
+
+/// The leading whitespace of the first line that has text.
+fn indent_of(text: &str) -> &str {
+    let line = text.split('\n').find(|l| !l.trim().is_empty()).unwrap_or("");
+    &line[..line.len() - line.trim_start().len()]
+}
+
+/// `new` fitted to the text it replaces: re-indented when the model's indentation differed, and with CRLF line breaks
+/// when the replaced text has them.
+fn fitted(new: &str, old: &str, found: &str) -> String {
+    let (said, real) = (indent_of(old), indent_of(found));
+    let mut out = new.replace("\r\n", "\n");
+    if said != real && out.split('\n').filter(|l| !l.trim().is_empty()).all(|l| l.starts_with(said)) {
+        out = out.split('\n').map(|l| if l.trim().is_empty() { l.to_string() } else { format!("{real}{}", &l[said.len()..]) }).collect::<Vec<_>>().join("\n");
+    }
+    if found.contains("\r\n") {
+        out = out.replace('\n', "\r\n");
+    }
+    out
+}
+
+/// Applies the replacements in order; each old text must occur exactly once unless `all` is set. When the exact text is
+/// missing, a looser comparison may still find it in one place; the notes say which did.
+pub fn apply_edits(text: &str, edits: &[Change]) -> Result<(String, Vec<String>), String> {
     let mut out = text.to_string();
+    let mut notes = Vec::new();
     for (n, c) in edits.iter().enumerate() {
         let which = if edits.len() > 1 { format!("Edit {}: ", n + 1) } else { String::new() };
         if c.old.is_empty() {
@@ -238,13 +355,31 @@ pub fn apply_edits(text: &str, edits: &[Change]) -> Result<String, String> {
         }
         match out.matches(c.old.as_str()).count() {
             0 => {
-                let hint = if out.replace("\r\n", "\n").contains(&c.old.replace("\r\n", "\n")) || out.contains(c.old.trim()) {
-                    " It almost matches: check whitespace and line endings.".to_string()
-                } else if let Some(near) = closest(&out, &c.old) {
+                let mut loose = None;
+                for (how, find) in LOOSE {
+                    match find(&out, &c.old).as_slice() {
+                        [] => continue,
+                        [one] => {
+                            loose = Some((*how, *one));
+                            break;
+                        }
+                        many => return Err(format!("{which}old_text was not found exactly, and with {how} it matches {} places; copy it exactly from the file, with enough lines to be unique.", many.len())),
+                    }
+                }
+                if let Some((how, (a, b))) = loose {
+                    let new = fitted(&c.new, &c.old, &out[a..b]);
+                    out.replace_range(a..b, &new);
+                    notes.push(format!("{which}old_text matched only with {how}."));
+                    continue;
+                }
+                let mut hint = if let Some(near) = closest(&out, &c.old) {
                     format!(" The closest text in the file is:\n{near}\nCopy old_text exactly from it (without the line numbers).")
                 } else {
                     " Read the file again and copy the text exactly.".to_string()
                 };
+                if !c.new.trim().is_empty() && out.contains(c.new.as_str()) {
+                    hint.push_str(" new_text is already in the file: maybe this change was already made.");
+                }
                 return Err(format!("{which}old_text was not found.{hint}"));
             }
             _ if c.all => out = out.replace(c.old.as_str(), &c.new),
@@ -252,7 +387,7 @@ pub fn apply_edits(text: &str, edits: &[Change]) -> Result<String, String> {
             count => return Err(format!("{which}old_text occurs {count} times; include more surrounding lines so it is unique, or set replace_all to change every one.")),
         }
     }
-    Ok(out)
+    Ok((out, notes))
 }
 
 impl Tool for Edit {
@@ -260,7 +395,7 @@ impl Tool for Edit {
         "edit"
     }
     fn description(&self) -> &str {
-        "Change a file you have read by replacing exact text. old_text must match the file exactly (whitespace included) and occur once (or set replace_all to change every occurrence, e.g. to rename). Several changes to one file go in edits, applied in order."
+        "Change a file you have read by replacing exact text. old_text should match the file exactly and occur once (a near miss in quotes, dashes or whitespace is still found if it fits one place only) (or set replace_all to change every occurrence, e.g. to rename). Several changes to one file go in edits, applied in order."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -315,7 +450,7 @@ impl Tool for Edit {
         if blablador_models::text::encode(&text, encoding) != bytes {
             return ToolOutput::err(format!("{given} isn't UTF-8 or UTF-16, so editing it here would damage it: convert it first, or change it with a command."));
         }
-        let changed = match apply_edits(&text, &edits) {
+        let (changed, notes) = match apply_edits(&text, &edits) {
             Ok(t) => t,
             Err(e) => return ToolOutput::err(e),
         };
@@ -324,7 +459,11 @@ impl Tool for Edit {
         }
         self.seen.record(&path);
         let delta = changed.lines().count() as i64 - text.lines().count() as i64;
-        ToolOutput::ok(format!("Edited {given}: {} change{}, {}{delta} lines.", edits.len(), if edits.len() == 1 { "" } else { "s" }, if delta >= 0 { "+" } else { "" }))
+        let mut said = format!("Edited {given}: {} change{}, {}{delta} lines.", edits.len(), if edits.len() == 1 { "" } else { "s" }, if delta >= 0 { "+" } else { "" });
+        for note in notes {
+            said.push_str(&format!("\n{note}"));
+        }
+        ToolOutput::ok(said)
     }
 }
 
@@ -668,13 +807,45 @@ mod tests {
     #[test]
     fn edits_need_unique_exact_text() {
         let c = |o: &str, n: &str| Change { old: o.into(), new: n.into(), all: false };
-        assert_eq!(apply_edits("a b a", &[c("b", "c")]).unwrap(), "a c a");
+        let ok = |t: &str, e: &[Change]| apply_edits(t, e).map(|r| r.0);
+        assert_eq!(ok("a b a", &[c("b", "c")]).unwrap(), "a c a");
         assert!(apply_edits("a b a", &[c("a", "x")]).unwrap_err().contains("2 times"));
-        assert_eq!(apply_edits("a b a", &[Change { all: true, ..c("a", "x") }]).unwrap(), "x b x");
+        assert_eq!(ok("a b a", &[Change { all: true, ..c("a", "x") }]).unwrap(), "x b x");
         assert!(apply_edits("a b", &[c("z", "x")]).unwrap_err().contains("not found"));
-        assert_eq!(apply_edits("one two", &[c("one", "1"), c("two", "2")]).unwrap(), "1 2");
+        assert_eq!(ok("one two", &[c("one", "1"), c("two", "2")]).unwrap(), "1 2");
         let near = apply_edits("fn main() {\n    let total = count(items);\n}\n", &[c("let total = count(item_list);", "x")]).unwrap_err();
         assert!(near.contains("     2\t    let total = count(items);"), "{near}");
+    }
+
+    #[test]
+    fn near_misses_match_one_place_and_say_how() {
+        let c = |o: &str, n: &str| Change { old: o.into(), new: n.into(), all: false };
+        let one = |t: &str, o: &str, n: &str| apply_edits(t, &[c(o, n)]);
+        // Typographic quotes and dashes in old_text.
+        let (t, notes) = one("say(\"it's 1-2\");\n", "say(\u{201C}it\u{2019}s 1\u{2013}2\u{201D});", "say(\"x\");").unwrap();
+        assert_eq!(t, "say(\"x\");\n");
+        assert!(notes[0].contains("typographic"), "{notes:?}");
+        // Trailing whitespace in the file.
+        let (t, notes) = one("a = 1;   \nb = 2;\n", "a = 1;\nb = 2;\n", "a = 3;\nb = 4;\n").unwrap();
+        assert_eq!(t, "a = 3;\nb = 4;\n");
+        assert!(notes[0].contains("trailing whitespace"), "{notes:?}");
+        // Wrong indentation: the new text takes the file's.
+        let (t, notes) = one("fn f() {\n        if x {\n            y();\n        }\n}\n", "    if x {\n        y();\n    }", "    if x {\n        z();\n    }").unwrap();
+        assert_eq!(t, "fn f() {\n        if x {\n            z();\n        }\n}\n");
+        assert!(notes[0].contains("indentation"), "{notes:?}");
+        // Whitespace inside a line.
+        let (t, notes) = one("let  total =   a + b;\n", "let total = a + b;", "let total = a - b;").unwrap();
+        assert_eq!(t, "let total = a - b;\n");
+        assert!(notes[0].contains("collapsed"), "{notes:?}");
+        // CRLF file, LF old_text: the line breaks stay CRLF.
+        let (t, _) = one("a\r\nb\r\nc\r\n", "a\nb\n", "x\ny\n").unwrap();
+        assert_eq!(t, "x\r\ny\r\nc\r\n");
+        // Ambiguous after loosening: refused.
+        let e = one("\tx = 1;\n  x = 1;\n", "    x = 1;\n", "y\n").unwrap_err();
+        assert!(e.contains("2 places"), "{e}");
+        // Already applied.
+        let e = one("let total = sum(items);\n", "let total = count(items);", "let total = sum(items);").unwrap_err();
+        assert!(e.contains("already in the file"), "{e}");
     }
 
     #[test]
