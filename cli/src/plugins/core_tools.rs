@@ -425,8 +425,9 @@ const DIFF_LINES: usize = 120;
 
 /// A compact unified diff of `before` and `after`, with `DIFF_CONTEXT` lines around each change.
 pub fn diff(before: &str, after: &str) -> String {
-    let a: Vec<&str> = before.lines().collect();
-    let b: Vec<&str> = after.lines().collect();
+    // Lines keep their breaks, so a change to a line ending or the final newline still shows.
+    let a: Vec<&str> = before.split_inclusive('\n').collect();
+    let b: Vec<&str> = after.split_inclusive('\n').collect();
     let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
     let (am, bm) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
@@ -475,9 +476,15 @@ pub fn diff(before: &str, after: &str) -> String {
         let part = &ops[from..to];
         let olds = part.iter().filter(|o| o.0 != '+').count();
         let news = part.iter().filter(|o| o.0 != '-').count();
-        out.push(format!("@@ -{},{olds} +{},{news} @@", part[0].1 + 1, part[0].2 + 1));
+        // An empty side starts at line 0, as in a unified diff.
+        let (old_start, new_start) = (part[0].1 + usize::from(olds > 0), part[0].2 + usize::from(news > 0));
+        out.push(format!("@@ -{old_start},{olds} +{new_start},{news} @@"));
         for &(k, i, j) in part {
-            out.push(format!("{k}{}", if k == '+' { b[j] } else { a[i] }));
+            let line = if k == '+' { b[j] } else { a[i] };
+            out.push(format!("{k}{}", line.trim_end_matches('\n').trim_end_matches('\r')));
+            if !line.ends_with('\n') {
+                out.push("\\ No newline at end of file".to_string());
+            }
         }
     }
     if out.len() > DIFF_LINES {
@@ -973,6 +980,12 @@ mod tests {
         tools[0].run(&json!({"path": "f.txt"}), &ctx);
         let out = tools[2].run(&json!({"path": "f.txt", "old_text": "line 5\n", "new_text": "line five\n"}), &ctx);
         assert!(out.content.contains("-line 5\n+line five"), "{}", out.content);
+        // Emptying a file: the new side starts at line 0.
+        assert_eq!(diff("a\nb\n", ""), "@@ -1,2 +0,0 @@\n-a\n-b");
+        assert_eq!(diff("", "a\n"), "@@ -0,0 +1,1 @@\n+a");
+        // Only the final newline or the line endings change: the diff still shows it.
+        assert_eq!(diff("a", "a\n"), "@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+a");
+        assert!(!diff("a\nb", "a\r\nb\r\n").is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
