@@ -171,6 +171,85 @@ pub fn wire(message: &Message) -> Value {
     json!({ "role": role, "content": content })
 }
 
+/// Times in a turn a reply cut off at the length limit is continued.
+const MAX_CONTINUATIONS: usize = 2;
+/// Said when a reply stopped at the length limit in the middle of a tool call; the call is not run.
+const CUT_CALL_NOTE: &str = "Your last reply hit the length limit before its tool call was complete, so the call was not run. Make it again with shorter arguments, or split the work into smaller steps.";
+/// Said when a reply stopped at the length limit in its text.
+const CUT_TEXT_NOTE: &str = "Your reply hit the length limit. Continue exactly where it stopped, without repeating anything.";
+/// Said once when a reply had neither text nor a tool call.
+const EMPTY_NOTE: &str = "Your reply was empty. Answer the question, or call a tool if you need one.";
+
+/// Tool calls a model wrote into its text because the server didn't parse them: `<tool_call>{"name": …,
+/// "arguments": …}</tool_call>` (Hermes, Qwen) or `<function=name><parameter=key>value</parameter></function>`
+/// (Qwen coder), with or without the `<tool_call>` wrapper. Returns the calls and the text without them, but only
+/// when every block is well formed and names a tool the model was given.
+pub fn text_calls(text: &str, known: &[&str]) -> Option<(Vec<api::ToolCall>, String)> {
+    let mut calls = Vec::new();
+    let mut rest = String::new();
+    let mut remaining = text;
+    loop {
+        let json_start = remaining.find("<tool_call>");
+        let xml_start = remaining.find("<function=");
+        let start = match (json_start, xml_start) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b)?,
+        };
+        rest += &remaining[..start];
+        let block = &remaining[start..];
+        let (inner, length) = if let Some(body) = block.strip_prefix("<tool_call>") {
+            let end = body.find("</tool_call>")?;
+            (body[..end].trim(), "<tool_call>".len() + end + "</tool_call>".len())
+        } else {
+            let end = block.find("</function>")?;
+            (&block[..end + "</function>".len()], end + "</function>".len())
+        };
+        let (name, arguments) = if let Some(xml) = inner.strip_prefix("<function=") {
+            let (name, mut body) = xml.split_once('>')?;
+            let mut arguments = Map::new();
+            while let Some(at) = body.find("<parameter=") {
+                let (key, after) = body[at + "<parameter=".len()..].split_once('>')?;
+                let end = after.find("</parameter>")?;
+                let value = after[..end].trim_matches('\n');
+                arguments.insert(key.trim().to_string(), serde_json::from_str(value).ok().filter(|v: &Value| !v.is_string()).unwrap_or_else(|| json!(value)));
+                body = &after[end + "</parameter>".len()..];
+            }
+            (name.trim().to_string(), Value::Object(arguments))
+        } else {
+            let value: Value = serde_json::from_str(inner).ok()?;
+            let arguments = match &value["arguments"] {
+                Value::String(s) => serde_json::from_str(s).ok()?,
+                Value::Null => json!({}),
+                other => other.clone(),
+            };
+            (value["name"].as_str()?.to_string(), arguments)
+        };
+        if !known.contains(&name.as_str()) || !arguments.is_object() {
+            return None;
+        }
+        calls.push(api::ToolCall { id: format!("text_call_{}", Uuid::new_v4().simple()), name, arguments: arguments.to_string() });
+        remaining = &block[length..];
+        if !remaining.contains("<tool_call>") && !remaining.contains("<function=") {
+            rest += remaining;
+            break;
+        }
+    }
+    Some((calls, rest.trim().to_string()))
+}
+
+/// Adds a note from the app to the conversation without breaking the order of roles: after a tool result it goes
+/// inside that result, after a user message into that message, and only after the model's own text as a user
+/// message of its own. Chat templates often mishandle a user message between tool results.
+fn note(messages: &mut Vec<Value>, text: &str) {
+    match messages.last_mut() {
+        Some(last) if last["role"] == "tool" || last["role"] == "user" => {
+            let earlier = last["content"].as_str().unwrap_or("").to_string();
+            last["content"] = Value::String(if last["role"] == "tool" { format!("{earlier}\n\n[Note from the app: {text}]") } else { joined(&earlier, text) });
+        }
+        _ => messages.push(json!({ "role": "user", "content": text })),
+    }
+}
+
 /// Endpoint and model pairs (see [`reasoning_key`]) that refused the reasoning sent back with a tool call: a 400 with
 /// it, then success without it. It is left out for them while the app runs. One endpoint serves models with different
 /// chat templates, so one model's refusal does not turn it off for the others.
@@ -349,6 +428,7 @@ async fn write_reply(turn: &mut Turn, reply: &mut Message, events: &Events) -> R
     let mut without_reasoning = false;
     let mut stop_asked = false;
     let reasoning_key = reasoning_key(&turn.api, &turn.model);
+    let (mut continuations, mut nudged) = (0, false);
     // Output tokens and seconds of streaming after the first token, over every model request of the turn.
     let (mut out_tokens, mut streaming_secs) = (0u64, 0f64);
     loop {
@@ -359,11 +439,11 @@ async fn write_reply(turn: &mut Turn, reply: &mut Message, events: &Events) -> R
             stop_asked = true;
             // Keep the tools declared (removing them makes some models print raw tool markup),
             // but tell the model to answer with what it has.
-            messages.push(json!({ "role": "user", "content": "Stop using tools now and write the final answer using the results above." }));
+            note(&mut messages, "Stop using tools now and write the final answer using the results above.");
         }
         // Questions asked aside meanwhile: not for this answer, and not a reason to abandon it.
         for question in turn.aside_questions.lock().unwrap().remove(&chat).unwrap_or_default() {
-            messages.push(json!({ "role": "user", "content": crate::aside::resume_note(&question) }));
+            note(&mut messages, &crate::aside::resume_note(&question));
         }
         let prefix = reply.content.clone();
         let reasoning_prefix = reply.reasoning.clone();
@@ -385,6 +465,7 @@ async fn write_reply(turn: &mut Turn, reply: &mut Message, events: &Events) -> R
         let requested = Instant::now();
         let mut first: Option<Instant> = None;
         let mut round_completion: Option<u64> = None;
+        let mut finish: Option<String> = None;
         let candidates = if turn.effort.is_some() { turn.candidates.clone() } else { vec![Map::new()] };
         let streamed = turn
             .api
@@ -400,6 +481,7 @@ async fn write_reply(turn: &mut Turn, reply: &mut Message, events: &Events) -> R
                     show(reply, &text, &reasoning, false);
                 }
                 StreamEvent::ToolCalls(found) => calls = found,
+                StreamEvent::Finish(reason) => finish = Some(reason),
                 StreamEvent::Usage { prompt, completion } => {
                     let (p, c) = reply.tokens.unwrap_or((0, 0));
                     reply.tokens = Some((p + prompt, c + completion));
@@ -447,20 +529,56 @@ async fn write_reply(turn: &mut Turn, reply: &mut Message, events: &Events) -> R
         }
         show(reply, &text, &reasoning, true);
 
+        if calls.is_empty() && finish.as_deref() != Some("length") {
+            // A server whose tool parser failed leaves the calls in the text: they run as if sent properly.
+            let known: Vec<&str> = tool_list.iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+            if let Some((found, rest)) = text_calls(&text, &known) {
+                calls = found;
+                text = rest;
+                reply.content = prefix.clone() + &split_thinking(&text).1;
+            }
+        }
+        // The model's own message for this round, with its reasoning (see `REASONING_FIELDS`).
+        let assistant = |calls: &[api::ToolCall]| {
+            let mut message = json!({ "role": "assistant", "content": if text.is_empty() { Value::Null } else { Value::String(text.clone()) } });
+            if !calls.is_empty() {
+                message["tool_calls"] = calls.iter().map(|c| c.wire()).collect();
+            }
+            if !reasoning.trim().is_empty() && !reasoning_rejected().lock().unwrap().contains(&reasoning_key) {
+                for field in REASONING_FIELDS {
+                    message[field] = Value::String(reasoning.clone());
+                }
+            }
+            message
+        };
+        if finish.as_deref() == Some("length") {
+            // A call cut off half-way would run with broken arguments: it never runs.
+            if !calls.is_empty() {
+                reply.content = prefix;
+            }
+            if final_round || continuations >= MAX_CONTINUATIONS {
+                if !calls.is_empty() {
+                    anyhow::bail!("The reply hit the model's length limit in the middle of a tool call.");
+                }
+                return Ok(outside);
+            }
+            continuations += 1;
+            if !text.is_empty() {
+                messages.push(assistant(&[]));
+            }
+            note(&mut messages, if calls.is_empty() { CUT_TEXT_NOTE } else { CUT_CALL_NOTE });
+            continue;
+        }
+        if calls.is_empty() && split_thinking(&text).1.trim().is_empty() && !nudged && !final_round {
+            // An empty reply (often thinking with no answer) gets one more chance.
+            nudged = true;
+            note(&mut messages, EMPTY_NOTE);
+            continue;
+        }
         if calls.is_empty() || final_round {
             return Ok(outside);
         }
-        let mut assistant = json!({
-            "role": "assistant",
-            "content": if text.is_empty() { Value::Null } else { Value::String(text.clone()) },
-            "tool_calls": calls.iter().map(|c| c.wire()).collect::<Vec<_>>(),
-        });
-        if !reasoning.trim().is_empty() && !reasoning_rejected().lock().unwrap().contains(&reasoning_key) {
-            for field in REASONING_FIELDS {
-                assistant[field] = Value::String(reasoning.clone());
-            }
-        }
-        messages.push(assistant);
+        messages.push(assistant(&calls));
         // Preambles like "Let me look that up" are status, not part of the answer.
         reply.content = prefix;
 
@@ -718,6 +836,96 @@ mod tests {
         receiver.try_iter().find_map(|e| if let Event::Done { message, .. } = e { Some(message) } else { None }).unwrap()
     }
 
+    /// A reply cut off at the length limit is continued, its text kept; a call cut off half-way never runs (#195).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reply_cut_off_for_length_goes_on() {
+        let cut = |delta: Value| Ok(vec![chunk(delta), json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] })]);
+        let half_call = json!({ "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": "x__echo", "arguments": "{\"a\": \"" } }] });
+        let (endpoint, model) = fake_model(vec![cut(json!({ "content": "The first half, " })), cut(half_call), Ok(vec![chunk(json!({ "content": "the second half." }))])]);
+        let done = finished(test_turn(Api::new(&endpoint, "k", 1), echo_library())).await;
+        assert_eq!(done.content, "The first half, the second half.");
+        assert!(done.steps.is_empty(), "the half-written call never ran");
+        let asked = model.join().unwrap();
+        let last = |i: usize| asked[i]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(last(1).ends_with(CUT_TEXT_NOTE) && last(2).ends_with(CUT_CALL_NOTE));
+    }
+
+    /// An empty reply is nudged once, then the turn ends with the usual error (#195).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_empty_reply_is_nudged_once() {
+        let thinking_only = || Ok(vec![chunk(json!({ "reasoning_content": "Hm." }))]);
+        let (endpoint, model) = fake_model(vec![thinking_only(), Ok(vec![chunk(json!({ "content": "Here." }))]), thinking_only(), thinking_only()]);
+        let api = Api::new(&endpoint, "k", 1);
+        assert_eq!(finished(test_turn(api.clone(), echo_library())).await.content, "Here.");
+        assert!(finished(test_turn(api, echo_library())).await.error.is_some());
+        let asked = model.join().unwrap();
+        assert!(asked[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().ends_with(EMPTY_NOTE));
+        assert_eq!(asked.len(), 4);
+    }
+
+    #[test]
+    fn reads_tool_calls_written_as_text() {
+        let known = ["web_search", "x__echo"];
+        let (calls, rest) = text_calls("Let me look.\n<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"Jülich\"}}\n</tool_call>", &known).unwrap();
+        assert_eq!((calls[0].name.as_str(), calls[0].arguments.as_str(), rest.as_str()), ("web_search", r#"{"query":"Jülich"}"#, "Let me look."));
+        let xml = "<tool_call>\n<function=web_search>\n<parameter=query>\nrust egui\n</parameter>\n<parameter=count>\n3\n</parameter>\n</function>\n</tool_call>";
+        let (calls, _) = text_calls(xml, &known).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&calls[0].arguments).unwrap(), json!({"query": "rust egui", "count": 3}));
+        let two = "<tool_call>{\"name\": \"x__echo\", \"arguments\": \"{}\"}</tool_call><tool_call>{\"name\": \"web_search\", \"arguments\": {}}</tool_call>";
+        assert_eq!(text_calls(two, &known).unwrap().0.len(), 2);
+        assert!(text_calls("<tool_call>{\"name\": \"rm_rf\", \"arguments\": {}}</tool_call>", &known).is_none(), "unknown tool");
+        assert!(text_calls("<tool_call>{\"name\": \"web_search\", \"arg", &known).is_none(), "not well formed");
+        assert!(text_calls("Write `<tool_call>` tags like this.", &known).is_none());
+        assert!(text_calls("Plain answer", &known).is_none());
+    }
+
+    /// A call the server left in the text runs like a real one (#197).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_call_written_as_text_runs() {
+        let written = chunk(json!({ "content": "<tool_call>{\"name\": \"x__echo\", \"arguments\": {}}</tool_call>" }));
+        let (endpoint, model) = fake_model(vec![Ok(vec![written]), Ok(vec![chunk(json!({ "content": "All done" }))])]);
+        let done = finished(test_turn(Api::new(&endpoint, "k", 1), echo_library())).await;
+        assert_eq!((done.content.as_str(), done.steps.len()), ("All done", 1));
+        let asked = model.join().unwrap();
+        let messages = asked[1]["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["role"], "tool");
+        assert_eq!(messages[messages.len() - 2]["tool_calls"][0]["function"]["name"], "x__echo");
+    }
+
+    #[test]
+    fn notes_keep_the_roles_in_turn() {
+        let mut messages = vec![json!({ "role": "user", "content": "Q" })];
+        note(&mut messages, "one");
+        assert_eq!(messages, vec![json!({ "role": "user", "content": "Q\n\none" })]);
+        messages.push(json!({ "role": "assistant", "content": "Half" }));
+        note(&mut messages, "two");
+        assert_eq!(messages.last().unwrap(), &json!({ "role": "user", "content": "two" }));
+        messages.push(json!({ "role": "tool", "tool_call_id": "c", "content": "out" }));
+        note(&mut messages, "three");
+        assert_eq!((messages.len(), messages[3]["content"].as_str().unwrap()), (4, "out\n\n[Note from the app: three]"));
+    }
+
+    /// After the last tool round, the request to answer goes inside the tool result, not as a user message (#200).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_last_round_keeps_the_roles_in_turn() {
+        let mut replies: Vec<Result<Vec<Value>, u16>> = (0..MAX_ROUNDS).map(|_| Ok(vec![echo_call()])).collect();
+        replies.push(Ok(vec![chunk(json!({ "content": "All done" }))]));
+        let (endpoint, model) = fake_model(replies);
+        assert_eq!(finished(test_turn(Api::new(&endpoint, "k", 1), echo_library())).await.content, "All done");
+        let asked = model.join().unwrap();
+        for request in &asked {
+            let roles: Vec<&str> = request["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+            assert_eq!(roles.iter().filter(|r| **r == "user").count(), 1, "{roles:?}");
+        }
+        let last = asked.last().unwrap()["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["role"], "tool");
+        assert!(last["content"].as_str().unwrap().contains("Stop using tools now"));
+    }
+
     #[cfg(unix)]
     fn echo_call() -> Value {
         chunk(json!({ "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": "x__echo", "arguments": "{}" } }] }))
@@ -805,7 +1013,7 @@ mod tests {
         let (endpoint, model) = fake_model(replies);
         assert_eq!(finished(test_turn(Api::new(&endpoint, "k", 1), echo_library())).await.content, "All done");
         let asked = model.join().unwrap();
-        let stops = asked.last().unwrap()["messages"].as_array().unwrap().iter().filter(|m| m["content"].as_str().is_some_and(|c| c.starts_with("Stop using tools now"))).count();
+        let stops = asked.last().unwrap()["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str()).map(|c| c.matches("Stop using tools now").count()).sum::<usize>();
         assert_eq!(stops, 1);
     }
 
