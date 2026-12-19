@@ -20,6 +20,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde_json::json;
 use std::collections::VecDeque;
+pub use blablador_models::voice::{after_echo, echo_rest, is_echo, is_stop, language_of, settle_language, words, END_TOOL, END_TOOL_DESCRIPTION, ECHO_AFTER};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -37,12 +38,6 @@ const MAX_SPEECH: Duration = Duration::from_secs(30);
 const PREROLL: Duration = Duration::from_millis(300);
 /// After we stop speaking the room still rings; ignore what the microphone hears until then.
 const AFTER_SPEAKING: Duration = Duration::from_millis(1200);
-/// A turn whose words are at least this share words we just said is the loudspeaker, not a person.
-const ECHO_SHARE: f32 = 0.6;
-/// A turn in another language than the conversation's needs this many words to switch it.
-const SWITCH_WORDS: usize = 6;
-/// A stop is a short turn: a stop word inside a long one is a sentence about stopping.
-const STOP_TURN_WORDS: usize = 4;
 /// How much of what we said is kept for the echo test.
 const SPOKEN_MEMORY: usize = 400;
 /// One frame of sound for the loudness test.
@@ -50,23 +45,6 @@ const FRAME: usize = (WHISPER_RATE as usize) / 50;
 /// Never ask Drama 3 for more than this at once.
 const MAX_SPOKEN: usize = 1000;
 
-/// In a short turn, these stop the reply and nothing else, in the languages people talk to bla in.
-const STOP_WORDS: &[&str] = &[
-    // English
-    "stop", "halt", "quiet", "shush", "enough", "cancel", "silence", "shut",
-    // Portuguese, Spanish, Italian
-    "para", "pare", "parar", "chega", "basta", "cala", "calado", "silêncio", "silencio", "alto", "detente", "callate", "cállate", "fermati", "ferma", "zitto", "smettila",
-    // German, Dutch, Scandinavian, Polish, Turkish
-    "stopp", "ruhe", "schluss", "aufhören", "genug", "hör", "genoeg", "ophouden", "sluta", "nok", "przestań", "dość", "dur", "yeter", "sus",
-    // French
-    "arrête", "arrete", "arrêtez", "assez", "tais", "silence",
-    // Russian, Ukrainian
-    "стоп", "хватит", "стой", "замолчи", "досить",
-    // Hebrew, Arabic
-    "די", "תפסיק", "עצור", "מספיק", "توقف", "كفى",
-    // Korean, Japanese, Chinese
-    "그만", "멈춰", "정지", "그만해", "止めて", "やめて", "ストップ", "停", "停止", "别说了", "够了", "停下",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -78,6 +56,10 @@ pub enum Mode {
     Transcribing,
     /// Drama 3 is talking.
     Speaking,
+    /// A request is running: the microphone hears only a stop word until the answer is done.
+    Waiting,
+    /// The user turned the microphone off (Ctrl-T); nothing it hears is used.
+    Muted,
 }
 
 impl Mode {
@@ -87,6 +69,8 @@ impl Mode {
             Mode::Hearing => "hearing you",
             Mode::Transcribing => "writing it down",
             Mode::Speaking => "speaking",
+            Mode::Waiting => "waiting",
+            Mode::Muted => "muted",
         }
     }
 }
@@ -96,6 +80,10 @@ pub struct Status {
     pub mode: Mode,
     /// 0 to 1, for the meter.
     pub level: f32,
+    /// A request is running: Esc stops it before anything else.
+    pub busy: bool,
+    /// The microphone is off: while an answer still plays, nothing it hears can stop it.
+    pub muted: bool,
 }
 
 struct Shared {
@@ -108,6 +96,8 @@ struct Shared {
     spoken: VecDeque<String>,
     /// Drama 3 is playing right now.
     speaking: bool,
+    /// Sentences handed to the speaker and not yet playing: the answer is still being said between them.
+    pending: usize,
     /// Stop speaking and throw away what is queued.
     hush: bool,
     /// The user cut this reply off, so the rest of it is not said either.
@@ -116,6 +106,10 @@ struct Shared {
     stop: bool,
     /// An answer is streaming in (between its first piece and `end_reply`).
     streaming: bool,
+    /// Ctrl-T: the microphone is off until turned on again.
+    muted: bool,
+    /// A request is running. A turn heard now is never a new question, only a possible stop.
+    busy: bool,
     /// Esc: what the user is saying right now (heard or being written down) is thrown away, never sent.
     discard: bool,
     /// The conversation's language (ISO 639-1), from /voice or the first turn Whisper heard.
@@ -124,6 +118,19 @@ struct Shared {
     engine: Engine,
     /// The local voice picked for `language`, looked up once per language.
     local_voice: Option<(Option<String>, Option<String>)>,
+    /// The language of the answer being read, from its own words: the voice follows what it reads, not what Whisper
+    /// guessed the user spoke. None until the answer's first sentence says.
+    reply_language: Option<Option<String>>,
+    /// The language of the user's last question, from its words: the answer's language when its first sentence
+    /// doesn't say.
+    question_language: Option<String>,
+    /// A user turn began and its answer has not started streaming: the next piece fed opens a new answer. Not the
+    /// end of a provider round, which a tool call ends halfway through one answer.
+    new_answer: bool,
+    /// When the last request started and ended: sound waiting for Whisper is judged against these, by when it was
+    /// heard, not by whether a request runs when it is finally looked at.
+    busy_since: Instant,
+    busy_ended: Option<Instant>,
     /// Drama 3's first sentence, as the reference for the rest: (WAV as base64, its text).
     reference: Option<(String, String)>,
 }
@@ -138,6 +145,34 @@ pub enum Engine {
 }
 
 impl Shared {
+    fn new(language: Option<String>, engine: Engine) -> Shared {
+        Shared {
+            mode: Mode::Listening,
+            level: 0.0,
+            trouble: None,
+            quiet_until: Instant::now(),
+            spoken: VecDeque::new(),
+            speaking: false,
+            pending: 0,
+            hush: false,
+            silenced: false,
+            stop: false,
+            streaming: false,
+            discard: false,
+            muted: false,
+            busy: false,
+            language: language.filter(|l| !l.is_empty()),
+            engine,
+            local_voice: None,
+            reply_language: None,
+            question_language: None,
+            new_answer: false,
+            busy_since: Instant::now(),
+            busy_ended: None,
+            reference: None,
+        }
+    }
+
     fn set(&mut self, mode: Mode) {
         // Nothing overrides speaking but the end of it.
         if self.speaking && mode != Mode::Speaking && mode != Mode::Listening {
@@ -187,23 +222,7 @@ impl Voice {
         let device = host.default_input_device().ok_or("No microphone.")?;
         device.default_input_config().map_err(|e| format!("microphone: {e}"))?;
         let api = Api::new(endpoint, key);
-        let shared = Arc::new(Mutex::new(Shared {
-            mode: Mode::Listening,
-            level: 0.0,
-            trouble: None,
-            quiet_until: Instant::now(),
-            spoken: VecDeque::new(),
-            speaking: false,
-            hush: false,
-            silenced: false,
-            stop: false,
-            streaming: false,
-            discard: false,
-            language: language.clone().filter(|l| !l.is_empty()),
-            engine,
-            local_voice: None,
-            reference: None,
-        }));
+        let shared = Arc::new(Mutex::new(Shared::new(language, engine)));
         let (sentences, queue) = channel();
         let mut threads = Vec::new();
         {
@@ -238,6 +257,13 @@ impl Voice {
         {
             // Once the user stopped this answer (Esc or a stop word), the rest of it stays unsaid.
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if std::mem::take(&mut s.new_answer) {
+                // A new answer: its own language is found again, once the speaker gets there. Sentences of the last
+                // answer may still be waiting, and must not settle this one's.
+                if let Some(tx) = &self.sentences {
+                    let _ = tx.send(NEW_ANSWER.to_string());
+                }
+            }
             s.streaming = true;
             if s.silenced {
                 drop(s);
@@ -270,8 +296,30 @@ impl Voice {
 
     fn send(&mut self, sentence: String) {
         if let Some(tx) = &self.sentences {
-            let _ = tx.send(sentence);
+            // Counted only once the speaker has it: with no loudspeaker its thread is gone, and a count nobody
+            // takes back would leave bla "speaking" for the rest of voice mode.
+            // Counted and queued under one lock, which drain also holds while it empties the queue: a sentence
+            // can't slip in between, either counted and thrown away or queued after the hush.
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            // An answer the user stopped stays unsaid (feed checked too, but not under this lock).
+            if s.silenced {
+                return;
+            }
+            s.pending += 1;
+            if tx.send(sentence).is_err() {
+                s.pending = s.pending.saturating_sub(1);
+            }
         }
+    }
+
+    /// Closes the microphone now and the loudspeaker once it has said what it was given: a goodbye is heard.
+    pub fn finish(mut self) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).muted = true;
+        self.sentences = None;
+        if let Some(speaker) = self.threads.pop() {
+            let _ = speaker.join();
+        }
+        self.shut();
     }
 
     /// Closes the microphone and the loudspeaker.
@@ -308,7 +356,51 @@ pub struct Watch(Arc<Mutex<Shared>>);
 impl Watch {
     pub fn status(&self) -> Status {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        Status { mode: s.mode, level: s.level }
+        Status { mode: shown(&s), level: if s.muted { 0.0 } else { s.level }, busy: s.busy, muted: s.muted }
+    }
+
+    /// The chat started or finished a request. While one runs the microphone waits: only a stop word counts.
+    pub fn set_busy(&self, busy: bool) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if busy && !s.busy {
+            s.busy_since = Instant::now();
+            s.busy_ended = None;
+        } else if !busy && s.busy {
+            s.busy_ended = Some(Instant::now());
+        }
+        s.busy = busy;
+        if busy {
+            s.new_answer = true;
+        }
+    }
+
+    /// An answer is being read aloud, counting the moments between its sentences.
+    pub fn speaking(&self) -> bool {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.speaking || s.pending > 0
+    }
+
+    /// Ctrl-T: turns the microphone off or back on, and says which it is now (true: muted). Whatever was
+    /// being heard when it goes off is dropped.
+    pub fn toggle_mute(&self) -> bool {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.muted = !s.muted;
+        if s.muted {
+            s.discard = true;
+        }
+        s.muted
+    }
+
+    /// Esc while the user is talking or Whisper has the turn: that turn is dropped and nothing else is
+    /// stopped. False when there was no turn to drop, so Esc goes on to the request or the voice.
+    pub fn drop_turn(&self) -> bool {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.speaking && matches!(s.mode, Mode::Hearing | Mode::Transcribing) {
+            s.discard = true;
+            s.mode = Mode::Listening;
+            return true;
+        }
+        false
     }
 
     pub fn hush(&self) {
@@ -323,6 +415,20 @@ impl Watch {
     /// Whether the microphone thread gave up (no microphone, or it stopped working).
     pub fn ended(&self) -> bool {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).stop
+    }
+}
+
+/// What the status line shows: speaking, hearing and writing down are what is happening; otherwise
+/// the microphone is off, waiting for an answer, or listening for the next question.
+fn shown(s: &Shared) -> Mode {
+    match s.mode {
+        Mode::Speaking | Mode::Hearing | Mode::Transcribing => s.mode,
+        // The next sentence of an answer being made counts as speaking, as it does for Esc; before muted, since a
+        // sentence still plays after the microphone is muted.
+        _ if s.speaking || s.pending > 0 => Mode::Speaking,
+        _ if s.muted => Mode::Muted,
+        _ if s.busy => Mode::Waiting,
+        _ => Mode::Listening,
     }
 }
 
@@ -396,7 +502,7 @@ impl Cutter {
         let trimmed = piece.trim();
         if trimmed.starts_with("```") {
             self.fenced = !self.fenced;
-            return Some("Code, on the screen.".into()).filter(|_| self.fenced);
+            return Some(CODE_NOTICE.into()).filter(|_| self.fenced);
         }
         if self.fenced {
             return None;
@@ -417,49 +523,6 @@ impl Cutter {
             return None;
         }
         Some(crate::util::clip(&text, MAX_SPOKEN).to_string())
-    }
-}
-
-/// The words of a piece of text, lowercase, for the echo test.
-fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1).map(|w| w.to_lowercase()).collect()
-}
-
-/// Whether what was heard is the loudspeaker: most of its words are words we just said.
-pub fn is_echo(heard: &[String], spoken: &VecDeque<String>) -> bool {
-    if heard.is_empty() {
-        return true;
-    }
-    // "Beleza!" after bla said "Belezinha" is the user answering: a turn of a word or two is never
-    // taken for the room (the echo of our own speech is ignored while we speak anyway).
-    if heard.len() < 3 {
-        return false;
-    }
-    let known = heard.iter().filter(|w| said(w, spoken)).count();
-    known as f32 / heard.len() as f32 >= ECHO_SHARE
-}
-
-/// Whether we said this word lately, or one Whisper could have heard it as (the same start:
-/// "angstrom"/"angstroms", "colour"/"color" don't count as new words from a person).
-fn said(word: &str, spoken: &VecDeque<String>) -> bool {
-    let stem = |w: &str| w.chars().take(5).collect::<String>();
-    spoken.iter().any(|s| s == word || (word.chars().count() >= 4 && s.chars().count() >= 4 && stem(s) == stem(word)))
-}
-
-/// A short turn with a stop word in it, in any language bla knows: "stop", "para!", "chega já",
-/// "그만해", "די". It stops the answer and is never sent as a question.
-pub fn is_stop(heard: &[String]) -> bool {
-    !heard.is_empty() && heard.len() <= STOP_TURN_WORDS && heard.iter().any(|w| STOP_WORDS.contains(&w.as_str()))
-}
-
-/// Which language to write a turn down in, given the conversation's and the one Whisper heard:
-/// (the conversation's language from now on, whether to transcribe again in it).
-pub fn settle_language(ours: Option<&str>, heard_in: Option<&str>, words: usize) -> (Option<String>, bool) {
-    match (ours, heard_in) {
-        (None, Some(l)) => (Some(l.to_string()), false),
-        (Some(o), Some(l)) if o != l && words >= SWITCH_WORDS => (Some(l.to_string()), false),
-        (Some(o), Some(l)) if o != l => (Some(o.to_string()), true),
-        (o, _) => (o.map(str::to_string), false),
     }
 }
 
@@ -492,6 +555,8 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, sink: Sender<Option<String>>, ca
     let mut started: Option<Instant> = None;
     // bla spoke at some moment of the turn being heard (it may have stopped by the time it ends).
     let mut over_speech = false;
+    // A request ran or bla spoke at some moment of it: then only a stop counts, even if that is over when it ends.
+    let mut during_request = false;
 
     loop {
         if shared.lock().unwrap_or_else(|e| e.into_inner()).stop {
@@ -511,14 +576,26 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, sink: Sender<Option<String>>, ca
                     speech.clear();
                     preroll.clear();
                     over_speech = false;
+                    during_request = false;
                     s.set(Mode::Listening);
                     drop(s);
                     log("-> dropped (Esc while talking)");
                 }
             }
         }
+        if shared.lock().unwrap_or_else(|e| e.into_inner()).muted {
+            // Off: the sound is thrown away as it comes, and a turn cut by the mute was dropped above.
+            pending.clear();
+            preroll.clear();
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        // Sound waits here while Whisper has the turn before; each frame is judged by when it was heard, not by when
+        // it is looked at, or the tail of a long answer read meanwhile counts as heard after bla stopped speaking.
+        let read_at = Instant::now();
         while pending.len() >= FRAME {
             let frame: Vec<f32> = pending.drain(..FRAME).collect();
+            let heard_at = read_at.checked_sub(Duration::from_secs_f32(pending.len() as f32 / WHISPER_RATE as f32)).unwrap_or(read_at);
             let rms = (frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32).sqrt();
             // The floor follows the quiet of the room, never the talking.
             if started.is_none() && rms < floor * 2.0 {
@@ -531,7 +608,10 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, sink: Sender<Option<String>>, ca
             }
             if started.is_some() || rms > threshold {
                 let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-                over_speech |= s.speaking || Instant::now() < s.quiet_until;
+                // A request that ran while this was heard counts, even one over before Whisper let go of the last turn.
+                let in_request = heard_at >= s.busy_since && (s.busy || s.busy_ended.is_some_and(|e| heard_at <= e));
+                over_speech |= s.speaking || s.pending > 0 || in_request || heard_at < s.quiet_until;
+                during_request |= s.speaking || s.pending > 0 || in_request;
             }
             if rms > threshold {
                 if started.is_none() {
@@ -552,9 +632,10 @@ fn listen(shared: Arc<Mutex<Shared>>, api: Api, sink: Sender<Option<String>>, ca
                         let heard_over_speech = over_speech;
                         over_speech = false;
                         let over_speech = heard_over_speech;
+                        let busy_then = std::mem::take(&mut during_request);
                         let seconds = turn.len() as f32 / WHISPER_RATE as f32;
                         if Duration::from_secs_f32(seconds) >= MIN_SPEECH {
-                            turn_heard(&shared, &api, &sink, &cancel, turn, over_speech);
+                            turn_heard(&shared, &api, &sink, &cancel, turn, over_speech, busy_then);
                         } else {
                             shared.lock().unwrap_or_else(|e| e.into_inner()).set(Mode::Listening);
                         }
@@ -620,12 +701,10 @@ fn narrow(path: &std::path::Path) {
     let _ = path;
 }
 
-/// A short sound so the user knows they were heard: `Heard` when a turn goes to the model, `Stopped` after a stop
-/// word. Shorter than `MIN_SPEECH`, so the microphone never takes it for a turn. Played by the system's own player
+/// A short sound after a stop word, so the user knows bla stopped on purpose and not by accident. Shorter than `MIN_SPEECH`, so the microphone never takes it for a turn. Played by the system's own player
 /// and sounds; silent where there are none.
 #[derive(Clone, Copy)]
 enum Chime {
-    Heard,
     Stopped,
 }
 
@@ -634,7 +713,6 @@ fn chime(kind: Chime) {
     let (program, args): (&str, Vec<String>) = (
         "afplay",
         vec!["-v".into(), "0.5".into(), match kind {
-            Chime::Heard => "/System/Library/Sounds/Tink.aiff".into(),
             Chime::Stopped => "/System/Library/Sounds/Pop.aiff".into(),
         }],
     );
@@ -642,7 +720,6 @@ fn chime(kind: Chime) {
     let (program, args): (&str, Vec<String>) = (
         "paplay",
         vec![match kind {
-            Chime::Heard => "/usr/share/sounds/freedesktop/stereo/message.oga".into(),
             Chime::Stopped => "/usr/share/sounds/freedesktop/stereo/dialog-information.oga".into(),
         }],
     );
@@ -650,7 +727,6 @@ fn chime(kind: Chime) {
     let (program, args): (&str, Vec<String>) = (
         "powershell",
         vec!["-NoProfile".into(), "-Command".into(), match kind {
-            Chime::Heard => "[System.Media.SystemSounds]::Asterisk.Play()".into(),
             Chime::Stopped => "[System.Media.SystemSounds]::Exclamation.Play()".into(),
         }],
     );
@@ -667,12 +743,14 @@ fn chime(kind: Chime) {
 }
 
 /// One turn: Whisper, then the guards, then the chat.
-fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, sink: &Sender<Option<String>>, cancel: &AtomicBool, turn: Vec<f32>, over_speech: bool) {
-    let (speaking, ours, detail) = {
+fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, sink: &Sender<Option<String>>, cancel: &AtomicBool, turn: Vec<f32>, over_speech: bool, busy_then: bool) {
+    let (busy, overlapped, ours, detail) = {
         let s = shared.lock().unwrap_or_else(|e| e.into_inner());
         let quiet = Instant::now() < s.quiet_until;
-        (s.speaking || over_speech || quiet, s.language.clone(),
-         format!("speaking_now={} over_speech={over_speech} in_quiet={quiet}", s.speaking))
+        // A request running: what is said now can stop it, never become another question. A turn that overlapped
+        // our own voice is the loudspeaker first, and maybe the user after it.
+        (busy_then || s.busy || s.speaking || s.pending > 0, over_speech || quiet, s.language.clone(),
+         format!("speaking_now={} busy={} over_speech={over_speech} in_quiet={quiet}", s.speaking, s.busy))
     };
     let seconds = turn.len() as f32 / WHISPER_RATE as f32;
     shared.lock().unwrap_or_else(|e| e.into_inner()).set(Mode::Transcribing);
@@ -701,7 +779,18 @@ fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, sink: &Sender<Option<Strin
     }
     let mut heard = words(&text);
     log(&format!("heard {seconds:.1}s {detail} lang={heard_in:?} ours={ours:?} text={text:?}"));
-    if is_stop(&heard) {
+    // The loudspeaker's tail and the user's "stop" in one turn: the stop is what follows the echo.
+    let stop_after_echo = overlapped && {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        is_stop(&words(&echo_rest(&text, s.spoken.make_contiguous())))
+    };
+    // Only while something can be stopped: a request, our voice, or the room still ringing with it. Idle, a short
+    // question with "para" in it is a question, as on desktop.
+    let active = busy || overlapped || {
+        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.busy || s.speaking || s.pending > 0 || Instant::now() < s.quiet_until
+    };
+    if active && (is_stop(&heard) || stop_after_echo) {
         log("-> stop");
         chime(Chime::Stopped);
         let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -711,29 +800,63 @@ fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, sink: &Sender<Option<Strin
         cancel.store(true, Ordering::Relaxed);
         return;
     }
-    if speaking {
-        log("-> ignored (bla was speaking)");
-        // Our own voice through the room, written down a little wrong: never a question.
+    if busy {
+        log("-> ignored (bla was speaking or working)");
         shared.lock().unwrap_or_else(|e| e.into_inner()).set(Mode::Listening);
         return;
     }
+    // The tail of our own voice and the user answering it, heard as one turn: what we said is cut off the front,
+    // and what is left is the user's, if it is enough new words to be theirs. Before the language is judged, so
+    // our echo doesn't decide it.
+    let cut = |text: &str| {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let rest = after_echo(text, s.spoken.make_contiguous());
+        if rest.is_none() {
+            s.set(Mode::Listening);
+            log(&format!("-> ignored (only our own voice) text={text:?}"));
+        }
+        rest
+    };
+    if overlapped {
+        let Some(rest) = cut(&text) else { return };
+        log(&format!("-> echo cut off, kept {rest:?}"));
+        text = rest;
+        heard = words(&text);
+    }
+    // Whisper judged the language over the whole turn, our echo included: for an overlapped turn the user's part
+    // alone says it (or says nothing, and the conversation's stands).
+    let heard_in = if overlapped { language_of(&text).map(str::to_string) } else { heard_in };
     let (language, again) = settle_language(ours.as_deref(), heard_in.as_deref(), heard.len());
     if again {
         if let Ok((t, _)) = api.transcribe_detect(&wav, language.as_deref()) {
             text = t;
+            if overlapped {
+                let Some(rest) = cut(&text) else { return };
+                text = rest;
+            }
             heard = words(&text);
         }
     }
     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+    // Esc or Ctrl-T while it was written down again: dropped, as the toast said.
+    if s.discard || s.muted {
+        s.discard = false;
+        s.set(Mode::Listening);
+        drop(s);
+        log(&format!("-> dropped (Esc or muted meanwhile) text={text:?}"));
+        return;
+    }
     s.language = language;
     s.set(Mode::Listening);
-    if text.trim().is_empty() || is_echo(&heard, &s.spoken) {
+    if !overlapped && (text.trim().is_empty() || (Instant::now() < s.quiet_until + ECHO_AFTER && is_echo(&heard, s.spoken.make_contiguous()))) {
+        // Long after we spoke the room no longer rings: a turn sharing our words then is the user quoting us.
         log(&format!("-> ignored (echo or empty) again={again} text={text:?}"));
         return;
     }
     drop(s);
     log(&format!("-> sent again={again} text={text:?}"));
-    chime(Chime::Heard);
+    shared.lock().unwrap_or_else(|e| e.into_inner()).question_language = language_of(&text).map(str::to_string);
+    // No sound: the question appears in the chat at once, and a chime on every turn was heard as constant beeping.
     let _ = sink.send(Some(text));
 }
 
@@ -746,7 +869,9 @@ fn input_stream(into: Arc<Mutex<Vec<f32>>>) -> Result<cpal::Stream, String> {
     let channels = config.channels() as usize;
     let format = config.sample_format();
     let config: cpal::StreamConfig = config.into();
-    let trouble = |e: cpal::Error| eprintln!("microphone: {e}");
+    // Never printed: stderr lands on top of the drawn screen (in the input box), and what the audio system reports
+    // here — a buffer underrun as a sentence starts — is a blip it recovers from by itself.
+    let trouble = |e: cpal::Error| log(&format!("microphone: {e}"));
     let mut carry = 0.0f32;
     let step = rate as f32 / WHISPER_RATE as f32;
     let mut take = move |samples: &[f32]| {
@@ -782,6 +907,11 @@ fn input_stream(into: Arc<Mutex<Vec<f32>>>) -> Result<cpal::Stream, String> {
 
 // ── the loudspeaker ──────────────────────────────────────────────────────────
 
+/// Said in place of a code block.
+const CODE_NOTICE: &str = "Code, on the screen.";
+/// Not a sentence: the mark, in the speaker's queue, where a new answer begins.
+const NEW_ANSWER: &str = "\u{1}new answer";
+
 fn speak(shared: Arc<Mutex<Shared>>, api: Api, voice: Option<String>, queue: Receiver<String>) {
     let play: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
     let (stream, rate, channels) = match output_stream(play.clone()) {
@@ -793,51 +923,76 @@ fn speak(shared: Arc<Mutex<Shared>>, api: Api, voice: Option<String>, queue: Rec
         }
     };
     let _ = stream.play();
-    while let Ok(sentence) = queue.recv() {
+    // The next sentence is made while the one before it plays, so there is no silence between them: the
+    // loudspeaker buffer is fed as sentences come, and bla stops "speaking" only once it has run dry with
+    // nothing more queued.
+    loop {
         if shared.lock().unwrap_or_else(|e| e.into_inner()).stop {
             break;
         }
-        if drain(&shared, &queue, &play) {
-            continue;
-        }
-        let audio = match synthesize(&shared, &api, voice.as_deref(), &sentence) {
-            Ok(a) => a,
-            Err(e) => {
-                shared.lock().unwrap_or_else(|e| e.into_inner()).trouble = Some(e);
-                continue;
+        match queue.recv_timeout(Duration::from_millis(30)) {
+            Ok(sentence) => {
+                if sentence == NEW_ANSWER {
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).reply_language = None;
+                    continue;
+                }
+                if drain(&shared, &queue, &play) {
+                    continue;
+                }
+                let made = synthesize(&shared, &api, voice.as_deref(), &sentence);
+                {
+                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    s.pending = s.pending.saturating_sub(1);
+                }
+                let audio = match made {
+                    Ok(a) => a,
+                    Err(e) => {
+                        shared.lock().unwrap_or_else(|e| e.into_inner()).trouble = Some(e);
+                        continue;
+                    }
+                };
+                if drain(&shared, &queue, &play) {
+                    continue;
+                }
+                {
+                    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    s.speaking = true;
+                    s.mode = Mode::Speaking;
+                    s.remember(&sentence);
+                }
+                log(&format!("say start {:.1}s {sentence:?}", audio.0.len() as f32 / audio.1 as f32));
+                play.lock().unwrap_or_else(|e| e.into_inner()).extend(resample(&audio.0, audio.1, rate, channels));
             }
-        };
-        if drain(&shared, &queue, &play) {
-            continue;
-        }
-        {
-            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-            s.speaking = true;
-            s.mode = Mode::Speaking;
-            s.remember(&sentence);
-        }
-        log(&format!("say start {:.1}s {sentence:?}", audio.0.len() as f32 / audio.1 as f32));
-        {
-            let mut buf = play.lock().unwrap_or_else(|e| e.into_inner());
-            buf.extend(resample(&audio.0, audio.1, rate, channels));
-        }
-        // Wait for the loudspeaker to catch up, but keep an eye on Esc.
-        loop {
-            let left = play.lock().unwrap_or_else(|e| e.into_inner()).len();
-            if left == 0 {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Esc or a stop word between sentences; otherwise, the end of what there was to say.
+                if drain(&shared, &queue, &play) {
+                    continue;
+                }
+                let empty = play.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                // Between sentences of one answer (the next still being made, or still streaming in) bla is
+                // still speaking: the screen doesn't flicker to listening, and the microphone stays wary.
+                if s.speaking && empty && s.pending == 0 && !s.streaming {
+                    s.speaking = false;
+                    s.quiet_until = Instant::now() + AFTER_SPEAKING;
+                    s.mode = Mode::Listening;
+                    drop(s);
+                    log("say end");
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // Nothing more will come: what is already in the loudspeaker is said to the end, unless hushed.
+                while !play.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.hush || s.stop {
+                        break;
+                    }
+                    drop(s);
+                    std::thread::sleep(Duration::from_millis(30));
+                }
                 break;
             }
-            if drain(&shared, &queue, &play) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(30));
         }
-        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
-        s.speaking = false;
-        s.quiet_until = Instant::now() + AFTER_SPEAKING;
-        s.mode = Mode::Listening;
-        drop(s);
-        log("say end");
     }
     let _ = stream.pause();
 }
@@ -846,8 +1001,17 @@ fn speak(shared: Arc<Mutex<Shared>>, api: Api, voice: Option<String>, queue: Rec
 /// (Drama 3 when the computer has none), or Drama 3 with its first sentence as the reference.
 fn synthesize(shared: &Arc<Mutex<Shared>>, api: &Api, voice: Option<&str>, sentence: &str) -> Result<(Vec<f32>, u32), String> {
     let (engine, language, cached, reference) = {
-        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-        (s.engine, s.language.clone(), s.local_voice.clone(), s.reference.clone())
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        // One voice for the whole answer, settled on its first sentence: that sentence's language, else the question's,
+        // else the conversation's. Never changed halfway ("A few things stand out today." says no language, and the
+        // next sentence switched to another voice).
+        // The code notice is ours, in English whatever the answer's language: it settles nothing.
+        if s.reply_language.is_none() && sentence != CODE_NOTICE {
+            let settled = language_of(sentence).map(str::to_string).or_else(|| s.question_language.clone()).or_else(|| s.language.clone());
+            s.reply_language = Some(settled);
+        }
+        let language = s.reply_language.clone().flatten();
+        (s.engine, language, s.local_voice.clone(), s.reference.clone())
     };
     if engine == Engine::Local {
         let picked = match cached {
@@ -1020,11 +1184,15 @@ fn drain(shared: &Arc<Mutex<Shared>>, queue: &Receiver<String>, play: &Arc<Mutex
     }
     s.hush = false;
     s.speaking = false;
+    s.pending = 0;
+    // What was queued goes, a new answer's mark with it: the next answer finds its language again.
+    s.reply_language = None;
     s.quiet_until = Instant::now() + AFTER_SPEAKING;
     s.mode = Mode::Listening;
+    // Emptied under the lock that send counts and queues under.
+    while queue.try_recv().is_ok() {}
     drop(s);
     play.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    while queue.try_recv().is_ok() {}
     true
 }
 
@@ -1036,7 +1204,9 @@ fn output_stream(from: Arc<Mutex<VecDeque<f32>>>) -> Result<(cpal::Stream, u32, 
     let channels = config.channels() as usize;
     let format = config.sample_format();
     let config: cpal::StreamConfig = config.into();
-    let trouble = |e: cpal::Error| eprintln!("loudspeaker: {e}");
+    // Never printed: stderr lands on top of the drawn screen (in the input box), and what the audio system reports
+    // here — a buffer underrun as a sentence starts — is a blip it recovers from by itself.
+    let trouble = |e: cpal::Error| log(&format!("loudspeaker: {e}"));
     let next = move |n: usize| -> Vec<f32> {
         let mut buf = from.lock().unwrap_or_else(|e| e.into_inner());
         (0..n).map(|_| buf.pop_front().unwrap_or(0.0)).collect()
@@ -1340,6 +1510,93 @@ pub fn iso639_1(language: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+
+
+
+    #[test]
+    fn the_microphone_waits_while_a_request_runs_and_esc_drops_only_a_turn() {
+        let watch = Watch(Arc::new(Mutex::new(Shared::new(None, Engine::Local))));
+        assert_eq!(watch.status().mode, Mode::Listening);
+        watch.set_busy(true);
+        assert_eq!(watch.status().mode, Mode::Waiting, "no new question while one is being answered");
+        assert!(!watch.drop_turn(), "nothing being heard: Esc goes on to stop the request");
+        watch.0.lock().unwrap().mode = Mode::Hearing;
+        assert_eq!(watch.status().mode, Mode::Hearing, "a possible stop word is still shown as heard");
+        assert!(watch.drop_turn());
+        assert!(watch.0.lock().unwrap().discard);
+        watch.set_busy(false);
+        assert_eq!(watch.status().mode, Mode::Listening);
+    }
+
+    #[test]
+    fn one_answer_keeps_its_voice_across_tool_calls() {
+        // Rounds of one answer (a tool call between them) are one answer: only a new user turn opens another.
+        let shared = Arc::new(Mutex::new(Shared::new(None, Engine::Local)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut voice = Voice { shared: shared.clone(), sentences: Some(tx), cutter: Cutter::default(), threads: Vec::new() };
+        let marks = |rx: &std::sync::mpsc::Receiver<String>| rx.try_iter().filter(|s| s == NEW_ANSWER).count();
+        Watch(shared.clone()).set_busy(true);
+        voice.feed("Let me check that. ");
+        shared.lock().unwrap().streaming = false;
+        voice.feed("A few things stand out today. ");
+        assert_eq!(marks(&rx), 1);
+        Watch(shared.clone()).set_busy(false);
+        Watch(shared.clone()).set_busy(true);
+        voice.feed("Next answer. ");
+        assert_eq!(marks(&rx), 1);
+    }
+
+    #[test]
+    fn a_sentence_nobody_can_say_is_not_counted() {
+        // No loudspeaker: the speaker thread is gone, and the sentence it can't take leaves no count behind.
+        let shared = Arc::new(Mutex::new(Shared::new(None, Engine::Local)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        let mut voice = Voice { shared: shared.clone(), sentences: Some(tx), cutter: Cutter::default(), threads: Vec::new() };
+        voice.send("Hello.".into());
+        assert_eq!(shared.lock().unwrap().pending, 0);
+        assert!(!Watch(shared).speaking(), "Esc mutes rather than hushing nothing");
+        let watch = Watch(Arc::new(Mutex::new(Shared::new(None, Engine::Local))));
+        watch.0.lock().unwrap().pending = 1;
+        assert_eq!(watch.status().mode, Mode::Speaking, "the next sentence being made shows as speaking");
+        // A turn heard while a sentence plays puts the mode back to listening; Esc still hushes, so it shows speaking.
+        let watch = Watch(Arc::new(Mutex::new(Shared::new(None, Engine::Local))));
+        watch.0.lock().unwrap().speaking = true;
+        watch.0.lock().unwrap().mode = Mode::Listening;
+        assert_eq!(watch.status().mode, Mode::Speaking);
+        assert!(watch.speaking());
+        watch.set_busy(true);
+        watch.0.lock().unwrap().mode = Mode::Hearing;
+        assert!(watch.status().busy, "Esc stops the request: the status line says so");
+    }
+
+    #[test]
+    fn between_two_sentences_of_an_answer_bla_is_still_speaking() {
+        let watch = Watch(Arc::new(Mutex::new(Shared::new(None, Engine::Local))));
+        assert!(!watch.speaking());
+        watch.0.lock().unwrap().pending = 1;
+        assert!(watch.speaking(), "the next sentence is being made: Esc hushes, it doesn't mute");
+    }
+
+    #[test]
+    fn ctrl_t_mutes_and_drops_what_was_being_heard() {
+        let watch = Watch(Arc::new(Mutex::new(Shared::new(None, Engine::Local))));
+        watch.0.lock().unwrap().level = 0.7;
+        assert!(watch.toggle_mute());
+        let status = watch.status();
+        assert_eq!(status.mode, Mode::Muted);
+        assert_eq!(status.level, 0.0);
+        assert!(watch.0.lock().unwrap().discard);
+        watch.set_busy(true);
+        assert_eq!(watch.status().mode, Mode::Muted, "off beats waiting");
+        assert!(!watch.toggle_mute());
+        assert_eq!(watch.status().mode, Mode::Waiting);
+        watch.0.lock().unwrap().speaking = true;
+        watch.0.lock().unwrap().mode = Mode::Speaking;
+        assert!(!watch.drop_turn(), "Esc while speaking hushes, it doesn't drop a turn");
+    }
+
     use super::*;
 
     #[test]

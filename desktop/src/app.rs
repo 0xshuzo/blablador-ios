@@ -137,6 +137,12 @@ pub struct App {
     talk_reply: Option<Uuid>,
     talk_said: Vec<String>,
     talk_busy: bool,
+    /// The chat open when the turn being heard began.
+    talk_chat: Option<Option<Uuid>>,
+    /// Counts Talk sessions, so a late goodbye from an earlier one is told apart.
+    talk_session: u64,
+    /// The model ended the conversation (`end_voice`): talking stops once its goodbye has been said.
+    talk_ending: Option<Uuid>,
     /// The next reply is to a spoken question.
     spoken_next: bool,
 }
@@ -239,6 +245,9 @@ impl App {
             talk_reply: None,
             talk_said: Vec::new(),
             talk_busy: false,
+            talk_chat: None,
+            talk_session: 0,
+            talk_ending: None,
             spoken_next: false,
         };
         media::clear_decrypted();
@@ -720,10 +729,14 @@ impl App {
                         Err(error) => self.error = Some(error),
                     }
                 }
-                Event::Heard(result) => {
+                // Only for a conversation still going: one already ended has nothing left to end, and a late goodbye
+                // must not end the next.
+                Event::EndTalk(chat, session) if self.talk.is_some() && session == self.talk_session => self.talk_ending = Some(chat),
+                Event::EndTalk(..) => {}
+                Event::Heard(result, overlapped, busy, chat) => {
                     self.talk_busy = false;
                     match result {
-                        Ok(text) => self.heard(text),
+                        Ok(text) => self.heard(text, overlapped, busy, chat),
                         Err(error) => self.error = Some(error),
                     }
                 }
@@ -1006,6 +1019,7 @@ impl App {
             memory_locked,
             aside_questions: self.aside_questions.clone(),
             spoken: std::mem::take(&mut self.spoken_next),
+            talk: self.talk_session,
             reply: reply.clone(),
         };
         let reply_id = reply.id;
@@ -1198,12 +1212,16 @@ impl App {
         if !on {
             self.talk = None;
             self.talk_reply = None;
+            self.talk_ending = None;
+            self.talk_chat = None;
             self.stop_playing();
             return;
         }
         if self.talk.is_some() {
             return;
         }
+        self.talk_ending = None;
+        self.talk_session += 1;
         self.recorder = None;
         let context = self.events.context.clone();
         match audio::Talk::start(move || context.request_repaint()) {
@@ -1214,12 +1232,41 @@ impl App {
 
     /// A turn heard while talking: our own voice coming back is dropped, talking while Blablador speaks stops it,
     /// and anything else is asked in the open chat.
-    fn heard(&mut self, text: String) {
+    fn heard(&mut self, text: String, overlapped: bool, busy: bool, chat: Option<Uuid>) {
         if self.talk.is_none() || text.trim().is_empty() {
             return;
         }
+        // "Stop" in a short turn, or right after the tail of our own voice: be quiet and stop the answer.
+        // Only while something can be stopped: playing, a request running, or the room still ringing. Idle, a short
+        // question with "para" in it is a question.
+        let active = self.player.is_some() || busy || overlapped || chat.is_some_and(|id| self.running.contains_key(&id)) || self.talk.as_ref().is_some_and(|t| t.ringing());
+        let stop = active && (audio::is_stop(&audio::words(&text)) || (overlapped && audio::is_stop(&audio::words(&audio::echo_rest(&text, &self.talk_said)))));
+        if stop {
+            self.stop_playing();
+            // The request of the chat it was heard in, even if another is on screen now.
+            if let Some(id) = chat.filter(|id| self.running.contains_key(id)) {
+                self.stop(id);
+            }
+            // The stopped reply is not waited for, nor read aloud if its answer was already on the way.
+            self.talk_reply = None;
+            return;
+        }
+        // Heard while a request ran: only a stop counts, even if its answer has started playing since. And a turn
+        // heard in one chat is not asked in another the user has switched to meanwhile.
+        if busy || chat != self.current {
+            return;
+        }
+        // The tail of our own voice and the user answering it, heard as one turn: only the user's part is asked.
+        let text = if overlapped {
+            match audio::after_echo(&text, &self.talk_said) {
+                Some(rest) => rest,
+                None => return,
+            }
+        } else {
+            text
+        };
         let words = audio::words(&text);
-        if audio::is_echo(&words, &self.talk_said) {
+        if !overlapped && self.talk.as_ref().is_some_and(|t| t.echo_possible()) && audio::is_echo(&words, &self.talk_said) {
             return;
         }
         if self.current.is_some_and(|id| self.running.contains_key(&id)) {
@@ -1252,7 +1299,12 @@ impl App {
             }
         }
         if let Some(talk) = &self.talk {
-            while let Ok(turn) = talk.turns.try_recv() {
+            let working = self.current.is_some_and(|id| self.running.contains_key(&id));
+            talk.working(working);
+            while let Ok((turn, overlapped, during)) = talk.turns.try_recv() {
+                talk.waiting.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                // The chat a turn belongs to is the one open when it began, not when it ends or is picked up.
+                let chat = self.talk_chat.take().unwrap_or(self.current);
                 if self.talk_busy {
                     continue;
                 }
@@ -1261,11 +1313,25 @@ impl App {
                 let api = self.api();
                 let language = self.settings.speech_language.clone();
                 let events = self.events.clone();
+                // Judged while the turn was heard (by the microphone's thread) and now, not once Whisper is done
+                // and the request may have ended.
+                let busy = during || working;
                 self.runtime.spawn(async move {
                     let text = media::transcribe(&api, &wav, Some(&language)).await.map_err(|e| format!("Whisper: {e:#}"));
-                    events.send(Event::Heard(text));
+                    events.send(Event::Heard(text, overlapped, busy, chat));
                 });
             }
+            if talk.hearing() {
+                self.talk_chat.get_or_insert(self.current);
+            } else if talk.idle() {
+                // Heard, then dropped (playback began): the next turn is marked afresh.
+                self.talk_chat = None;
+            }
+        }
+        // The goodbye has been said (or there was none to say): the conversation ends.
+        // Keyed on the chat that said goodbye, not the one on screen: switching chats doesn't cut it short.
+        if self.talk_ending.is_some_and(|chat| self.player.is_none() && !self.running.contains_key(&chat)) {
+            self.set_talk(false);
         }
         if self.player.is_some() || self.recorder.is_some() || self.talk.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

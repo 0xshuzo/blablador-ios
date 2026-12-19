@@ -1082,7 +1082,19 @@ impl Screen {
         self.voice = Some(voice);
         let language = language.map(|l| format!(" in {l}")).unwrap_or_else(|| " in the language you speak first".into());
         let reader = if engine == crate::voice::Engine::Drama { "Drama 3 reads the answers" } else { "this computer's voice reads the answers (/voice drama for Drama 3)" };
-        Ok(format!("Talking{language}; {reader}. Esc or \"stop\" in any language stops the answer, /voice off ends it."))
+        Ok(format!("Talking{language}; {reader}. While an answer runs only \"stop\" is heard; Esc drops what you are saying, Ctrl-T mutes, /voice off ends it."))
+    }
+
+    /// Ends voice mode after the last answer has been said, as when the user said goodbye.
+    pub fn finish_voice(&mut self) -> bool {
+        self.with(|s| s.voice = None);
+        match self.voice.take() {
+            Some(v) => {
+                v.finish();
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn stop_voice(&mut self) -> bool {
@@ -1116,6 +1128,9 @@ impl Screen {
         // A steer that came too late for the answer it meant is the next message.
         let late = self.with(|s| {
             s.busy = false;
+            if let Some(v) = &s.voice {
+                v.set_busy(false);
+            }
             (!s.steering.is_empty()).then(|| s.steering.remove(0))
         });
         let line = match late {
@@ -1157,6 +1172,9 @@ impl Screen {
             }
             s.top = None;
             s.busy = true;
+            if let Some(v) = &s.voice {
+                v.set_busy(true);
+            }
             s.verb = next_verb(&mut s.last_verb);
             s.since = Instant::now();
         });
@@ -2135,16 +2153,36 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         let symbol = match status.mode {
             crate::voice::Mode::Speaking => "🔊",
             crate::voice::Mode::Transcribing => "✎",
+            crate::voice::Mode::Hearing => "●",
+            crate::voice::Mode::Waiting => "⏸",
+            crate::voice::Mode::Muted => "🔇",
             _ => "🎙",
         };
+        // Each state says what Esc and Ctrl-T do in it, and nothing else.
+        let hint = match status.mode {
+            crate::voice::Mode::Listening => "   Esc or Ctrl-T mutes · say you're done, or /voice off",
+            // While a request runs Esc stops it first (what is heard then is mostly the room): say so.
+            crate::voice::Mode::Hearing | crate::voice::Mode::Transcribing if status.busy => "   only \"stop\" is heard now · Esc stops the answer · Ctrl-T mutes",
+            crate::voice::Mode::Hearing | crate::voice::Mode::Transcribing => "   Esc drops what you said · Ctrl-T mutes",
+            crate::voice::Mode::Speaking | crate::voice::Mode::Muted if status.muted && status.busy => "   Esc stops the answer · Ctrl-T to talk",
+            crate::voice::Mode::Speaking if status.muted => "   Esc hushes it · Ctrl-T to talk",
+            crate::voice::Mode::Speaking if status.busy => "   only \"stop\" is heard now · Esc stops the answer · Ctrl-T mutes",
+            crate::voice::Mode::Speaking => "   Esc or \"stop\" hushes it · Ctrl-T mutes",
+            crate::voice::Mode::Waiting => "   only \"stop\" is heard now · Esc stops the answer · Ctrl-T mutes",
+            crate::voice::Mode::Muted => "   Ctrl-T to talk · /voice off",
+        };
         let meter: String = (0..12).map(|i| if status.level * 12.0 > i as f32 { '▇' } else { '▁' }).collect();
-        let colour = if status.mode == crate::voice::Mode::Speaking { ACCENT } else { Color::Green };
+        let colour = match status.mode {
+            crate::voice::Mode::Speaking => ACCENT,
+            crate::voice::Mode::Waiting | crate::voice::Mode::Muted => Color::DarkGray,
+            _ => Color::Green,
+        };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(format!("  {symbol}  "), Style::default().fg(colour)),
                 Span::styled(format!("{:<14}", status.mode.label()), Style::default().fg(colour).add_modifier(Modifier::BOLD)),
                 Span::styled(meter, Style::default().fg(colour)),
-                Span::styled("   Esc stops it (or drops what you are saying) · /voice off", dim),
+                Span::styled(hint, dim),
             ])),
             Rect { x: 0, y, width: area.width, height: 1 },
         );
@@ -3158,24 +3196,42 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             } else if s.selection.is_some() {
                 s.selection = None;
             } else if s.busy {
+                // A request first: while it runs the microphone hears only a stop, so a turn being heard then (often
+                // the room) is never what Esc means. hush drops that turn as well.
                 cancel.store(true, Ordering::Relaxed);
                 if let Some(v) = &s.voice {
                     v.hush();
                 }
                 s.toast("Stopping…");
+            } else if s.voice.as_ref().is_some_and(|v| v.drop_turn()) {
+                // A turn being heard first, as the status line says; drop_turn refuses while a sentence plays.
+                s.toast("Dropped what you said");
+            } else if s.voice.as_ref().is_some_and(|v| v.speaking()) {
+                if let Some(v) = &s.voice {
+                    v.hush();
+                }
             } else if s.viewing.is_some() && s.input.is_empty() {
                 // The other way out of an agent or a conversation you went into: straight back to this one.
                 s.viewing = None;
                 s.agent_row = 0;
                 s.top = None;
             } else if let Some(v) = &s.voice {
-                // Not thinking, so the only thing left to stop is the voice reading the last answer.
-                v.hush();
+                // Nothing running, nothing said or being heard: what is left is the listening itself.
+                if !v.status().mode.eq(&crate::voice::Mode::Muted) && v.toggle_mute() {
+                    s.toast("Microphone off · Ctrl-T to talk");
+                }
                 s.top = None;
             } else {
                 s.top = None;
             }
         }
+        KeyCode::Char('t') if ctrl => match &s.voice {
+            Some(v) => {
+                let muted = v.toggle_mute();
+                s.toast(if muted { "Microphone off · Ctrl-T to talk" } else { "Listening" });
+            }
+            None => s.toast("/voice turns on the microphone"),
+        },
         KeyCode::Enter if shift || alt => insert(s, "\n"),
         KeyCode::Char('j') if ctrl => insert(s, "\n"),
         // Enter on a picked agent opens it: the strip says what is running, and this is how you go and look.
@@ -3777,7 +3833,8 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
             // Cleared and drawn again in one synchronized update, so terminals that support it (Ghostty, kitty, WezTerm,
             // recent VTE) never show the empty screen in between.
             let full = s.repaint || repainted.elapsed() > REPAINT_EVERY;
-            let animating = s.busy || s.items.iter().any(|i| !i.done);
+            // Voice mode's meter and state change with the room, not with keys: it is drawn every tick while on.
+            let animating = s.busy || s.voice.is_some() || s.items.iter().any(|i| !i.done);
             // The logo blinks even while nothing else on the screen changes.
             let blink = blinking(tick);
             let drawing = !s.suspended && (full || s.dirty || blink != was_blinking || (animating && tick != last_tick));

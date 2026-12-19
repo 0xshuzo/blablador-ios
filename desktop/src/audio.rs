@@ -25,8 +25,6 @@ const MAX_SPEECH: Duration = Duration::from_secs(30);
 const PREROLL: Duration = Duration::from_millis(300);
 /// After we stop speaking the room still rings; what the microphone hears until then is dropped.
 pub const AFTER_SPEAKING: Duration = Duration::from_millis(1200);
-/// A turn whose words are at least this share words we just said is the loudspeaker, not a person.
-const ECHO_SHARE: f32 = 0.6;
 /// One frame of sound for the loudness test.
 const FRAME: usize = (WHISPER_RATE as usize) / 50;
 
@@ -310,7 +308,13 @@ pub struct Talk {
     quiet_until: Arc<Mutex<Instant>>,
     level: Arc<Mutex<f32>>,
     hearing: Arc<AtomicBool>,
-    pub turns: Receiver<Vec<f32>>,
+    /// A request is running: a turn that overlaps it at any point is only heard as a stop.
+    working: Arc<AtomicBool>,
+    /// Turns sent and not yet picked up.
+    pub waiting: Arc<std::sync::atomic::AtomicUsize>,
+    /// Each turn; whether it overlapped our own voice (the echo of its last words may open it); and whether a
+    /// request ran while it was heard.
+    pub turns: Receiver<(Vec<f32>, bool, bool)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -322,10 +326,13 @@ impl Talk {
         let quiet_until = Arc::new(Mutex::new(Instant::now()));
         let level = Arc::new(Mutex::new(0.0));
         let hearing = Arc::new(AtomicBool::new(false));
+        let working = Arc::new(AtomicBool::new(false));
+        let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (sink, turns) = channel();
         let (ready, opened) = channel::<Result<(), String>>();
         let thread = {
-            let (stop, muted, quiet_until, level, hearing) = (stop.clone(), muted.clone(), quiet_until.clone(), level.clone(), hearing.clone());
+            let (stop, muted, quiet_until, level, hearing, working) = (stop.clone(), muted.clone(), quiet_until.clone(), level.clone(), hearing.clone(), working.clone());
+            let waiting = waiting.clone();
             std::thread::Builder::new()
                 .name("blablador-talk".into())
                 .spawn(move || {
@@ -339,17 +346,42 @@ impl Talk {
                     };
                     let _ = ready.send(Ok(()));
                     let mut turns = Turns::default();
+                    // A turn heard while the room still rings with our voice: kept, and the echo cut off it later
+                    // (`after_echo`), or the user answering at once is lost with it.
+                    let mut overlapped = false;
+                    // Whether a request ran at some point while this turn was heard: one that ended during the
+                    // pause that closes the turn still counts.
+                    let mut during = false;
                     while !stop.load(Ordering::Relaxed) {
                         let samples = std::mem::take(&mut *lock(&heard));
-                        let ignoring = muted.load(Ordering::Relaxed) || Instant::now() < *lock(&quiet_until);
+                        let playing = muted.load(Ordering::Relaxed);
+                        let ringing = Instant::now() < *lock(&quiet_until);
+                        if (turns.started.is_some() || turns.level > 0.33) && ringing {
+                            overlapped = true;
+                        }
+                        let busy = working.load(Ordering::Relaxed);
+                        if busy && (turns.started.is_some() || turns.level > 0.33) {
+                            during = true;
+                        }
                         for turn in turns.feed(&samples) {
-                            if !ignoring && turn.len() as f32 / WHISPER_RATE as f32 >= MIN_SPEECH.as_secs_f32() {
-                                let _ = sink.send(turn);
+                            if !playing && turn.len() as f32 / WHISPER_RATE as f32 >= MIN_SPEECH.as_secs_f32() {
+                                // Counted before it is sent, so the app never sees it neither waiting nor heard.
+                                waiting.fetch_add(1, Ordering::Relaxed);
+                                let _ = sink.send((turn, std::mem::take(&mut overlapped), during || busy));
                                 wake();
                             }
+                            overlapped = false;
+                            during = false;
                         }
-                        if ignoring {
+                        if !busy && turns.started.is_none() {
+                            during = false;
+                        }
+                        if playing {
                             turns.reset();
+                            overlapped = true;
+                        } else if !ringing && turns.started.is_none() {
+                            // The room is quiet again and nobody is talking: the next turn is the user's alone.
+                            overlapped = false;
                         }
                         *lock(&level) = turns.level;
                         hearing.store(turns.started.is_some(), Ordering::Relaxed);
@@ -360,7 +392,7 @@ impl Talk {
                 .map_err(|e| format!("microphone: {e}"))?
         };
         opened.recv().unwrap_or_else(|_| Err("The microphone didn't open.".into()))?;
-        Ok(Talk { stop, muted, quiet_until, level, hearing, turns, thread: Some(thread) })
+        Ok(Talk { stop, muted, quiet_until, level, hearing, working, waiting, turns, thread: Some(thread) })
     }
 
     /// Blablador starts or stops speaking.
@@ -373,6 +405,27 @@ impl Talk {
 
     pub fn level(&self) -> f32 {
         *lock(&self.level)
+    }
+
+    /// Whether the room may still ring with our voice: until `ECHO_AFTER` past the quiet that follows it. Later, a
+    /// turn sharing our words is the user quoting us, as in bla.
+    pub fn echo_possible(&self) -> bool {
+        self.muted.load(Ordering::Relaxed) || Instant::now() < *lock(&self.quiet_until) + ECHO_AFTER
+    }
+
+    /// Nobody is talking and no turn waits to be picked up.
+    pub fn idle(&self) -> bool {
+        !self.hearing() && self.waiting.load(Ordering::Relaxed) == 0
+    }
+
+    /// Blablador speaks, or the room still rings with it (`AFTER_SPEAKING`): a stop word then stops something.
+    pub fn ringing(&self) -> bool {
+        self.muted.load(Ordering::Relaxed) || Instant::now() < *lock(&self.quiet_until)
+    }
+
+    /// A request starts or ends.
+    pub fn working(&self, on: bool) {
+        self.working.store(on, Ordering::Relaxed);
     }
 
     pub fn hearing(&self) -> bool {
@@ -466,34 +519,7 @@ pub const SPOKEN_PROMPT: &str = "The user is talking with you by voice and your 
 short, natural spoken sentences in the user's language, no Markdown, headings, lists, tables, emoji, code or links unless they ask; \
 write numbers, units and abbreviations the way they are spoken. Answer within a few sentences and offer the detail instead of giving it.";
 
-/// The lowercase words of a piece of text, for the echo test.
-pub fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1).map(|w| w.to_lowercase()).collect()
-}
-
-/// Whether what was heard is the loudspeaker: most of its words are words we just said.
-pub fn is_echo(heard: &[String], spoken: &[String]) -> bool {
-    if heard.is_empty() {
-        return true;
-    }
-    let known = heard.iter().filter(|w| said(w, spoken)).count();
-    known as f32 / heard.len() as f32 >= ECHO_SHARE
-}
-
-/// Whether we said this word, or one Whisper could have heard it as through the room (the same start:
-/// "equation"/"equations").
-fn said(word: &str, spoken: &[String]) -> bool {
-    let stem = |w: &str| w.chars().take(5).collect::<String>();
-    spoken.iter().any(|s| s == word || (word.chars().count() >= 4 && s.chars().count() >= 4 && stem(s) == stem(word)))
-}
-
-/// Whether a turn heard while the answer is read aloud is a person cutting in rather than the loudspeaker:
-/// three words we did not say that are also most of the turn. Whisper never writes the echo back word for
-/// word, so a few new words alone sent our own sentence back as the next question (bla's `voice::is_barge_in`).
-pub fn is_barge_in(heard: &[String], spoken: &[String]) -> bool {
-    let new = heard.iter().filter(|w| !said(w, spoken)).count();
-    new >= 3 && new as f32 >= heard.len() as f32 * 0.6
-}
+pub use blablador_models::voice::{after_echo, ECHO_AFTER, echo_rest, is_barge_in, is_echo, is_stop, words, END_TOOL, END_TOOL_DESCRIPTION};
 
 // ── what is said ─────────────────────────────────────────────────────────────
 
@@ -711,18 +737,5 @@ mod tests {
         let ended = turns.feed(&quiet);
         assert_eq!(ended.len(), 1);
         assert!(ended[0].len() >= WHISPER_RATE as usize);
-    }
-
-    #[test]
-    fn our_own_voice_is_an_echo() {
-        let said = words("The weather in Jülich is sunny today");
-        assert!(is_echo(&words("weather in Jülich is sunny"), &said));
-        assert!(!is_echo(&words("what about tomorrow in Berlin"), &said));
-        // Our sentence misheard through the room is neither a question nor someone cutting in.
-        let long: Vec<String> = words("the heat equation describes how temperature spreads through a rod over time and it smooths every sharp corner");
-        let echo = words("the heat equations describe how temperatures spread through the road over time and smooth every sharp corners");
-        assert!(is_echo(&echo, &long));
-        assert!(!is_barge_in(&echo, &long));
-        assert!(is_barge_in(&words("wait can you explain the boundary conditions please"), &long));
     }
 }

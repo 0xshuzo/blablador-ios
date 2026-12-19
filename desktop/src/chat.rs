@@ -84,7 +84,13 @@ pub enum Event {
     /// Whisper's text of what was dictated.
     Dictated(Result<String, String>),
     /// Whisper's text of a turn while talking (/talk).
-    Heard(Result<String, String>),
+    /// What Whisper wrote down; whether the turn overlapped our own voice; whether a request ran when it was heard
+    /// (then only a stop counts, even if that request is over by now).
+    /// What was heard, whether it overlapped our voice, whether a request ran meanwhile, and the chat it was heard in.
+    Heard(Result<String, String>, bool, bool, Option<Uuid>),
+    /// The model understood the user is done talking (`end_voice`): talking ends once the answer has been said.
+    /// The model ended the spoken conversation in this chat: once its goodbye has been said.
+    EndTalk(Uuid, u64),
     /// A Speech reply is ready: play it.
     PlayFile(String),
     Error(String),
@@ -129,6 +135,8 @@ pub struct Turn {
     pub aside_questions: Arc<Mutex<HashMap<Uuid, Vec<String>>>>,
     /// The user is talking (/talk): the answer is written to be heard.
     pub spoken: bool,
+    /// Which Talk session asked it: a goodbye ends that one, never one started after it.
+    pub talk: u64,
     pub reply: Message,
 }
 
@@ -300,6 +308,13 @@ async fn write_reply(turn: &mut Turn, reply: &mut Message, events: &Events) -> R
     let folder = turn.settings.workspace.clone().map(PathBuf::from).filter(|f| f.is_dir());
     if turn.settings.commands && folder.is_some() {
         tool_list.push(tools::run_command_tool());
+    }
+    if turn.spoken {
+        // Ending the conversation is said in the user's own words, so the model decides it (as in bla).
+        tool_list.push(json!({
+            "type": "function",
+            "function": {"name": crate::audio::END_TOOL, "description": crate::audio::END_TOOL_DESCRIPTION, "parameters": {"type": "object", "properties": {}}}
+        }));
     }
 
     let mut round = 0;
@@ -515,6 +530,13 @@ async fn execute(turn: &mut Turn, tool: &str, arguments: &Value, folder: Option<
             events.send(Event::MemoriesChanged);
             Ok(removed.map_or(format!("There is no memory number {number}."), |m| format!("Forgot: {}", m.text)))
         }
+        name if name == crate::audio::END_TOOL => {
+            // Only a spoken answer can end talking, and only in its own chat.
+            if turn.spoken {
+                events.send(Event::EndTalk(turn.chat, turn.talk));
+            }
+            Ok("Talking ends when this answer has been said. Say a one-line goodbye, nothing more.".to_string())
+        }
         "search_chats" => Ok(tools::search_chats(arguments["query"].as_str().unwrap_or(""), &turn.other_chats)),
         "run_command" => {
             let (Some(folder), true) = (folder, turn.settings.commands) else {
@@ -663,6 +685,7 @@ mod tests {
             memory_locked: false,
             aside_questions: Default::default(),
             spoken: false,
+            talk: 0,
             reply: Message::new(Role::Assistant, ""),
         }
     }

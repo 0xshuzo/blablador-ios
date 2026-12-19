@@ -127,9 +127,21 @@ as it streams. Use `/voice drama` for Drama 3 or `/voice local` for the system v
 to start in Portuguese, for example. Otherwise bla learns the language from the first turn and can switch
 after a longer utterance in another language. `/voice off` ends the conversation mode.
 
-The meter above the input shows when bla is listening, transcribing or speaking. Press Esc or say a short
-stop phrase to interrupt. During playback and a short interval afterwards, bla ignores other speech to
-avoid answering its own echo. Wait for listening to resume before asking the next question.
+The line above the input shows what the microphone is doing and what Esc does right now:
+
+| State | What is heard | Esc |
+| --- | --- | --- |
+| 🎙 listening | your next question | mutes the microphone (Ctrl-T turns it back on) |
+| ● hearing you / ✎ writing it down | the turn you are saying | drops that turn, nothing else; while a request runs, stops the request (and drops the turn) |
+| ⏸ waiting (a request runs) | only a short stop phrase | stops the request |
+| 🔊 speaking | only a short stop phrase (nothing while muted) | hushes the reply; while a request runs, stops the request too |
+| 🔇 muted | nothing | as without voice |
+
+Ctrl-T turns the microphone off and on at any moment without ending voice mode. While a request runs or bla
+speaks, speech counts only as a possible stop, so bla neither answers its own echo nor queues what the room says
+as another question. You can answer as soon as it stops: the echo of its last words is cut off your turn. To end voice mode, tell bla you are done
+talking, in your own words and language: the model understands it and closes the microphone after its goodbye.
+The voice reads each answer in the answer's own language, whatever language Whisper guessed for your question.
 
 The first `/voice` makes your terminal ask for the microphone, and the permission belongs to the terminal
 program, not to bla. On Linux, building needs the ALSA headers (`sudo apt-get install libasound2-dev`).
