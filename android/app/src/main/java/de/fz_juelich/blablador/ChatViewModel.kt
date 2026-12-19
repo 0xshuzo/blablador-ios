@@ -16,6 +16,7 @@ import de.fz_juelich.blablador.data.ReasoningReplay
 import de.fz_juelich.blablador.data.ReplyEnd
 import de.fz_juelich.blablador.data.RoleAlternation
 import de.fz_juelich.blablador.data.TextToolCalls
+import de.fz_juelich.blablador.data.ToolChoice
 import de.fz_juelich.blablador.data.KnownAddresses
 import de.fz_juelich.blablador.data.CongestionTracker
 import de.fz_juelich.blablador.data.Latency
@@ -231,7 +232,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun chatContaining(messageId: String) = conversations.firstOrNull { c -> c.messages.any { it.id == messageId } }
 
-    fun canRerun(tool: String) = tool !in setOf("update_plan", "remember", "forget", "use_skill", "suggest_skill", "generate_image", "edit_image",
+    fun canRerun(tool: String) = tool !in setOf("update_plan", "remember", "forget", "use_skill", "suggest_skill", "enable_tools", "generate_image", "edit_image",
         "generate_speech", "create_event", "update_event", "delete_event", "create_reminder", "schedule_task", "write_file", "edit_file")
     /** Above this many characters older messages are replaced by a summary. */
     private val compactionThreshold = Compaction.THRESHOLD
@@ -1118,12 +1119,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val useDevice = deviceToolsEnabled || "device" in mentioned
         val useImages = imageToolsEnabled || "image" in mentioned
         val useSpeech = (voices.toolsEnabled || "speech" in mentioned) && !voiceConversation
+        // Core tools always; documents, scheduling and skill drafting once the model turns them on with enable_tools.
+        val groups = ToolChoice.active(conversation.toolGroups, usePython, task != null)
+        val offered = ToolChoice.offered(conversation.toolGroups, usePython, task != null)
 
         val now = Date()
         var system = systemPrompt
         system += "\n\nToday is ${DateFormat.getDateInstance(DateFormat.FULL).format(now)}, local time ${DateFormat.getTimeInstance(DateFormat.SHORT).format(now)}."
         if (useWeb) system += WebSearch.SYSTEM_PROMPT
-        system += " " + DocumentTools.SYSTEM_PROMPT
+        if (ToolChoice.documents in groups) system += " " + DocumentTools.SYSTEM_PROMPT
         if (usePython) system += " " + PythonRunner.SYSTEM_PROMPT + " " + DocumentTools.PYTHON_PROMPT
         if (useImages) {
             system += " You can create images with generate_image and modify the latest image in the chat with edit_image. Never describe an image as created unless the tool succeeded."
@@ -1133,10 +1137,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (useDevice) system += " " + DeviceTools.SYSTEM_PROMPT
         system += " " + PlanTools.SYSTEM_PROMPT
-        system += " Use schedule_task when the user wants something done later or regularly."
+        if (ToolChoice.schedule in groups) system += " " + ToolChoice.schedule.prompt
         system += " Google Docs, Sheets and Slides links shared by link can be read with read_page."
         skills.systemPrompt?.let { system += "\n\n" + it }
-        system += "\n\n" + SkillLibrary.SYSTEM_PROMPT + (if (conversation.isEphemeral) "" else " Use search_chats when the user refers to an earlier conversation.")
+        if (ToolChoice.skills in groups) system += "\n\n" + SkillLibrary.SYSTEM_PROMPT
+        if (!conversation.isEphemeral) system += "\n\nUse search_chats when the user refers to an earlier conversation."
         if (conversation.isEphemeral) {
             system += "\n\nThis chat disappears: it is not saved, not searchable later and writes nothing to memory. " +
                 "You have no remember, forget or search_chats tools and no memories of the user here, so don't offer to remember anything. " +
@@ -1165,13 +1170,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             // Links the user pastes (Google Docs among them) can be read even with web search off.
             add(Tools.readPage)
             if (usePython) add(Tools.runPython)
-            add(DocumentTools.tool)
+            addAll(groupTools(groups))
             if (useImages) { add(Tools.generateImage); add(Tools.editImage) }
             if (useSpeech) add(Tools.generateSpeech)
             if (memory.enabled && !conversation.isEphemeral) { add(Tools.remember); add(Tools.forget) }
             // A disappearing chat can't quote other chats, so it doesn't search them.
             if (!conversation.isEphemeral) add(Tools.searchChats)
-            add(Tools.suggestSkill); add(PlanTools.tool); add(ScheduledTask.tool)
+            add(PlanTools.tool)
+            if (offered.isNotEmpty()) add(ToolChoice.tool(offered))
             if (useDevice) addAll(DeviceTools.definitions)
             if (skills.skills.isNotEmpty()) add(Tools.useSkill)
             if (goal != null) add(GoalTools.tool)
@@ -1556,6 +1562,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 var traced = TraceCall(tool = call.name, arguments = call.arguments)
                 updateMessage(replyId) { m -> m.copy(trace = m.trace?.let { it.copy(calls = it.calls + traced) }) }
                 val (output, state) = execute(call.name, arguments, replyId, chatId, mcpTools, outsideContent, known)
+                // Groups the model just turned on are sent from the next request of this turn on.
+                if (call.name == ToolChoice.NAME && state == StepState.done) {
+                    val sent = tools.mapNotNull { (it["function"] as? JsonObject)?.get("name")?.let(::jsonString) }.toSet()
+                    val on = conversations.firstOrNull { it.id == chatId }?.toolGroups.orEmpty()
+                    tools = tools + permissions.filter(groupTools(ToolChoice.all.filter { it.name in on && it.name in ToolChoice.offeredIn(tools) })).filter { (it["function"] as? JsonObject)?.get("name")?.let(::jsonString) !in sent }
+                }
                 known.result(call.name, call.arguments, output)
                 traced = traced.copy(result = output.take(4_000), seconds = (System.currentTimeMillis() - started) / 1000.0, state = state)
                 updateMessage(replyId) { m -> m.copy(trace = m.trace?.let { t -> t.copy(calls = t.calls.map { if (it.id == traced.id) traced else it }) }) }
@@ -1585,6 +1597,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Definitions of the tools in [groups]. */
+    private fun groupTools(groups: List<ToolChoice.Group>) = buildList {
+        if (ToolChoice.documents in groups) add(DocumentTools.tool)
+        if (ToolChoice.schedule in groups) add(ScheduledTask.tool)
+        if (ToolChoice.skills in groups) add(Tools.suggestSkill)
+    }
+
     /** Runs one tool call after checking its permission, and returns what goes back to the model. */
     private suspend fun execute(name: String, arguments: JsonObject?, replyId: String, chatId: String, mcpTools: List<McpTool>, outsideContent: BooleanArray, known: KnownAddresses): Pair<String, StepState> {
         val query = jsonString(arguments?.get("query")).orEmpty()
@@ -1609,6 +1628,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         return when {
+            name == ToolChoice.NAME -> {
+                val chat = conversations.firstOrNull { it.id == chatId }
+                val allowed = ToolChoice.offered(chat?.toolGroups.orEmpty(), pythonEnabled, false)
+                val (on, result) = ToolChoice.enable(chat?.toolGroups.orEmpty(), ToolChoice.requested(arguments), allowed)
+                if (on != chat?.toolGroups) { updateChat(chatId) { it.copy(toolGroups = on) }; persist() }
+                result to (if (result.startsWith("No such")) StepState.failed else StepState.done)
+            }
             name == "goal_status" -> {
                 val done = jsonString(arguments?.get("status")) == "done"
                 val summary = jsonString(arguments?.get("summary"))?.trim()?.takeIf { it.isNotEmpty() }
