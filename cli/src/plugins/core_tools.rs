@@ -419,12 +419,81 @@ pub fn apply_edits(text: &str, edits: &[Change]) -> Result<(String, Vec<String>)
     Ok((out, notes))
 }
 
+/// Lines of context around each change in an edit's diff, and the most diff lines shown.
+const DIFF_CONTEXT: usize = 3;
+const DIFF_LINES: usize = 120;
+
+/// A compact unified diff of `before` and `after`, with `DIFF_CONTEXT` lines around each change.
+pub fn diff(before: &str, after: &str) -> String {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (am, bm) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    // Each line: ' ', '-' or '+', with its line numbers in before and after.
+    let mut ops: Vec<(char, usize, usize)> = (0..head).map(|i| (' ', i, i)).collect();
+    if am.len() * bm.len() <= 4_000_000 {
+        // Longest common subsequence of the changed middle, so separate changes show separately.
+        let (n, m) = (am.len(), bm.len());
+        let mut len = vec![0u32; (n + 1) * (m + 1)];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                len[i * (m + 1) + j] = if am[i] == bm[j] { len[(i + 1) * (m + 1) + j + 1] + 1 } else { len[(i + 1) * (m + 1) + j].max(len[i * (m + 1) + j + 1]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n || j < m {
+            if i < n && j < m && am[i] == bm[j] {
+                ops.push((' ', head + i, head + j));
+                i += 1;
+                j += 1;
+            } else if i < n && (j == m || len[(i + 1) * (m + 1) + j] >= len[i * (m + 1) + j + 1]) {
+                ops.push(('-', head + i, head + j));
+                i += 1;
+            } else {
+                ops.push(('+', head + i, head + j));
+                j += 1;
+            }
+        }
+    } else {
+        ops.extend((0..am.len()).map(|i| ('-', head + i, head)));
+        ops.extend((0..bm.len()).map(|j| ('+', head + am.len(), head + j)));
+    }
+    ops.extend((0..tail).map(|k| (' ', a.len() - tail + k, b.len() - tail + k)));
+    // Hunks: runs of changes, joined when their context would touch.
+    let changed: Vec<usize> = ops.iter().enumerate().filter(|(_, o)| o.0 != ' ').map(|(i, _)| i).collect();
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for &i in &changed {
+        let (from, to) = (i.saturating_sub(DIFF_CONTEXT), (i + DIFF_CONTEXT + 1).min(ops.len()));
+        match hunks.last_mut() {
+            Some(h) if from <= h.1 => h.1 = to,
+            _ => hunks.push((from, to)),
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (from, to) in hunks {
+        let part = &ops[from..to];
+        let olds = part.iter().filter(|o| o.0 != '+').count();
+        let news = part.iter().filter(|o| o.0 != '-').count();
+        out.push(format!("@@ -{},{olds} +{},{news} @@", part[0].1 + 1, part[0].2 + 1));
+        for &(k, i, j) in part {
+            out.push(format!("{k}{}", if k == '+' { b[j] } else { a[i] }));
+        }
+    }
+    if out.len() > DIFF_LINES {
+        let more = out.len() - DIFF_LINES;
+        out.truncate(DIFF_LINES);
+        out.push(format!("[{more} more diff lines; read the file to see the rest.]"));
+    }
+    out.join("\n")
+}
+
 impl Tool for Edit {
     fn name(&self) -> &str {
         "edit"
     }
     fn description(&self) -> &str {
-        "Change a file you have read by replacing exact text. old_text should match the file exactly and occur once (a near miss in quotes, dashes or whitespace is still found if it fits one place only) (or set replace_all to change every occurrence, e.g. to rename). Several changes to one file go in edits, applied in order."
+        "Change a file you have read by replacing exact text; the result shows the diff. old_text should match the file exactly and occur once (a near miss in quotes, dashes or whitespace is still found if it fits one place only) (or set replace_all to change every occurrence, e.g. to rename). Several changes to one file go in edits, applied in order."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -491,6 +560,10 @@ impl Tool for Edit {
         let mut said = format!("Edited {given}: {} change{}, {}{delta} lines.", edits.len(), if edits.len() == 1 { "" } else { "s" }, if delta >= 0 { "+" } else { "" });
         for note in notes {
             said.push_str(&format!("\n{note}"));
+        }
+        let shown = diff(&text, &changed);
+        if !shown.is_empty() {
+            said.push_str(&format!("\n{shown}"));
         }
         ToolOutput::ok(said)
     }
@@ -884,6 +957,23 @@ mod tests {
         // Already applied.
         let e = one("let total = sum(items);\n", "let total = count(items);", "let total = sum(items);").unwrap_err();
         assert!(e.contains("already in the file"), "{e}");
+    }
+
+    #[test]
+    fn an_edit_shows_its_diff() {
+        let before = (1..=20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n") + "\n";
+        let after = before.replace("line 5\n", "line five\n").replace("line 15\n", "");
+        let d = diff(&before, &after);
+        assert_eq!(d, "@@ -2,7 +2,7 @@\n line 2\n line 3\n line 4\n-line 5\n+line five\n line 6\n line 7\n line 8\n@@ -12,7 +12,6 @@\n line 12\n line 13\n line 14\n-line 15\n line 16\n line 17\n line 18");
+        let dir = temp();
+        std::fs::write(dir.join("f.txt"), &before).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let tools = CoreTools::new().tools();
+        tools[0].run(&json!({"path": "f.txt"}), &ctx);
+        let out = tools[2].run(&json!({"path": "f.txt", "old_text": "line 5\n", "new_text": "line five\n"}), &ctx);
+        assert!(out.content.contains("-line 5\n+line five"), "{}", out.content);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
