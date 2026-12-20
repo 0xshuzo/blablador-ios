@@ -31,7 +31,6 @@ enum AgentPrompt {
 /// Coding-agent tools confined to a workspace folder: list, read, search, write, edit and run commands.
 enum AgentTools {
     static let maxRounds = 40
-    private static let maxOutput = 30_000
 
     static let names: Set<String> = ["list_files", "read_file", "search_files", "write_file", "edit_file", "run_command"]
 
@@ -249,7 +248,7 @@ enum AgentTools {
         guard !pattern.isEmpty else { throw ToolError(message: "Empty pattern.") }
         var arguments = ["-rnIE", "--color=never"]
         arguments += skipped.map { "--exclude-dir=\($0)" }
-        arguments += ["-e", pattern, relative(url, to: root)]
+        arguments += ["-e", pattern, isInside(url, root) ? relative(url, to: root) : url.path]
         let result = try execute("/usr/bin/grep", arguments, in: root, timeout: 60)
         if result.status == 1 { return "No matches." }
         let lines = result.output.split(separator: "\n", omittingEmptySubsequences: true)
@@ -320,7 +319,7 @@ enum AgentTools {
     static func diff(_ old: String, _ new: String) -> String {
         let removed = old.components(separatedBy: "\n").map { "- " + $0 }
         let added = new.components(separatedBy: "\n").map { "+ " + $0 }
-        return truncated((removed + added).joined(separator: "\n"), limit: 6_000)
+        return truncated((removed + added).joined(separator: "\n"), limit: 6_000, head: 3_000)
     }
 
     // MARK: - Shell
@@ -330,7 +329,7 @@ enum AgentTools {
 #if os(macOS)
         let seconds = TimeInterval(min(max(timeout, 1), 600))
         let result = try await Task.detached { try execute("/bin/zsh", ["-lc", command], in: root, timeout: seconds) }.value
-        var output = result.output.isEmpty ? "(no output)" : truncated(result.output)
+        var output = result.output.isEmpty ? "(no output)" : truncatedSaving(result.output)
         if result.timedOut { output += "\n(stopped after \(Int(seconds)) seconds)" }
         return output + "\nExit code: \(result.status)"
 #else
@@ -404,9 +403,30 @@ enum AgentTools {
         return files
     }
 
-    private static func truncated(_ text: String, limit: Int = maxOutput) -> String {
+    /// Where full command output too long to return is saved, for read_file and search_files.
+    static let outputFolder = FileManager.default.temporaryDirectory.appendingPathComponent("agent-output", isDirectory: true)
+
+    /// Keeps the head and tail of long command output and saves all of it to a file named in the result.
+    static func truncatedSaving(_ text: String, limit: Int = outputLimit) -> String {
         guard text.count > limit else { return text }
-        let half = limit / 2
-        return String(text.prefix(half)) + "\n… (\(text.count - limit) characters cut) …\n" + String(text.suffix(half))
+        let file = outputFolder.appendingPathComponent("output-\(UUID().uuidString.prefix(8)).txt")
+        let saved = (try? FileManager.default.createDirectory(at: outputFolder, withIntermediateDirectories: true)) != nil
+            && (try? text.write(to: file, atomically: true, encoding: .utf8)) != nil
+        let note = saved ? "\n(Full output, \(text.count) characters, saved to \(file.standardizedFileURL.resolvingSymlinksInPath().path): read_file or search_files it for the cut part.)" : ""
+        return truncated(text, limit: limit, head: min(outputHead, limit / 3)) + note
+    }
+
+    /// Long tool output keeps its start, where the first errors are, and its end, where the result is.
+    /// Same limits and note as Android's ToolOutput.
+    static let outputLimit = 20_000
+    static let outputHead = 6_000
+
+    static func truncated(_ text: String, limit: Int = outputLimit, head: Int = outputHead) -> String {
+        guard text.count > limit else { return text }
+        let tail = limit - head
+        let omitted = text.count - head - tail
+        let middle = text.dropFirst(head).dropLast(tail)
+        let lines = middle.filter { $0 == "\n" }.count
+        return String(text.prefix(head)) + "\n[… \(omitted) characters (\(lines) lines) left out …]\n" + String(text.suffix(tail))
     }
 }
