@@ -148,6 +148,7 @@ enum Kind {
     Tool,
     Output,
     Notice,
+    Audit,
     /// Something another session said. Folded, like thinking: what matters at a glance is that one arrived
     /// and who from, and the words themselves are one keypress away.
     Message,
@@ -395,6 +396,7 @@ struct Choice {
 /// Where things were drawn, for the mouse.
 #[derive(Default)]
 struct Hits {
+    jobs: Vec<(Rect, usize)>,
     transcript: Rect,
     bar: Option<Rect>,
     jump: Option<Rect>,
@@ -1801,7 +1803,8 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             rows.extend(w.finish());
             let text = item.text.trim();
             if item.open {
-                rows.extend(wrapped(text, width, ("  ", dim), ("  ", dim), dim.add_modifier(Modifier::ITALIC)));
+                let body = if item.title.is_empty() { dim.add_modifier(Modifier::ITALIC) } else { Style::default() };
+                rows.extend(wrapped(text, width, ("  ", dim), ("  ", dim), body));
             } else if !item.done {
                 let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
                 let tail = lines[lines.len().saturating_sub(2)..].join("\n");
@@ -1855,6 +1858,7 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
                 }
             }
         }
+        Kind::Audit => rows.extend(wrapped(&item.text, width, ("  ", dim), ("  ", dim), Style::default())),
         Kind::Notice => rows.extend(wrapped(&item.text, width, ("  ", dim), ("  ", dim), dim)),
         Kind::Error => {
             rows.extend(wrapped(&item.text, width, ("✗ ", Style::default().fg(Color::Red)), ("  ", Style::default()), Style::default().fg(Color::Red)))
@@ -2414,6 +2418,9 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             // How long and how much, right-aligned, the way a job listing reads.
             let spent = format!("{} · {} tok", spell_short(agent.seconds), crate::util::short(agent.tokens));
             let place = Rect { x: 2, y, width: area.width.saturating_sub(2), height: 1 };
+            if let Some(id) = agent.job {
+                hits.jobs.push((place, id));
+            }
             frame.render_widget(Paragraph::new(line), place);
             let at = area.width.saturating_sub(spent.width() as u16 + 2);
             if at > 24 {
@@ -3764,6 +3771,14 @@ fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
                 answer(s, a);
                 return;
             }
+            if let Some(&(_, id)) = s.hits.jobs.iter().find(|(r, _)| inside(*r, x, y)) {
+                if s.busy || s.question.is_some() {
+                    s.toast("Open /jobs when this turn finishes.");
+                } else {
+                    let _ = lines.send(Some(format!("/jobs job:{id}")));
+                }
+                return;
+            }
             if let Some((url, number)) = pr_click(s, x, y) {
                 s.toast(format!("Opening PR#{number} in your browser."));
                 // In the background: launching the browser must not hold up drawing.
@@ -3849,6 +3864,10 @@ fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
                     let row = (y.saturating_sub(s.hits.transcript.y)) as usize;
                     if let Some(&(item, _)) = s.hits.rows.get(row) {
                         if s.items[item].foldable() {
+                            // Keep the beginning of a long reply visible when expanding at the live tail.
+                            if !s.items[item].open && s.top.is_none() && s.items[item].kind == Kind::Thinking {
+                                s.top = Some(s.hits.rows[row].1);
+                            }
                             s.items[item].open = !s.items[item].open;
                             s.items[item].cache = None;
                         }
@@ -3903,7 +3922,7 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
                 for feed in crate::audit::new_events(&mut audit_seen, opened) {
                     // Steps as notices; a model's answer folded like thinking, titled with the model and the job.
                     let item = match feed {
-                        crate::audit::Feed::Line(line) => Item::new(Kind::Notice, clean(&line)),
+                        crate::audit::Feed::Line(line) => Item::new(Kind::Audit, clean(&line)),
                         crate::audit::Feed::Output { title, text } => {
                             let mut item = Item::new(Kind::Thinking, clean(&text));
                             item.title = title;
@@ -4413,6 +4432,37 @@ mod tests {
         }
         // A description that happens to open with a name is still prose, not a placeholder.
         assert!(!takes_an_argument("Blablador's other models as tools"));
+    }
+
+    #[test]
+    fn expanding_a_live_audit_reply_keeps_its_start_in_view() {
+        let (tx, _) = channel();
+        let mut s = State::empty();
+        s.items = vec![Item::new(Kind::Thinking, "detail\n".repeat(100))];
+        s.hits.transcript = Rect::new(0, 0, 80, 1);
+        s.hits.rows.push((0, 50));
+        s.hits.top = 50;
+        s.hits.total = 51;
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+            mouse(&mut s, MouseEvent { kind, column: 3, row: 0, modifiers: KeyModifiers::NONE }, &tx);
+        }
+        assert!(s.items[0].open);
+        assert_eq!(s.top, Some(50));
+    }
+
+    #[test]
+    fn click_opens_the_rendered_job_without_submitting_input() {
+        let (tx, rx) = channel();
+        let mut s = State::empty();
+        s.set_input("draft");
+        s.hits.jobs.push((Rect::new(2, 30, 120, 1), 7));
+        let click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 8, row: 30, modifiers: KeyModifiers::NONE };
+        mouse(&mut s, click, &tx);
+        assert_eq!(rx.try_recv().unwrap().as_deref(), Some("/jobs job:7"));
+        assert_eq!(s.input.iter().collect::<String>(), "draft");
+        s.busy = true;
+        mouse(&mut s, click, &tx);
+        assert!(rx.try_recv().is_err());
     }
 
     /// The strip under the box takes the arrows only when nothing is typed. Browsing history and moving the

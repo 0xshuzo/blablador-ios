@@ -55,7 +55,10 @@ impl Plugin for Processes {
                 Some(ctx.provider.models().map(|served| CommandResult::Output(crate::audit::roster_now(&served))))
             }
             "audit" if args.split_whitespace().any(|a| a == "--help" || a == "-h") => {
-                Some(Ok(CommandResult::Output(crate::audit::USAGE.replace("bla audit", "/audit"))))
+                Some(Ok(CommandResult::Output(format!("{}\n/audit --publish ID   Ask the agent to file issues and open fix PRs or MRs.", crate::audit::USAGE.replace("bla audit", "/audit")))))
+            }
+            "audit" if args.split_whitespace().next() == Some("--publish") => {
+                Some(crate::audit::publish_prompt(args.trim_start()["--publish".len()..].trim()).map(CommandResult::Prompt))
             }
             "audit" => Some((|| {
                 // One at a time. This chat's own is a job: /jobs shows it and k stops it.
