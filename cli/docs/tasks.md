@@ -136,7 +136,8 @@ sits out the rest of the audit, and `--resume` tries it again.
 semgrep, gitleaks and osv-scanner are used for leads when installed (`--no-scanners` skips them). Reports, state
 and each model job's transcript are in `~/.bla/work/audit/<id>/` (audits from before are in `~/.bla/audits/` and still
 found); the Work tab of `/jobs` lists them. In a chat, `/audit` starts one as a job: its steps appear in the chat as
-they happen, each model's answer as a folded block (click to show). `/jobs` shows it under Teams and audits, and `k`
+they happen. Click a model heading to read its answer. Click the running audit below the input box
+to inspect the job, or with the input empty select the audit with the arrow keys and press Enter. `/jobs` shows it under Teams and audits, and `k`
 there stops it after the jobs in flight, saving what is done. `/audit` in a folder with a stopped audit asks whether
 to resume it or start again. Language models miss things and invent things, so check each finding before acting on
 it.
