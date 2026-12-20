@@ -2732,11 +2732,22 @@ impl eframe::App for App {
         // opened behind another, or before the system made it active, waited for a click.
         if ctx.cumulative_pass_nr() == 0 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            crate::storage::check_key();
             if std::env::var_os("BLABLADOR_INPUT_PROBE").is_none() {
                 self.update_check.check(&self.runtime, ctx);
             }
         }
         self.update_check.banner(ui);
+        if let Some(problem) = crate::storage::save_problem() {
+            egui::Panel::top("unsaved").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {problem}"));
+                    if ui.button("Retry").clicked() {
+                        crate::storage::retry_key();
+                    }
+                });
+            });
+        }
         self.handle_events();
         self.follow_sound(ctx);
         // A mode belongs to the chat it was chosen in; another chat starts in Text.

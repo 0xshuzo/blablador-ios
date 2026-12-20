@@ -1,17 +1,21 @@
 //! Where files live and how they are kept: everything the app saves is encrypted with AES-GCM, with the key
 //! in the system keyring (Windows Credential Manager, Secret Service on Linux, Keychain on macOS).
 //! Without a keyring (a headless Linux box, say) the key is kept in a file only the user can read.
+//!
+//! The seal is [blablador-vault](../../shared/vault/src/lib.rs), which `bla` and the memories the app and `bla`
+//! share use too: one implementation, so a file sealed by one is opened by the other.
 
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
-use base64::Engine;
-use rand::RngCore;
+use blablador_vault::{any_sealed, Aes256Gcm, Secret, Store};
 use serde::{de::DeserializeOwned, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const SERVICE: &str = "de.fz-juelich.blablador";
-const MAGIC: &[u8] = b"BLA1";
+pub use blablador_vault::write_private;
+
+/// The keyring account of the key everything the app saves is sealed with.
+const STORAGE: &str = "storageKey";
+/// The keyring account of the API key.
+const API: &str = "apiKey";
 
 pub fn data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("BLABLADOR_DATA_DIR") {
@@ -28,182 +32,94 @@ pub fn path(name: &str) -> PathBuf {
     data_dir().join(name)
 }
 
-fn keyring_entry(name: &str) -> Option<keyring::Entry> {
-    // BLABLADOR_NO_KEYRING keeps secrets in files, for tests and machines whose keyring misbehaves.
-    if std::env::var_os("BLABLADOR_NO_KEYRING").is_some() {
-        return None;
-    }
-    keyring::Entry::new(SERVICE, name).ok()
-}
-
 /// A secret file next to the data, for systems without a keyring.
 fn secret_file(name: &str) -> PathBuf {
     data_dir().join(format!(".{name}"))
 }
 
-/// Creates the file owner-only when it is made, so a secret is never readable by others, even briefly.
-pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut f = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    f.write_all(contents)
+fn store() -> Store {
+    Store::new(STORAGE, secret_file(STORAGE))
 }
 
-fn read_secret(name: &str) -> Option<String> {
-    if let Some(value) = keyring_entry(name).and_then(|entry| entry.get_password().ok()) {
-        return Some(value);
-    }
-    std::fs::read_to_string(secret_file(name)).ok().map(|s| s.trim().to_string())
-}
-
-fn write_secret(name: &str, value: &str) {
-    let stored = keyring_entry(name).map(|entry| entry.set_password(value).is_ok()).unwrap_or(false);
-    // Read back: some keyrings accept the write and forget it.
-    if stored && keyring_entry(name).and_then(|entry| entry.get_password().ok()).as_deref() == Some(value) {
-        let _ = std::fs::remove_file(secret_file(name));
-    } else {
-        let _ = write_private(&secret_file(name), value.as_bytes());
-    }
-}
-
-fn delete_secret(name: &str) {
-    if let Some(entry) = keyring_entry(name) {
-        let _ = entry.delete_credential();
-    }
-    let _ = std::fs::remove_file(secret_file(name));
-}
-
-/// The API key: BLABLADOR_API_KEY when set, otherwise the one saved in Settings.
-pub fn api_key() -> String {
-    std::env::var("BLABLADOR_API_KEY").ok().filter(|k| !k.is_empty()).or_else(|| read_secret("apiKey")).unwrap_or_default()
-}
-
-pub fn set_api_key(key: &str) {
-    if key.trim().is_empty() {
-        delete_secret("apiKey");
-    } else {
-        write_secret("apiKey", key.trim());
-    }
-}
-
-/// What reading a secret gave: a value, nothing saved, or the store could not be read.
-enum Secret {
-    Found(String),
-    Missing,
-    Error,
-}
-
-fn read_secret_status(name: &str) -> Secret {
-    if let Some(entry) = keyring_entry(name) {
-        match entry.get_password() {
-            Ok(value) => return Secret::Found(value),
-            Err(keyring::Error::NoEntry) => {}
-            Err(_) => {
-                // Fall back to the file, if there is one; without it this is an error, not "no key".
-                return match std::fs::read_to_string(secret_file(name)) {
-                    Ok(value) => Secret::Found(value.trim().to_string()),
-                    Err(_) => Secret::Error,
-                };
-            }
-        }
-    }
-    match std::fs::read_to_string(secret_file(name)) {
-        Ok(value) => Secret::Found(value.trim().to_string()),
-        Err(_) => Secret::Missing,
-    }
-}
-
-/// Whether anything in the data folder was encrypted with the storage key (`BLA1`). A new key must never be
-/// made while that is so: the saved chats would become unreadable and overwritten.
-fn has_encrypted_files() -> bool {
-    fn scan(dir: &Path) -> bool {
-        let Ok(entries) = std::fs::read_dir(dir) else { return false };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if scan(&path) { return true; }
-                continue;
-            }
-            if let Ok(data) = std::fs::read(&path) {
-                if data.starts_with(MAGIC) { return true; }
-            }
-        }
-        false
-    }
-    scan(&data_dir())
-}
-
-fn resolve_key(existing: &Secret, files_exist: bool, make: impl FnOnce() -> Vec<u8>) -> Option<Vec<u8>> {
-    let engine = base64::engine::general_purpose::STANDARD;
-    match existing {
-        Secret::Found(value) => engine.decode(value).ok().filter(|k| k.len() == 32),
-        Secret::Error => None,
-        Secret::Missing if files_exist => None,
-        Secret::Missing => Some(make()),
-    }
-}
-
+/// The cipher, made once. Only a working key is remembered: an error or a missing key must not stick for the
+/// life of the process.
 fn cipher() -> Option<&'static Aes256Gcm> {
-    // Only a working key is remembered: an error or missing key must not stick for the life of the process.
     static CIPHER: OnceLock<Aes256Gcm> = OnceLock::new();
     if let Some(cipher) = CIPHER.get() {
         return Some(cipher);
     }
-    let engine = base64::engine::general_purpose::STANDARD;
-    let key = resolve_key(&read_secret_status("storageKey"), has_encrypted_files(), || {
-        let mut key = vec![0u8; 32];
-        rand::thread_rng().fill_bytes(&mut key);
-        write_secret("storageKey", &engine.encode(&key));
-        key
-    })?;
-    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+    let cipher = store().cipher(any_sealed(&data_dir()))?;
     let _ = CIPHER.set(cipher);
     CIPHER.get()
 }
 
-pub fn encrypt(plain: &[u8]) -> Vec<u8> {
-    let Some(cipher) = cipher() else { return Vec::new() };
-    let mut nonce = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce);
-    let sealed = cipher.encrypt(Nonce::from_slice(&nonce), plain).expect("encryption");
-    [MAGIC, &nonce, &sealed].concat()
+fn encrypt(plain: &[u8]) -> Vec<u8> {
+    cipher().and_then(|cipher| blablador_vault::seal_with(cipher, plain)).unwrap_or_default()
 }
 
-pub fn decrypt(data: &[u8]) -> Option<Vec<u8>> {
-    let cipher = cipher()?;
-    let rest = data.strip_prefix(MAGIC)?;
-    if rest.len() < 12 {
-        return None;
-    }
-    cipher.decrypt(Nonce::from_slice(&rest[..12]), &rest[12..]).ok()
+fn decrypt(data: &[u8]) -> Option<Vec<u8>> {
+    cipher().and_then(|cipher| blablador_vault::unseal_with(cipher, data))
 }
 
-/// Writes atomically, so a crash never leaves half a file.
+/// Writes a file encrypted, in one step: a crash leaves the old file or the new one.
 pub fn write(path: &Path, plain: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let sealed = encrypt(plain);
-    // No key (a keyring error, or files already encrypted under a key that is gone): leave what is saved alone.
+    // No key (a keyring error, or files already encrypted under a key that is gone): leave what is saved alone,
+    // and say so in the window, since nothing new is being kept.
     if sealed.is_empty() {
+        UNSAVED.store(true, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     let temporary = path.with_extension("tmp");
     if write_private(&temporary, &sealed).is_ok() {
         let _ = std::fs::rename(&temporary, path);
     }
+}
+
+/// Set when something could not be saved because there is no key to seal it with.
+static UNSAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Checks at start that there is a key to save with, so the warning shows before anything is lost, not after.
+pub fn check_key() {
+    if cipher().is_none() {
+        UNSAVED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Why nothing is being saved, while that is so: the warning the window shows, in words saying what to do.
+pub fn save_problem() -> Option<String> {
+    if !UNSAVED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let store = store();
+    let keyring = blablador_vault::Store::keyring_name();
+    let file = store.file().display().to_string();
+    use blablador_vault::Why;
+    Some(match store.why_no_key(any_sealed(&data_dir())) {
+        Some(Why::KeyringRefused) => format!(
+            "Nothing is being saved: {keyring} didn't let Blablador read its encryption key. Unlock it (or click Allow when it asks), then press Retry."
+        ),
+        Some(Why::EntryNotAKey) => format!(
+            "Nothing is being saved: the \"storageKey\" entry for Blablador in {keyring} doesn't hold a key this app can use. If an older Blablador wrote it, update that app; it is left untouched so nothing it encrypted is lost."
+        ),
+        Some(Why::FileNotAKey) => format!(
+            "Nothing is being saved: the key file {file} is damaged. Put back a copy of it if you have one, then press Retry. It is left untouched so nothing is lost."
+        ),
+        Some(Why::KeyGone) => format!(
+            "Nothing is being saved: your chats here are encrypted, but their key is missing from {keyring} and from {file}. Restore the key and press Retry, or move the folder {} away to start fresh.",
+            data_dir().display()
+        ),
+        None => "Nothing was saved a moment ago because the encryption key couldn't be read. Press Retry.".to_string(),
+    })
+}
+
+/// Looks for the key again after the user fixed it.
+pub fn retry_key() {
+    UNSAVED.store(false, std::sync::atomic::Ordering::Relaxed);
+    check_key();
 }
 
 pub fn read(path: &Path) -> Option<Vec<u8>> {
@@ -218,6 +134,24 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) {
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&read(path)?).ok()
+}
+
+/// The API key: BLABLADOR_API_KEY when set, otherwise the one saved in Settings.
+pub fn api_key() -> String {
+    std::env::var("BLABLADOR_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+        .or_else(|| Secret::new(API, secret_file(API)).read())
+        .unwrap_or_default()
+}
+
+pub fn set_api_key(key: &str) {
+    let secret = Secret::new(API, secret_file(API));
+    if key.trim().is_empty() {
+        secret.delete();
+    } else {
+        let _ = secret.write(key.trim());
+    }
 }
 
 /// Tests that change BLABLADOR_DATA_DIR hold this so they don't run over each other.
@@ -241,14 +175,21 @@ mod tests {
     }
 
     #[test]
-    fn a_keyring_error_or_saved_files_never_make_a_new_key() {
-        use super::{resolve_key, Secret};
-        use base64::Engine;
-        let saved = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
-        assert!(resolve_key(&Secret::Found(saved), false, || panic!("made a key")).is_some());
-        assert!(resolve_key(&Secret::Error, false, || panic!("made a key")).is_none());
-        assert!(resolve_key(&Secret::Missing, true, || panic!("made a key")).is_none());
-        assert_eq!(resolve_key(&Secret::Missing, false, || vec![1u8; 32]), Some(vec![1u8; 32]));
+    fn a_save_without_a_key_is_reported() {
+        let _guard = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::UNSAVED.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(super::save_problem().is_none());
+        // A key file that is not a key: nothing can be sealed, and nothing is written.
+        let dir = std::env::temp_dir().join(format!("blablador-nokey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".storageKey"), "not a key").unwrap();
+        let store = blablador_vault::Store::new("storageKey", dir.join(".storageKey")).no_keyring();
+        assert!(store.cipher(false).is_none());
+        super::UNSAVED.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(super::save_problem().unwrap().starts_with("Nothing is being saved"));
+        super::UNSAVED.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
