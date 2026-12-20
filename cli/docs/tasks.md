@@ -122,7 +122,8 @@ the models wrote from the code (shared causes fixed once, in an order that break
 starting one while another bla's audit runs says so and does not start, and that audit is neither shown nor stopped
 from here.
 
-When a terminal audit confirms findings, it checks the audited folder for Git remotes.
+When a terminal audit confirms findings, it checks for Git remotes at the audited repository root.
+Audit the root to publish. A subfolder cannot inherit a parent repository’s destination.
 Use `/audit --publish ID` in terminal chat with the ID shown at completion. This starts a separate
 agent turn with normal tool permissions. The agent checks the existing repository and access,
 looks for duplicate issues, and works on tested fixes and linked pull or merge requests using
