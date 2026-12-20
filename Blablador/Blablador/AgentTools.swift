@@ -54,6 +54,28 @@ enum AgentTools {
         """
     }
 
+    /// For the open-weight families Blablador serves, which tend to describe a tool call instead of making it.
+    /// Same wording and table as Android's AgentPrompt.TOOL_USE.
+    static let toolUse = "When a tool can do part of the task, call it in this reply: describing a call is not making one. " +
+        "Act instead of asking when the request is clear, and check the result before you answer."
+
+    /// Extra guidance per model family, after `toolUse`; first match on the model name wins.
+    static let familyNotes: [(family: String, note: String)] = [
+        ("gpt-oss", "Keep working until the task is done before you write the final answer."),
+        ("qwen", "Make tool calls only through the tool interface, never as text in your reply."),
+        ("deepseek", ""),
+        ("glm", ""),
+        ("kimi", ""),
+        ("minimax", "")
+    ]
+
+    /// Guidance for the model's family, or nil for other models.
+    static func familyGuidance(model: String) -> String? {
+        let id = model.lowercased()
+        guard let extra = familyNotes.first(where: { id.contains($0.family) })?.note else { return nil }
+        return [toolUse, extra].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
     static let definitions: [[String: Any]] = [
         function("list_files", "List files and folders in a directory of the workspace (folders end with /).", [
             "path": ["type": "string", "description": "Directory relative to the workspace; \".\" for the root."],

@@ -41,3 +41,13 @@ final class AgentPromptTests: XCTestCase {
         XCTAssertTrue(AgentPrompt.base.contains("Never end with a promise"))
     }
 }
+
+final class FamilyGuidanceTests: XCTestCase {
+    func testGuidanceOnlyForOpenWeightFamilies() {
+        XCTAssertEqual(AgentTools.familyGuidance(model: "Qwen3-Coder-30B"), AgentTools.toolUse + " Make tool calls only through the tool interface, never as text in your reply.")
+        XCTAssertEqual(AgentTools.familyGuidance(model: "GLM-4.6"), AgentTools.toolUse)
+        XCTAssertNotNil(AgentTools.familyGuidance(model: "deepseek-ai/DeepSeek-V3"))
+        XCTAssertNotNil(AgentTools.familyGuidance(model: "openai/gpt-oss-120b"))
+        XCTAssertNil(AgentTools.familyGuidance(model: "some-other-model"))
+    }
+}
