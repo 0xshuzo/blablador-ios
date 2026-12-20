@@ -95,6 +95,7 @@ platform integrations and alternate names for CLI features.
   to identify your binary. The Rust help lists `sessions` and `plugins`.
 - **Shell.** `bla telegram` sets up a bot and `bla audit` runs an audit.
   In a terminal chat `/swarm` asks the main agent to run the task as a team and `/audit` starts a background job.
+  In terminal chat, `/audit --publish ID` asks the agent to file confirmed issues and open fix PRs or MRs on the existing host.
 - **Telegram.** The [bot](../cli/src/telegram.rs) handles `/new`, `/speak`, `/whoami`, `/start` and `/help` itself.
 - **Xbox.** [Chat::send](../xbox/src/chat.rs) sends text directly. There is no slash parser.
 

@@ -122,6 +122,13 @@ the models wrote from the code (shared causes fixed once, in an order that break
 starting one while another bla's audit runs says so and does not start, and that audit is neither shown nor stopped
 from here.
 
+When a terminal audit confirms findings, it checks the audited folder for Git remotes.
+Use `/audit --publish ID` in terminal chat with the ID shown at completion. This starts a separate
+agent turn with normal tool permissions. The agent checks the existing repository and access,
+looks for duplicate issues, and works on tested fixes and linked pull or merge requests using
+the host's authenticated tools. It should ask before public disclosure or choosing between
+ambiguous destinations. Without a remote the report stays local.
+
 A model that refuses over its rate limit is not dropped from the audit: it runs one job at a time until it answers
 again, a short wait is sat out, and with a long one its jobs go to the next model. A model that fails in other ways
 sits out the rest of the audit, and `--resume` tries it again.
