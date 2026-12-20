@@ -402,6 +402,7 @@ struct BlabladorAPI {
                     var carried = Self.reasoningRejected ? Self.withoutReasoning(messages) : messages
                     var body: [String: Any] = ["model": model, "messages": carried, "stream": true]
                     if !tools.isEmpty { body["tools"] = tools }
+                    if let sampling = Self.sampling(for: model, thinking: effort != .off) { body.merge(sampling.fields) { $1 } }
                     let candidates = effort.map { ReasoningEffort.candidates(for: model, $0) } ?? [[:]]
                     // Ask for token counts at the end of the stream; a server that rejects the option gets every
                     // candidate again without it, and is remembered so later replies don't ask.
@@ -476,6 +477,43 @@ struct BlabladorAPI {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    /// Sampling a model's makers recommend, sent when a request sets none. The same table as Rust
+    /// `blablador_models::recommended_sampling` in shared/src/lib.rs and Android's `Sampling`; keep them equal.
+    /// `thinking` is false only when the effort is `off`, which some families sample differently. Nil for a family whose
+    /// makers publish no recommendation (or only benchmark settings), such as GLM and MiniMax, and for aliases that
+    /// don't name the family: the server's defaults decide. Sources, from each model card:
+    /// - Qwen3: huggingface.co/Qwen/Qwen3-32B "Best Practices": thinking 0.6/0.95, non-thinking 0.7/0.8.
+    /// - Qwen4: huggingface.co/Qwen/Qwen4-35B-A3B: thinking 1.0/0.95, non-thinking 0.7/0.8.
+    /// - DeepSeek V4 and V4.1: huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash and DeepSeek-V4-Flash-0731: temperature
+    ///   1.0, top_p 0.95 for agentic use.
+    /// - gpt-oss: github.com/openai/gpt-oss "Recommended Sampling Parameters": 1.0/1.0.
+    /// - Kimi K2: huggingface.co/moonshotai/Kimi-K2-Instruct: temperature 0.6, no top_p.
+    struct Sampling: Equatable {
+        var temperature: Double
+        var topP: Double?
+
+        var fields: [String: Any] {
+            var fields: [String: Any] = ["temperature": temperature]
+            if let topP { fields["top_p"] = topP }
+            return fields
+        }
+    }
+
+    static func sampling(for model: String, thinking: Bool = true) -> Sampling? {
+        let id = model.lowercased()
+        // "qwen3" alone, not "qwen3.6" or "qwen35": a later generation the Qwen3 card does not cover.
+        func family(_ name: String) -> Bool {
+            id.range(of: NSRegularExpression.escapedPattern(for: name) + "(?![.0-9])", options: .regularExpression) != nil
+        }
+        guard RemoteModel(id: model).isChatCapable else { return nil }
+        if family("qwen4") { return thinking ? Sampling(temperature: 1.0, topP: 0.95) : Sampling(temperature: 0.7, topP: 0.8) }
+        if family("qwen3") { return thinking ? Sampling(temperature: 0.6, topP: 0.95) : Sampling(temperature: 0.7, topP: 0.8) }
+        if id.contains("deepseek-v4") || id.contains("deepseek-v41") { return Sampling(temperature: 1.0, topP: 0.95) }
+        if id.contains("gpt-oss") { return Sampling(temperature: 1.0, topP: 1.0) }
+        if id.contains("kimi-k2") { return Sampling(temperature: 0.6) }
+        return nil
     }
 
     /// The fields reasoning goes back in: vLLM and DeepSeek read `reasoning_content`, others `reasoning`.
