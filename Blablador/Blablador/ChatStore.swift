@@ -1065,7 +1065,7 @@ final class ChatStore: ObservableObject {
                             updateAside(aside.id) { $0.answer = shown; $0.status = nil }
                         case let .toolCalls(found):
                             calls = found
-                        case .usage, .reasoning:
+                        case .usage, .reasoning, .finished:
                             break
                         }
                     }
@@ -1928,6 +1928,9 @@ final class ChatStore: ObservableObject {
         var checkedAnswer = ""
         var checkedPrefix = ""
         var nudges = 0
+        // Replies cut off at the length limit, and empty replies, get a note and another round, a few times.
+        var cutOff = 0
+        var emptyNudged = false
 
         while true {
             let hasPlan = message(replyID)?.plan.isEmpty == false
@@ -1952,6 +1955,7 @@ final class ChatStore: ObservableObject {
             var text = ""
             var reasoning = ""
             var calls: [BlabladorAPI.ToolCall] = []
+            var finishReason = ""
             // The screen is updated at most about 12 times a second: every update redraws the reply, and
             // models send many small pieces, so updating on each one gets slower as the reply grows.
             var shown = Date.distantPast
@@ -1996,6 +2000,8 @@ final class ChatStore: ObservableObject {
                     case let .toolCalls(toolCalls):
                         arrived()
                         calls = toolCalls
+                    case let .finished(reason):
+                        finishReason = reason
                     case let .usage(prompt, completion):
                         usageTokens += completion
                         updateMessage(replyID) {
@@ -2022,6 +2028,25 @@ final class ChatStore: ObservableObject {
             }
 
             let answer = Self.stripToolMarkup(Self.splitThinking(text).answer).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !isFinalRound, !checking, finishReason == "length", cutOff < Self.maxCutOffRetries {
+                // Cut off: a half-written tool call must not run. Keep what was written and ask for the rest.
+                cutOff += 1
+                messages.append(["role": "assistant", "content": text.isEmpty ? NSNull() : text])
+                messages.append(["role": "user", "content": Self.cutOffNote])
+                if !calls.isEmpty { updateMessage(replyID) { $0.content = prefix } }
+                continue
+            }
+            if finishReason == "length", !calls.isEmpty {
+                // Out of retries, or in the final or checking round: a cut-off call still never runs.
+                calls = []
+                updateMessage(replyID) { $0.content = prefix }
+            }
+            if !isFinalRound, !checking, calls.isEmpty, answer.isEmpty, !Self.containsToolMarkup(text), !emptyNudged {
+                // An empty reply: ask once to go on.
+                emptyNudged = true
+                messages.append(["role": "user", "content": Self.emptyReplyNote])
+                continue
+            }
             if checking, isFinalRound || calls.isEmpty {
                 // The check's verdict: keep the answer, or show the corrected one in its place.
                 let passed = SelfCheck.passed(answer) || (calls.isEmpty && Self.containsToolMarkup(text))
@@ -2093,6 +2118,11 @@ final class ChatStore: ObservableObject {
             updateMessage(replyID) { $0.status = checking ? "Checking the result…" : PotatoVerbs.random }
         }
     }
+
+    /// Same wording and limits as Android's ReplyEnd.
+    static let maxCutOffRetries = 2
+    static let cutOffNote = "Your reply was cut off because it was too long, and any tool call in it was not run. Continue exactly where you stopped. If you were writing a tool call, send it again with shorter arguments or split the work into smaller steps."
+    static let emptyReplyNote = "Your reply was empty. Answer the user now, or call a tool if you need one."
 
     /// Tools whose call can be repeated from the trace without changing anything.
     static func canRerun(_ tool: String) -> Bool {
