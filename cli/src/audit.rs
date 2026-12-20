@@ -1437,7 +1437,7 @@ fn ask(
 // Count names only. Remote URLs may contain credentials, even on a private host.
 fn remote_count(target: &Path) -> Option<usize> {
     // Never inherit a dotfiles or enclosing repository from an ancestor.
-    if !target.join(".git").exists() || target.canonicalize().ok()? == util::home() {
+    if !target.join(".git").exists() || target.canonicalize().ok()? == util::home().canonicalize().ok()? {
         return None;
     }
     let output = Command::new("git").arg("remote").current_dir(target)
