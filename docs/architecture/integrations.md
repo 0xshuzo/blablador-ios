@@ -91,8 +91,10 @@ The outer HTTP response does not always contain a finished chat message.
   or event streams, session IDs and `server__tool` names. So does [desktop](../../desktop/src/mcp.rs). The Mac
   and desktop can also start a local command over stdio and reinitialize it after exit. Desktop asks once per
   server, for the session or always. The Mac app, desktop and CLI Safari presets launch `/usr/bin/safaridriver --mcp`. The
-  executable can exist without supporting that option. Keep each server's approval setting and treat results
-  as outside content.
+  executable can exist without supporting that option. Safari's automation banner names the MCP client from
+  the `initialize` request: the apps send `Blablador`, and [safari-mcp.py](../../scripts/safari-mcp.py) is a
+  small proxy that rewrites that name for agents such as Claude Code. Keep each server's approval setting
+  and treat results as outside content.
 - [DeviceTools](../../Blablador/Blablador/DeviceTools.swift) uses system accounts through EventKit. Calendar
   reads and writes have different permissions. Check recurrence scope, free-time estimates, attendee display
   and reminders. EventKit cannot send invitations. Android uses

@@ -142,7 +142,7 @@ impl Server {
         let server = Server { name: config.name.clone(), link, next_id: Mutex::new(1) };
         server.request(
             "initialize",
-            json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "bla", "version": env!("CARGO_PKG_VERSION")}}),
+            json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "Blablador", "version": env!("CARGO_PKG_VERSION")}}),
         )?;
         server.notify("notifications/initialized");
         Ok(server)
