@@ -32,6 +32,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// Answers a `/btw` question in a thread while a reply is being written: takes the question, returns where the answer comes from.
+pub type AsideAsk = Arc<dyn Fn(String) -> std::sync::mpsc::Receiver<Result<String, String>> + Send + Sync>;
+
 /// What the status says while the model works, as in the apps.
 const VERBS: &[&str] = &[
     "Potatoing",
@@ -599,6 +602,10 @@ struct State {
     repaint: bool,
     /// Commands that run at once instead of waiting in the queue (`/yolo`).
     now: Option<crate::plugin::Immediate>,
+    /// Answers `/btw` while an answer is being written, instead of queueing it behind that answer.
+    aside: Option<AsideAsk>,
+    /// Questions asked aside while an answer was being written, waiting for their answers.
+    aside_pending: Vec<(String, std::sync::mpsc::Receiver<Result<String, String>>)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -645,6 +652,8 @@ impl State {
             selected_button: 0,
             commands: Vec::new(),
             now: None,
+            aside: None,
+            aside_pending: Vec::new(),
             suggestion: 0,
             picker: None,
             sessions: None,
@@ -850,6 +859,8 @@ impl Screen {
             selected_button: 0,
             commands: Vec::new(),
             now: None,
+            aside: None,
+            aside_pending: Vec::new(),
             suggestion: 0,
             picker: None,
             sessions: None,
@@ -982,6 +993,11 @@ impl Screen {
     /// The commands that run at once, also while an answer is being written.
     pub fn set_immediate(&self, now: crate::plugin::Immediate) {
         self.state.lock().unwrap().now = Some(now);
+    }
+
+    /// How `/btw` is answered while an answer is being written, without queueing behind it.
+    pub fn set_aside(&self, ask: AsideAsk) {
+        self.state.lock().unwrap().aside = Some(ask);
     }
 
     /// This session's totals so far, from the ledger: at the start, and when another conversation is taken up. Counting
@@ -2980,6 +2996,34 @@ fn scroll(s: &mut State, by: isize) {
     s.top = if top >= max_top { None } else { Some(top) };
 }
 
+/// Shows answers to `/btw` asked while an answer was being written, once they come back. They go before the reply
+/// still being written, so they do not cut it in two.
+fn poll_asides(s: &mut State) {
+    let mut done = Vec::new();
+    s.aside_pending.retain_mut(|(question, rx)| match rx.try_recv() {
+        Ok(result) => {
+            done.push((question.clone(), result));
+            false
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => true,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            done.push((question.clone(), Err("The answer never came back.".into())));
+            false
+        }
+    });
+    for (question, result) in done {
+        let item = match result {
+            Ok(answer) => Item::new(Kind::Answer, format!("*Asked aside:* {question}\n\n{answer}")),
+            Err(why) => Item::new(Kind::Error, format!("Asked aside: {question}\n{why}")),
+        };
+        match s.items.iter().rposition(|i| !i.done) {
+            Some(at) => s.items.insert(at, item),
+            None => s.items.push(item),
+        }
+        s.changed();
+    }
+}
+
 /// While an answer is being written, a command that only changes a setting runs at once instead of waiting in the
 /// queue behind that answer: `/yolo`, typed because the model keeps asking, takes effect before its next question.
 /// (While a question is on the screen the keys answer it, so there is none to answer here.) Whether it ran.
@@ -3400,6 +3444,11 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
         KeyCode::Enter | KeyCode::Tab if !suggestions.is_empty() => {
             let picked = &s.commands[suggestions[s.suggestion.min(suggestions.len() - 1)]];
             let (name, help) = (picked.0.clone(), picked.1.clone());
+            // /btw needs a question after it: picking it puts it in the box to type one, never sends it bare.
+            if name == "btw" {
+                s.set_input("/btw ");
+                return;
+            }
             // Picking a command that takes nothing runs it. Filling the box and waiting for a second Enter is
             // a step that asks nothing: there is no argument left to type.
             let complete = s.input_text() == format!("/{name}") || (k.code == KeyCode::Enter && !takes_an_argument(&help));
@@ -3476,6 +3525,19 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 return;
             }
             if s.busy {
+                // /btw is answered beside the answer being written, not queued behind it.
+                if let Some(question) = crate::plugins::aside::question(&text) {
+                    s.top = None;
+                    if question.is_empty() {
+                        s.toast("/btw WHAT YOU WANT TO KNOW asks something aside");
+                    } else if let Some(ask) = s.aside.clone() {
+                        s.aside_pending.push((question.clone(), ask(question)));
+                        s.changed();
+                    } else {
+                        s.toast("Asking aside is not available here.");
+                    }
+                    return;
+                }
                 s.queued.push(text.clone());
             }
             s.top = None;
@@ -3937,6 +3999,7 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
                     s.changed();
                 }
             }
+            poll_asides(&mut s);
             if s.toast.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(3)) {
                 s.toast = None;
                 s.dirty = true;
@@ -4411,6 +4474,45 @@ mod tests {
         s.set_input("and then the tests");
         key(&mut s, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &cancel);
         assert_eq!(s.queued, ["and then the tests"]);
+    }
+
+    /// /btw asked while an answer is being written is answered beside it, not queued behind it.
+    #[test]
+    fn btw_during_an_answer_is_answered_at_once() {
+        let (tx, rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let mut s = State::empty();
+        s.busy = true;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        s.aside = Some(Arc::new(move |question: String| {
+            seen.lock().unwrap().push(question.clone());
+            let (reply, answers) = channel();
+            let _ = reply.send(Ok(format!("answer to {question}")));
+            answers
+        }));
+        s.set_input("/btw which branch?");
+        s.hide_suggestions = true;
+        key(&mut s, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &cancel);
+        assert_eq!(*asked.lock().unwrap(), ["which branch?"]);
+        assert!(s.queued.is_empty(), "not queued behind the answer");
+        assert!(rx.try_recv().is_err(), "not sent to the chat loop either");
+        assert!(s.items.is_empty(), "the answer is shown once it arrives");
+        poll_asides(&mut s);
+        assert_eq!(s.items.len(), 1);
+        assert!(s.items[0].text.contains("answer to which branch?"), "{}", s.items[0].text);
+        // A bare /btw asks for the question instead of queueing.
+        s.set_input("/btw");
+        key(&mut s, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &cancel);
+        assert!(s.queued.is_empty());
+        assert!(s.aside_pending.is_empty());
+        // Picking /btw from the suggestions fills the box to type a question; it never sends it bare.
+        s.commands = vec![("btw".into(), "ask something on the side; it is not kept in the conversation".into())];
+        s.set_input("/btw");
+        key(&mut s, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &cancel);
+        assert_eq!(s.input_text(), "/btw ");
+        assert!(s.queued.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     /// Picking a command that takes nothing should run it. The help line says which: an argument shows its

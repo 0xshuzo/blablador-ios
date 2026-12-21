@@ -15,7 +15,7 @@
 //! No tools. An aside that can run commands is not an aside, it is a turn — and a turn belongs in the
 //! conversation, where it can be seen and undone.
 
-use crate::llm::Message;
+use crate::llm::{Message, Provider};
 use crate::plugin::{CommandResult, CommandSpec, Ctx, Plugin};
 
 /// How much of the conversation an aside is given, as a share of the model's window. The answer and the
@@ -25,6 +25,31 @@ const SHARE: u64 = 2;
 const SYSTEM: &str = "You are answering a question the user asked on the side, while working on something else. The conversation so far is \
 for context: answer the question from it, briefly and directly, and do not carry on with the work or offer to. Your answer is shown once \
 and is not kept, so say the thing itself rather than referring to what you will do next.";
+
+/// The question in a line typed as `/btw <question>`; `Some("")` for a bare `/btw`, None when it is not the command.
+pub fn question(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    if lower == "/btw" {
+        return Some(String::new());
+    }
+    if lower.starts_with("/btw ") || lower.starts_with("/btw\n") {
+        return Some(trimmed["/btw".len()..].trim().to_string());
+    }
+    None
+}
+
+/// Answers a question from the conversation so far: no tools, and neither the question nor the answer is kept.
+pub fn answer(provider: &dyn Provider, model: &str, messages: &[Message], question: &str) -> Result<String, String> {
+    let window = crate::context::resolve(model, provider.context_length(model));
+    let text = crate::plugins::compaction::transcript_within(messages, window / SHARE, crate::tokens::ratio(model));
+    let asked = format!("The conversation so far:\n\n{text}\n\nThe question, asked on the side: {question}");
+    match provider.complete(model, SYSTEM, &asked) {
+        Ok(answer) if answer.trim().is_empty() => Err("The answer came back empty.".into()),
+        Ok(answer) => Ok(answer.trim().to_string()),
+        Err(e) => Err(e),
+    }
+}
 
 pub struct Aside;
 
@@ -48,13 +73,19 @@ impl Plugin for Aside {
         }
         // Read, never written. `messages` is the session's own list, and the whole point is that what happens
         // here leaves no trace in it.
-        let window = crate::context::resolve(ctx.model, ctx.provider.context_length(ctx.model));
-        let text = crate::plugins::compaction::transcript_within(messages, window / SHARE, crate::tokens::ratio(ctx.model));
-        let asked = format!("The conversation so far:\n\n{text}\n\nThe question, asked on the side: {question}");
-        Some(match ctx.provider.complete(ctx.model, SYSTEM, &asked) {
-            Ok(answer) if answer.trim().is_empty() => Err("The answer came back empty.".into()),
-            Ok(answer) => Ok(CommandResult::Output(answer.trim().to_string())),
-            Err(e) => Err(e),
-        })
+        Some(answer(ctx.provider, ctx.model, messages, question).map(CommandResult::Output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn btw_question_is_read_from_the_line() {
+        assert_eq!(super::question("/btw what is up?").as_deref(), Some("what is up?"));
+        assert_eq!(super::question("  /BTW  Why?  ").as_deref(), Some("Why?"));
+        assert_eq!(super::question("/btw").as_deref(), Some(""));
+        assert_eq!(super::question("/btw\nnext line").as_deref(), Some("next line"));
+        assert_eq!(super::question("/btwish"), None);
+        assert_eq!(super::question("so /btw what"), None);
     }
 }

@@ -48,6 +48,8 @@ pub struct Agent {
     system: Option<String>,
     always: HashSet<String>,
     turn: usize,
+    /// The conversation up to the question a turn is answering, kept for `/btw` asked while that turn runs.
+    pub mirror: Option<Arc<std::sync::Mutex<(String, Vec<Message>)>>>,
 }
 
 pub fn base_prompt(cwd: &std::path::Path) -> String {
@@ -121,6 +123,7 @@ impl Agent {
             system: None,
             always: HashSet::new(),
             turn: 0,
+            mirror: None,
         }
     }
 
@@ -246,6 +249,9 @@ impl Agent {
             name(&text);
         }
         self.session.push(Message::user(text));
+        if let Some(mirror) = &self.mirror {
+            *mirror.lock().unwrap_or_else(|e| e.into_inner()) = (self.model.clone(), self.session.messages.clone());
+        }
         let schemas = schemas_for(&self.host, self.spoken);
         // A goal is meant to be worked through without coming back to the user, so it gets its own step budget
         // and the nudges that keep it going aren't capped separately: the budget bounds them too. Read once, so a

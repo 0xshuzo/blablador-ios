@@ -842,7 +842,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val address = jsonString(arguments["url"])
         if (name == "read_page" && !address.isNullOrBlank()) {
-            if (!known.knows(address) && !authorize("newAddress", chat, "Open an address that nobody wrote in this chat?", address)) {
+            if (!known.knows(address) && !authorize("newAddress", chat, "Open this page? Its address didn't come from you or a search in this chat.", address)) {
                 return "The user declined to open this page. Answer with what you know." to StepState.denied
             }
             updateAside(aside) { it.copy(status = "Reading ${android.net.Uri.parse(address).host ?: address}…") }
@@ -1768,7 +1768,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val address = jsonString(arguments?.get("url")).orEmpty()
                 if ((outsideContent[0] || known.read) && !known.knows(address)) {
                     if (permissions.rule("newAddress") != ToolPermissions.Rule.allow) updateMessage(replyId) { it.copy(status = "Waiting for approval…") }
-                    if (!authorize("newAddress", chatId, "Open an address that nobody wrote in this chat?", address)) {
+                    if (!authorize("newAddress", chatId, "Open this page? Its address didn't come from you or a search in this chat.", address)) {
                         return "The user declined to open this page. Go on without it." to StepState.denied
                     }
                 }

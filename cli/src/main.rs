@@ -1167,6 +1167,20 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         Err(e) => fail(&e),
     };
     screen.set_immediate(agent.host.immediate());
+    // /btw asked while an answer is being written is answered on a thread of its own, from the conversation up to
+    // the question that answer is answering (the Agent keeps it here as each turn starts).
+    let mirror = Arc::new(std::sync::Mutex::new((agent.model.clone(), agent.session.messages.clone())));
+    agent.mirror = Some(mirror.clone());
+    let provider = agent.provider.clone();
+    screen.set_aside(Arc::new(move |question: String| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (model, messages) = mirror.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let provider = provider.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::plugins::aside::answer(provider.as_ref(), &model, &messages, &question));
+        });
+        rx
+    }));
     agent.start();
     let cwd = util::display_path(&util::home(), &agent.session.cwd);
     let mut lines = vec![

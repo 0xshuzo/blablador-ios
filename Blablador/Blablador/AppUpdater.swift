@@ -63,7 +63,7 @@ final class AppUpdater: ObservableObject {
     @AppStorage("dismissedUpdateVersion") private var dismissedVersion = ""
 
     private var lastCheck: Date?
-    /// The banner for a newer version has had its few seconds; it comes back with the next check that finds one.
+    /// The banner for a newer version has had its twenty seconds; it comes back with the next check that finds one.
     @Published private var bannerExpired = false
 
     static var currentVersion: String {
@@ -77,7 +77,7 @@ final class AppUpdater: ObservableObject {
     }
 
     /// How long a banner stays: long enough to read, short enough not to become furniture.
-    static let bannerSeconds: UInt64 = 5
+    static let bannerSeconds: UInt64 = 20
 
     private func expireBannerSoon() {
         bannerExpired = false

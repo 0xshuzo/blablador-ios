@@ -17,7 +17,7 @@ class ToolPermissions(context: Context?, private val mcp: () -> List<McpServer> 
     companion object {
         val kinds = listOf(
             Kind("web", "Web search and pages", "Search the web, find pictures, read pages", Rule.allow),
-            Kind("newAddress", "Open addresses the model wrote", "After the chat read the web or a file, open an address nobody wrote in it", Rule.ask),
+            Kind("newAddress", "Open pages the model chose", "After the chat read the web or a file, open a web page whose address didn't come from you or a search", Rule.ask),
             Kind("python", "Run Python", "Code runs in a sandbox on this device", Rule.allow),
             Kind("memory", "Change memory", "Remember and forget facts", Rule.allow),
             Kind("chats", "Search earlier chats", "Look up what was said before", Rule.allow),

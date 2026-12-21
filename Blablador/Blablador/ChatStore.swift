@@ -1187,7 +1187,7 @@ final class ChatStore: ObservableObject {
         }
         if name == "read_page", let address = arguments["url"] as? String {
             if !known.knows(address) {
-                guard await authorize("newAddress", chat: chatID, title: "Open an address that nobody wrote in this chat?",
+                guard await authorize("newAddress", chat: chatID, title: "Open this page? Its address didn't come from you or a search in this chat.",
                                       detail: address, icon: "link.badge.plus", confirm: "Open") else {
                     return ("The user declined to open this page. Answer with what you know.", .denied)
                 }
@@ -2531,7 +2531,7 @@ final class ChatStore: ObservableObject {
         } else if name == "read_page", let address = arguments["url"] as? String {
             if outsideContent || known.read, !known.knows(address) {
                 updateMessage(replyID) { $0.status = "Waiting for approval…" }
-                guard await authorize("newAddress", chat: chatID, title: "Open an address that nobody wrote in this chat?",
+                guard await authorize("newAddress", chat: chatID, title: "Open this page? Its address didn't come from you or a search in this chat.",
                                       detail: address, icon: "link.badge.plus", confirm: "Open") else {
                     return ("The user declined to open this page. Go on without it.", .denied)
                 }

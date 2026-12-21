@@ -1342,7 +1342,7 @@ private fun UpdateBanner() {
         release = (Updates.latest(context) as? Updates.Answer.Newer)?.release
             ?.takeIf { it.version != Updates.dismissed(context) }
         // Long enough to read, short enough not to become furniture; the next start shows it again.
-        if (release != null) { kotlinx.coroutines.delay(5_000); release = null }
+        if (release != null) { kotlinx.coroutines.delay(20_000); release = null }
     }
     val current = release ?: return
     Row(
