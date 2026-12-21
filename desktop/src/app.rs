@@ -2758,19 +2758,18 @@ impl eframe::App for App {
     }
 
 
-    /// ⌘V carrying a picture, or files copied in Finder, never reaches `update`: `egui-winit` turns ⌘V into the
-    /// clipboard's *text* and, when there is none, returns without pushing any event at all — not even the keypress.
-    /// So the keystroke is caught here, from the raw input, and the attachment made on the next frame.
+    /// ⌘V carrying a picture, or files copied in Finder or Explorer, attaches them to the composer: `egui-winit`
+    /// turns the keystroke into the clipboard's *text* (which a browser often puts beside a copied picture), into
+    /// `PasteImage` when there is no text, or into nothing at all for copied files. So the paste is caught here, from
+    /// the raw input, and the attachment made on the next frame.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        let pasted = raw_input.events.iter().any(|event| match event {
-            egui::Event::Paste(text) => text.is_empty(),
-            egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } => modifiers.command,
-            _ => false,
-        });
-        if pasted && !self.pasted && clipboard::has_attachment() {
+        if paste_intent(&raw_input.events) && !self.pasted && clipboard::has_attachment() {
             self.pasted = true;
-            // The text of a copied file ("/Users/…/shot.png") must not be pasted as well, into whatever has focus.
-            raw_input.events.retain(|event| !matches!(event, egui::Event::Paste(_) | egui::Event::Key { key: Key::V, .. }));
+            // The text of a copied file or picture (a path, a page's text beside an image) must not be pasted as
+            // well, into whatever has focus.
+            raw_input.events.retain(|event| {
+                !matches!(event, egui::Event::Paste(_) | egui::Event::PasteImage(_) | egui::Event::Key { key: Key::V, .. })
+            });
         }
         let _ = ctx;
     }
@@ -3146,6 +3145,16 @@ mod key_tests {
     }
 }
 
+/// Whether raw input carries a paste: the event egui-winit makes of the clipboard's text or picture, or the
+/// keystroke itself when it forwards it.
+fn paste_intent(events: &[egui::Event]) -> bool {
+    events.iter().any(|event| match event {
+        egui::Event::Paste(_) | egui::Event::PasteImage(_) => true,
+        egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } => modifiers.command,
+        _ => false,
+    })
+}
+
 /// The modifiers that send and that make a new line in the composer. Shift+Enter always makes a line.
 pub fn composer_keys(command_enter_sends: bool) -> (egui::Modifiers, egui::Modifiers) {
     if command_enter_sends {
@@ -3161,5 +3170,18 @@ mod composer_key_tests {
     fn the_send_key_can_be_swapped() {
         assert_eq!(super::composer_keys(false), (egui::Modifiers::NONE, egui::Modifiers::COMMAND));
         assert_eq!(super::composer_keys(true), (egui::Modifiers::COMMAND, egui::Modifiers::NONE));
+    }
+
+    /// A picture copied with text (a browser puts the page's text beside it), a picture alone, a copied file and a
+    /// pasted token all reach the app as a paste, so the attachment check sees every one of them.
+    #[test]
+    fn every_kind_of_paste_is_recognised() {
+        let image = std::sync::Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]));
+        assert!(super::paste_intent(&[egui::Event::Paste("a picture's text or a copied file".into())]));
+        assert!(super::paste_intent(&[egui::Event::PasteImage(image)]));
+        let key = |pressed| egui::Event::Key { key: egui::Key::V, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        assert!(super::paste_intent(&[key(true)]));
+        assert!(!super::paste_intent(&[key(false)]));
+        assert!(!super::paste_intent(&[egui::Event::Text("v".into())]));
     }
 }
