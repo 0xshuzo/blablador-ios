@@ -3034,6 +3034,18 @@ fn font_definitions() -> egui::FontDefinitions {
 
 #[cfg(test)]
 mod tests {
+    /// eframe 0.38 leaves the system clipboard and opening links to features that `default-features = false`
+    /// drops: without them egui-winit keeps an empty private clipboard (Ctrl+V pasted nothing) and "Get a Blablador
+    /// API key" never opened the browser.
+    #[test]
+    fn the_window_has_the_system_clipboard_and_opens_links() {
+        let manifest = include_str!("../Cargo.toml");
+        let line = manifest.lines().find(|line| line.trim_start().starts_with("eframe =")).expect("the eframe dependency");
+        for feature in ["\"clipboard\"", "\"links\""] {
+            assert!(line.contains(feature), "eframe needs the {feature} feature: {line}");
+        }
+    }
+
     #[test]
     fn a_stray_key_goes_where_the_caret_is() {
         let mut text = "héllo world".to_string();

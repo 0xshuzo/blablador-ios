@@ -97,7 +97,7 @@ jobs:
       # On the ARM64 runner the window never takes the foreground (window_focused=Some(false)), so SendKeys lands
       # nowhere and this can only be checked where a desktop session is really brought up: the x64 runner. ARM64 keeps
       # the start-up check above.
-      - name: Typing reaches the message box
+      - name: Typing and pasting reach the message box
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
@@ -113,14 +113,18 @@ jobs:
             Start-Sleep 2
             # One key at a time, as a person types.
             foreach ($k in 'h','e','l','l','o',' ','o','v','o','{BS}','{BS}','x') { $shell.SendKeys($k); Start-Sleep -Milliseconds 150 }
+            # Ctrl+V must paste the system clipboard, not egui-winit's empty private one (eframe's "clipboard" feature).
+            Set-Clipboard -Value 'PASTED'
+            Start-Sleep -Milliseconds 300
+            $shell.SendKeys('^v')
             Start-Sleep 3
             $typed = Get-Content $env:BLABLADOR_INPUT_PROBE -Raw -ErrorAction SilentlyContinue
             Stop-Process $p -ErrorAction SilentlyContinue
             Start-Sleep 1
             Write-Host "$renderer composer holds: [$typed]"
-            if ($typed -notmatch '^hello ox') { $failed = $true }
+            if ($typed -notmatch '^hello oxPASTED') { $failed = $true }
           }
-          if ($failed) { throw "typing did not reach the message box" }
+          if ($failed) { throw "typing or pasting did not reach the message box" }
       - name: Package
         id: package
         run: |

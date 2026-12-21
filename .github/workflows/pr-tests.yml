@@ -76,3 +76,11 @@ jobs:
         run: cargo test --locked --manifest-path cli/Cargo.toml
       - name: desktop
         run: cargo test --locked --manifest-path desktop/Cargo.toml
+      # eframe 0.38 leaves the system clipboard and opening links to features that `default-features = false` drops.
+      - name: desktop asks eframe for the system clipboard and links
+        working-directory: desktop
+        run: |
+          tree=$(cargo tree --locked -e features -i egui-winit)
+          for feature in clipboard links; do
+            grep -q "egui-winit feature \"$feature\"" <<<"$tree" || { echo "$tree"; echo "egui-winit lacks the $feature feature"; exit 1; }
+          done

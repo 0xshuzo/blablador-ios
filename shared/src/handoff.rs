@@ -167,8 +167,16 @@ pub fn cli_key_name(host: Option<&str>) -> String {
 /// ("pool-252-52.vpn.example.de"), which nobody recognises in a token list.
 pub fn hostname() -> Option<String> {
     let run = |cmd: &str, args: &[&str]| {
-        std::process::Command::new(cmd)
-            .args(args)
+        let mut command = std::process::Command::new(cmd);
+        command.args(args);
+        // On Windows a console program started from the GUI app opens a console window that flashes and is gone
+        // before it can be read; hide it.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        command
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -180,7 +188,11 @@ pub fn hostname() -> Option<String> {
             return Some(name);
         }
     }
-    let from_env = std::env::var("COMPUTERNAME").ok().or_else(|| std::env::var("HOSTNAME").ok());
+    // Windows sets COMPUTERNAME itself; asking the system would start a console program for nothing.
+    if let Some(name) = std::env::var("COMPUTERNAME").ok().map(|h| short_host(&h)).filter(|h| !h.is_empty()) {
+        return Some(name);
+    }
+    let from_env = std::env::var("HOSTNAME").ok();
     run("hostname", &[]).or(from_env).map(|h| short_host(&h)).filter(|h| !h.is_empty())
 }
 
