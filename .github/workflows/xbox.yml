@@ -148,6 +148,9 @@ jobs:
       # The msstore CLI took one package and replaced the other, which left a submission with Xbox only, so this
       # talks to the Store submission API itself: older packages are marked PendingDelete, both new ones uploaded
       # in one zip, the submission committed.
+      # A submission that is already in certification is never deleted: deleting it cancelled every 4.x update
+      # before it could be published, so the Store stayed on 3.25.0. Wait for it to finish, then submit this
+      # release; wait for the final status (Published or a failure) and fail the job when the Store refuses it.
       - name: Submit to the Microsoft Store
         env:
           TENANT: ${{ secrets.PARTNER_CENTER_TENANT_ID }}
@@ -161,6 +164,26 @@ jobs:
         run: |
           if (-not $env:SECRET) { Write-Host "No Partner Center login yet; the packages are on the release for a manual submission."; exit 0 }
           $ErrorActionPreference = "Stop"
+          $inProgress = @("CommitStarted", "PreProcessing", "Certification", "PendingPublication", "Publishing", "Release")
+          $failed = @("CommitFailed", "PreProcessingFailed", "CertificationFailed", "PublishFailed", "Canceled")
+          function Auth {
+            $token = (Invoke-RestMethod -Method Post "https://login.microsoftonline.com/$env:TENANT/oauth2/token" -Body @{
+              grant_type = "client_credentials"; client_id = $env:CLIENT; client_secret = $env:SECRET; resource = "https://manage.devcenter.microsoft.com" }).access_token
+            @{ Authorization = "Bearer $token" }
+          }
+          # Polls a submission's status until it leaves the in-progress states or the deadline passes.
+          function Wait-Submission($api, $id, [datetime]$deadline, $what) {
+            $last = ""
+            while ($true) {
+              $status = (Invoke-RestMethod -Headers (Auth) "$api/submissions/$id/status")
+              if ($status.status -ne $last) {
+                Write-Host "Store: $what $($status.status)"
+                $last = $status.status
+              }
+              if (($inProgress -notcontains $status.status) -or ((Get-Date) -ge $deadline)) { return $status }
+              Start-Sleep 60
+            }
+          }
           try {
             $env:STORE = (Get-ChildItem Blablador-*-xbox.appxupload | Select-Object -First 1).Name
             if (-not $env:STORE) { throw "the build made no Store package" }
@@ -173,16 +196,33 @@ jobs:
               Start-Sleep 60
             }
             if (-not (Test-Path $windows)) { throw "$windows never appeared on the release" }
-            $token = (Invoke-RestMethod -Method Post "https://login.microsoftonline.com/$env:TENANT/oauth2/token" -Body @{
-              grant_type = "client_credentials"; client_id = $env:CLIENT; client_secret = $env:SECRET; resource = "https://manage.devcenter.microsoft.com" }).access_token
-            $h = @{ Authorization = "Bearer $token" }
             $api = "https://manage.devcenter.microsoft.com/v1.0/my/applications/$env:PRODUCT"
-            $app = Invoke-RestMethod -Headers $h "$api"
-            # A draft left by an earlier run or by hand would block a new submission: replace it.
+            $deadline = (Get-Date).AddHours(5)
+            $app = Invoke-RestMethod -Headers (Auth) "$api"
+            # A submission already in certification or publishing must not be deleted: that cancelled every
+            # 4.x update before it reached the Store. Wait for it to finish (Published or failed), then submit
+            # this release. Only a draft (or a failed submission) is deleted, so a new one can be created.
             if ($app.pendingApplicationSubmission) {
-              Invoke-RestMethod -Method Delete -Headers $h "$api/submissions/$($app.pendingApplicationSubmission.id)" | Out-Null
+              $pending = $app.pendingApplicationSubmission.id
+              $status = (Invoke-RestMethod -Headers (Auth) "$api/submissions/$pending/status")
+              if ($inProgress -contains $status.status) {
+                Write-Host "Store: submission $pending is still $($status.status); waiting for it before submitting $version"
+                $status = Wait-Submission $api $pending $deadline "submission $pending"
+                if ($inProgress -contains $status.status) {
+                  Write-Host "::notice::Submission $pending is still $($status.status); $version stays on the release for the next run or a manual submission."
+                  exit 0
+                }
+              }
+              if ($status.status -eq "Published") {
+                Write-Host "Store: submission $pending is published"
+              } else {
+                if ($failed -contains $status.status) {
+                  Write-Host "::warning::Earlier submission $pending failed: $($status.status) $($status.statusDetails | ConvertTo-Json -Depth 10)"
+                }
+                try { Invoke-RestMethod -Method Delete -Headers (Auth) "$api/submissions/$pending" | Out-Null } catch { Write-Host "Store: could not delete $pending : $_" }
+              }
             }
-            $sub = Invoke-RestMethod -Method Post -Headers $h -ContentType "application/json" "$api/submissions"
+            $sub = Invoke-RestMethod -Method Post -Headers (Auth) -ContentType "application/json" "$api/submissions"
             Write-Host "Store stage: created submission $($sub.id)"
             foreach ($p in $sub.applicationPackages) { $p.fileStatus = "PendingDelete" }
             $sub.applicationPackages = @($sub.applicationPackages) + @(
@@ -194,21 +234,24 @@ jobs:
             $sub.allowTargetFutureDeviceFamilies = [pscustomobject]@{ Desktop = $true; Mobile = $false; Holographic = $false; Xbox = $true; Team = $false }
             $body = $sub | ConvertTo-Json -Depth 30
             # The Store API's media type check takes bare application/json, not "; charset=utf-8".
-            Invoke-RestMethod -Method Put -Headers $h -ContentType "application/json" "$api/submissions/$($sub.id)" -Body ([Text.Encoding]::UTF8.GetBytes($body)) | Out-Null
+            Invoke-RestMethod -Method Put -Headers (Auth) -ContentType "application/json" "$api/submissions/$($sub.id)" -Body ([Text.Encoding]::UTF8.GetBytes($body)) | Out-Null
             Write-Host "Store stage: updated submission $($sub.id)"
             Compress-Archive -Path $windows, $env:STORE -DestinationPath packages.zip -Force
             Invoke-RestMethod -Method Put -Uri $sub.fileUploadUrl -InFile packages.zip -Headers @{ "x-ms-blob-type" = "BlockBlob" } | Out-Null
             Write-Host "Store stage: uploaded packages"
-            Invoke-RestMethod -Method Post -Headers $h -ContentType "application/json" "$api/submissions/$($sub.id)/commit" | Out-Null
+            Invoke-RestMethod -Method Post -Headers (Auth) -ContentType "application/json" "$api/submissions/$($sub.id)/commit" | Out-Null
             Write-Host "Store stage: committed"
-            do {
-              Start-Sleep 30
-              $status = Invoke-RestMethod -Headers $h "$api/submissions/$($sub.id)/status"
-              Write-Host "Store: $($status.status)"
-            } while ($status.status -eq "CommitStarted")
-            if ($status.status -eq "CommitFailed") { throw ($status.statusDetails | ConvertTo-Json -Depth 10) }
+            $status = Wait-Submission $api $sub.id $deadline "submission $($sub.id)"
+            if ($failed -contains $status.status) {
+              throw "submission $($sub.id) failed: $($status.status) $($status.statusDetails | ConvertTo-Json -Depth 10)"
+            }
+            if ($inProgress -contains $status.status) {
+              Write-Host "::notice::Submission $($sub.id) is still $($status.status); it will publish automatically when certified."
+            } else {
+              Write-Host "Store: submission $($sub.id) is $($status.status)"
+            }
           } catch {
-            # A Store refusal must not fail the release run: the packages are on the release for a manual submission.
-            Write-Host "::warning::The Microsoft Store did not take the packages: $_"
+            Write-Host "::error::The Microsoft Store did not take the packages: $_"
+            exit 1
           }
           exit 0
