@@ -75,12 +75,6 @@ fn prepare(path: &PathBuf) -> Result<(String, ColorImage)> {
     Ok((base64::engine::general_purpose::STANDARD.encode(jpeg), thumb))
 }
 
-fn decode_png(b64: &str) -> Option<ColorImage> {
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()))
-}
-
 /// Parses a binary little-endian PLY with float x,y,z and uchar r,g,b per vertex.
 pub fn parse_ply(data: &[u8]) -> Result<(Vec<[f32; 3]>, Vec<[u8; 3]>)> {
     let marker = b"end_header\n";
@@ -140,6 +134,7 @@ struct Shared {
     stats: Option<(u64, usize, Option<f64>)>,
     note: Option<String>,
     map: Option<ColorImage>,
+    map_png: Option<Vec<u8>>,
     cloud: Option<Cloud>,
     /// What to write into the chat history: a question (the first time for a session) and an answer.
     notes: Vec<(Option<String>, String)>,
@@ -154,6 +149,7 @@ pub struct Mapper {
     photos: Vec<Photo>,
     shared: Arc<Mutex<Shared>>,
     map: Option<TextureHandle>,
+    map_png: Option<Vec<u8>>,
     cloud: Option<Cloud>,
     last_poll: Option<Instant>,
     yaw: f32,
@@ -170,6 +166,7 @@ impl Default for Mapper {
             photos: vec![],
             shared: Arc::default(),
             map: None,
+            map_png: None,
             cloud: None,
             last_poll: None,
             yaw: 0.6,
@@ -255,8 +252,13 @@ impl Mapper {
                     value["obstacle_ahead_cm"].as_f64(),
                 ));
                 s.note = value["note"].as_str().map(String::from);
-                if let Some(map) = value["map_png"].as_str().and_then(decode_png) {
-                    s.map = Some(map);
+                if let Some(b64) = value["map_png"].as_str() {
+                    if let Some(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok() {
+                        if let Ok(img) = image::load_from_memory(&bytes).map(|i| i.to_rgba8()) {
+                            s.map = Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()));
+                            s.map_png = Some(bytes);
+                        }
+                    }
                 }
                 drop(s);
                 c.request_repaint();
@@ -364,6 +366,9 @@ impl Mapper {
             if let Some(map) = s.map.take() {
                 self.map = Some(ctx.load_texture("room-map", map, Default::default()));
             }
+            if let Some(png) = s.map_png.take() {
+                self.map_png = Some(png);
+            }
             if let Some(cloud) = s.cloud.take() {
                 self.cloud = Some(cloud);
                 self.zoom = 1.0;
@@ -460,6 +465,27 @@ impl Mapper {
                         ui.image((map.id(), size * scale));
                     }
                     ui.weak("white floor · black obstacles · grey unknown · orange edges · blue path");
+                    if self.map.is_some() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Save map…").on_hover_text("Save the top-down map as a picture").clicked() {
+                                if let Some(png) = &self.map_png {
+                                    if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{}-map.png", self.session)).add_filter("PNG", &["png"]).save_file() {
+                                        if let Err(e) = std::fs::write(path, png) {
+                                            self.shared.lock().unwrap().error = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            if ui.small_button("Copy map").on_hover_text("Copy the top-down map to the clipboard").clicked() {
+                                if let Some(png) = &self.map_png {
+                                    match crate::clipboard::copy_picture(png) {
+                                        Ok(()) => self.shared.lock().unwrap().note = Some("Map copied to the clipboard.".into()),
+                                        Err(e) => self.shared.lock().unwrap().error = Some(e),
+                                    }
+                                }
+                            }
+                        });
+                    }
                     if ui.add_enabled(idle, egui::Button::new("Build the 3D model")).clicked() {
                         self.build(runtime, ctx, api.clone());
                     }

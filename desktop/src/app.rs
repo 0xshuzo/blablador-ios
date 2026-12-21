@@ -45,6 +45,8 @@ enum Action {
     OpenVideo(String),
     /// Save a file of media/ where the user chooses, with this name.
     SaveAs(String, String),
+    /// Put a picture of media/ on the clipboard as an image.
+    CopyImage(String),
     /// An idea on the empty chat was clicked.
     Idea(crate::ideas::Do),
     /// "More ideas" / "Fewer ideas".
@@ -2646,9 +2648,14 @@ fn media_of(ui: &mut egui::Ui, message: &Message, textures: &mut HashMap<String,
                 ui.weak("(This picture can't be shown.)");
             }
         }
-        if ui.small_button("Save…").on_hover_text("Save the picture").clicked() {
-            actions.push(Action::SaveAs(name.clone(), format!("{stem} {}", number + 1)));
-        }
+        ui.horizontal(|ui| {
+            if ui.small_button("Save…").on_hover_text("Save the picture").clicked() {
+                actions.push(Action::SaveAs(name.clone(), format!("{stem} {}", number + 1)));
+            }
+            if ui.small_button("Copy").on_hover_text("Copy the picture to the clipboard").clicked() {
+                actions.push(Action::CopyImage(name.clone()));
+            }
+        });
     }
     if !message.audio.is_empty() {
         ui.horizontal_wrapped(|ui| {
@@ -2906,6 +2913,10 @@ impl eframe::App for App {
                         self.error = Some(format!("Couldn't save: {error:#}"));
                     }
                 }
+                Action::CopyImage(name) => match media::load(&name).ok_or_else(|| "The picture is gone.".to_string()).and_then(|bytes| clipboard::copy_picture(&bytes)) {
+                    Ok(()) => self.notice = Some(("Picture copied".into(), std::time::Instant::now())),
+                    Err(error) => self.error = Some(error),
+                },
             }
         }
 

@@ -295,6 +295,10 @@ struct RoomMapperView: View {
                                 .scaledFont(.caption)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity)
+                            ImageDataActions(data: map, name: "map")
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
                         }
                         Button {
                             Task { await finish() }

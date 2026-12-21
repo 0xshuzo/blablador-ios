@@ -219,6 +219,13 @@ fun RoomMapperScreen(vm: ChatViewModel, onClose: () -> Unit) {
                     Image(it, "Map", Modifier.fillMaxWidth().aspectRatio(it.width.toFloat() / it.height).clip(RoundedCornerShape(8.dp)))
                     Text("white floor · black obstacles · grey unknown · orange edges · blue path", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    mapPng?.let { png ->
+                        val file = remember(png) {
+                            File(context.cacheDir, "decrypted").apply { mkdirs() }.resolve("room-map.png")
+                                .also { out -> runCatching { out.writeBytes(png) } }
+                        }
+                        ImageActions(file)
+                    }
                 }
                 Button(enabled = busy == null, onClick = {
                     run("Building the 3D model…") {

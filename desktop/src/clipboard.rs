@@ -79,6 +79,16 @@ pub fn has_attachment() -> bool {
     matches!(attachment(), Ok(Some(_)))
 }
 
+/// Puts a picture on the system clipboard as an image, so it can be pasted into other apps.
+pub fn copy_picture(bytes: &[u8]) -> Result<(), String> {
+    let picture = image::load_from_memory(bytes).map_err(|e| format!("Can't open this picture: {e}"))?.to_rgba8();
+    let (width, height) = (picture.width() as usize, picture.height() as usize);
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("The clipboard isn't available: {e}"))?;
+    clipboard
+        .set_image(arboard::ImageData { width, height, bytes: std::borrow::Cow::Owned(picture.into_raw()) })
+        .map_err(|e| format!("Can't copy the picture: {e}"))
+}
+
 /// The name an attachment of a pasted picture gets, numbered so that several in one message stay apart.
 pub fn picture_name(existing: &[String]) -> String {
     let copied = existing.iter().filter(|name| name.starts_with("Copied picture")).count();
@@ -120,5 +130,10 @@ mod tests {
     #[test]
     fn pixels_that_are_not_a_whole_picture_are_refused() {
         assert!(png(2, 2, &[0, 0, 0, 255]).is_err());
+    }
+
+    #[test]
+    fn a_damaged_picture_is_not_copied() {
+        assert!(copy_picture(b"not a picture").is_err());
     }
 }

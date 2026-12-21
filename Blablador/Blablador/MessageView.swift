@@ -507,6 +507,9 @@ private struct GeneratedImage: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .onTapGesture { showViewer = true }
                 .overlay(alignment: .bottomTrailing) { EditImageButton(name: name) }
+                .contextMenu {
+                    ImageActions(name: name)
+                }
                 .sheet(isPresented: $showViewer) { ImageViewer(name: name).environment(\.editImage, editImage) }
             HStack(spacing: 14) {
                 ImageActions(name: name)
@@ -577,6 +580,67 @@ private struct ImageActions: View {
 
     private func copy() {
         guard let data = ImageStore.data(for: name) else { return }
+#if os(iOS)
+        guard let image = UIImage(data: data) else { return }
+        UIPasteboard.general.image = image
+#else
+        guard let image = NSImage(data: data) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([image])
+#endif
+        flash("copied")
+    }
+}
+
+/// Download (Save to Photos on iPhone and iPad, a file on the Mac) and copy for a picture held as data, such as
+/// the top-down map of a room.
+struct ImageDataActions: View {
+    let data: Data
+    /// What it is called in the buttons and the saved file: "map".
+    let name: String
+    @State private var done: String?
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Button(action: download) {
+#if os(iOS)
+                Label(done == "saved" ? "Saved" : "Save to Photos", systemImage: done == "saved" ? "checkmark" : "square.and.arrow.down")
+#else
+                Label(done == "saved" ? "Saved" : "Download", systemImage: done == "saved" ? "checkmark" : "square.and.arrow.down")
+#endif
+            }
+            .help("Save the \(name)")
+            Button(action: copy) {
+                Label(done == "copied" ? "Copied" : "Copy", systemImage: done == "copied" ? "checkmark" : "doc.on.doc")
+            }
+            .help("Copy the \(name)")
+        }
+        .scaledFont(.caption)
+    }
+
+    private func flash(_ state: String) {
+        done = state
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if done == state { done = nil }
+        }
+    }
+
+    private func download() {
+#if os(iOS)
+        guard let image = UIImage(data: data) else { return }
+        UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+        flash("saved")
+#else
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Blablador \(name).png"
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if (try? data.write(to: url, options: .atomic)) != nil { flash("saved") }
+#endif
+    }
+
+    private func copy() {
 #if os(iOS)
         guard let image = UIImage(data: data) else { return }
         UIPasteboard.general.image = image

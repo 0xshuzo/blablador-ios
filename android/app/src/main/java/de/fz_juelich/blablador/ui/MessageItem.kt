@@ -266,9 +266,9 @@ private fun ChatImage(file: File, size: Int, square: Boolean, onEdit: () -> Unit
     }
 }
 
-/** Download (to Pictures/Blablador), copy and share for a generated image. */
+/** Download (to Pictures/Blablador), copy and share for a generated image or a room map. */
 @Composable
-private fun ImageActions(file: File) {
+internal fun ImageActions(file: File) {
     val context = LocalContext.current
     val tint = MaterialTheme.colorScheme.onSurfaceVariant
     var done by remember { mutableStateOf<String?>(null) }
