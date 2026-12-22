@@ -124,6 +124,18 @@ fn frame(trusted: bool, file: &Path, text: &str) -> String {
     }
 }
 
+/// An instruction file clipped to the always-on budget, with a visible marker when text was left out: a silent
+/// cut looks like the file ended there.
+fn clip_context(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    let clipped = util::clip(trimmed, max);
+    if clipped.len() < trimmed.len() {
+        format!("{clipped}\n\n[… cut at {max} characters]")
+    } else {
+        clipped.to_string()
+    }
+}
+
 /// An open pull request: its number, shown as PR#n in the status line, and the page a click opens.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Pr {
@@ -192,9 +204,9 @@ impl Plugin for Context {
     fn system_prompt(&self, session: &Session, sections: &mut Vec<String>) {
         for file in instruction_files(session.cwd) {
             if let Ok(text) = std::fs::read_to_string(&file) {
-                let text = util::clip(text.trim(), MAX_CONTEXT_FILE);
+                let text = clip_context(&text, MAX_CONTEXT_FILE);
                 if !text.is_empty() {
-                    sections.push(frame(self.trusted, &file, text));
+                    sections.push(frame(self.trusted, &file, &text));
                 }
             }
         }
@@ -225,9 +237,9 @@ impl Plugin for Context {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&file) else { continue };
-            let text = util::clip(text.trim(), MAX_CONTEXT_FILE);
+            let text = clip_context(&text, MAX_CONTEXT_FILE);
             if !text.is_empty() {
-                output.content.push_str(&format!("\n\n[This folder has its own notes, added once:]\n{}", frame(self.trusted, &file, text)));
+                output.content.push_str(&format!("\n\n[This folder has its own notes, added once:]\n{}", frame(self.trusted, &file, &text)));
             }
         }
     }
@@ -340,6 +352,14 @@ mod tests {
         plugin.post_tool(&session, &Read, &serde_json::json!({"path": "lib/deep/y.rs"}), &mut again);
         assert_eq!(again.content, "fn y() {}", "only once per session");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_clipped_instruction_file_says_so() {
+        let long = "x".repeat(MAX_CONTEXT_FILE + 10);
+        let got = clip_context(&long, MAX_CONTEXT_FILE);
+        assert!(got.ends_with("[… cut at 40960 characters]"));
+        assert_eq!(clip_context("  short  ", MAX_CONTEXT_FILE), "short");
     }
 
     #[test]
