@@ -100,7 +100,7 @@ jobs:
           fi
           # Review raw blobs of the pull request head: no instruction files, symlinks,
           # .gitattributes (export-ignore / working-tree-encoding) or .gitignore.
-          python3 - "$work/repo" <<'PY'
+          python3 -I - "$work/repo" <<'PY'
           import os, subprocess, sys
           root = sys.argv[1]
           for entry in subprocess.check_output(["git", "ls-tree", "-r", "-z", "HEAD"]).split(b"\0"):
@@ -178,7 +178,7 @@ jobs:
               cat "$home/bla.err" >&2
               exit 1
             }
-          python3 - "$home/bla.jsonl" "$home/review.md" <<'PY'
+          python3 -I - "$home/bla.jsonl" "$home/review.md" <<'PY'
           import json, sys
           src, dst = sys.argv[1], sys.argv[2]
           segments, current, errors = [], [], []
