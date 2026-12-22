@@ -1118,7 +1118,12 @@ pub fn catalog(own: &std::path::Path, others: &[PathBuf], cwd: &std::path::Path,
             let folder = item.file_name().to_string_lossy().to_string();
             let (h, _) = header(&text);
             let short = h.name.clone().unwrap_or_else(|| folder.clone());
-            let Some(description) = h.description.clone().filter(|d| !d.is_empty()) else { continue };
+            let Some(description) = h.description.clone().filter(|d| !d.is_empty()) else {
+                let why = "SKILL.md has no `description:` in its front matter, so it was not loaded".to_string();
+                out.problems.push(format!("{}: {why}", dir.display()));
+                out.refused.push((short.clone(), why));
+                continue;
+            };
             let full = full_of(&short);
             let Some(mut name) = place(&mut out, &built, &short, full.as_deref(), blas_own(root, own), own, &dir) else { continue };
             let team = match team_file(&dir) {
@@ -1186,12 +1191,21 @@ pub fn catalog(own: &std::path::Path, others: &[PathBuf], cwd: &std::path::Path,
             out.entries.push(b.clone());
         }
     }
-    // Sub-teams, now that every recipe is known. A recipe that breaks a rule is taken out, a built-in of its name comes
-    // back, and the next round sees it gone: one naming it is then refused too. Built-ins are never taken out (a test
-    // holds them sound), so the rounds end.
+    // Sub-teams and `uses`, now that every recipe is known. A recipe that breaks a rule is taken out, a built-in of its
+    // name comes back, and the next round sees it gone: one naming it is then refused too. Built-ins are never taken out
+    // (a test holds them sound), so the rounds end.
     loop {
-        let bad: Vec<(String, String)> =
-            sub_team_problems(&out.entries).into_iter().filter(|(n, _)| !out.entries.iter().any(|e| e.name == *n && e.built_in)).collect();
+        let mut bad = sub_team_problems(&out.entries);
+        for (name, why) in uses_problems(&out.entries) {
+            match bad.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, known)) => {
+                    known.push_str("; ");
+                    known.push_str(&why);
+                }
+                None => bad.push((name, why)),
+            }
+        }
+        let bad: Vec<(String, String)> = bad.into_iter().filter(|(n, _)| !out.entries.iter().any(|e| e.name == *n && e.built_in)).collect();
         if bad.is_empty() {
             break;
         }
@@ -1206,10 +1220,31 @@ pub fn catalog(own: &std::path::Path, others: &[PathBuf], cwd: &std::path::Path,
         }
     }
     // What each recipe uses, recorded for a sub-team that runs it elsewhere.
-    let texts: HashMap<String, String> = out.entries.iter().map(|e| (e.name.clone(), header(&e.text).1.trim().to_string())).collect();
+    let mut texts: HashMap<String, String> = HashMap::new();
+    for e in &out.entries {
+        let body = header(&e.text).1.trim().to_string();
+        texts.insert(e.name.clone(), body.clone());
+        if let Some(f) = &e.full {
+            texts.entry(f.clone()).or_insert(body);
+        }
+    }
     for e in out.entries.iter_mut() {
         if let Some(r) = e.recipe.as_mut() {
             r.used = r.uses.iter().filter_map(|u| texts.get(u).map(|t| (u.clone(), t.clone()))).collect();
+        }
+    }
+    out
+}
+
+/// What breaks a recipe's `uses`: (name, why) for every recipe that names a skill or recipe that is not here. A
+/// recipe cannot run without one, so it is refused at load with the reason, like a broken team.json.
+fn uses_problems(entries: &[Entry]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for e in entries {
+        let Some(r) = &e.recipe else { continue };
+        let missing: Vec<&str> = r.uses.iter().map(String::as_str).filter(|u| !entries.iter().any(|x| x.answers_to(u))).collect();
+        if !missing.is_empty() {
+            out.push((e.name.clone(), format!("its `uses` names {}, which is not here", missing.join(", "))));
         }
     }
     out
@@ -1875,16 +1910,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&project);
     }
 
-    /// A recipe's `uses` are recorded with it, for a sub-team that runs it in another process.
+    /// A recipe's `uses` are recorded with it, for a sub-team that runs it in another process; one naming a skill
+    /// that is not here is refused at load, with the reason.
     #[test]
     fn what_a_recipe_uses_is_recorded_with_it() {
         let own = temp("uses");
         std::fs::create_dir_all(own.join("notes")).unwrap();
         std::fs::write(own.join("notes/SKILL.md"), "---\nname: notes\ndescription: How we write notes\n---\nShort sentences.").unwrap();
-        skill(&own, "paper", "  uses: notes, missing\n", Some(r#"{"units": [{"id": "a", "goal": "g"}]}"#));
+        skill(&own, "paper", "  uses: notes\n", Some(r#"{"units": [{"id": "a", "goal": "g"}]}"#));
         let c = catalog(&own, &[], &own, false);
         let paper = entry(&c, "paper").unwrap();
-        assert_eq!(paper.used, vec![("notes".to_string(), "Short sentences.".to_string())], "one not found is left out");
+        assert_eq!(paper.used, vec![("notes".to_string(), "Short sentences.".to_string())]);
+        skill(&own, "broken", "  uses: notes, missing\n", Some(r#"{"units": [{"id": "a", "goal": "g"}]}"#));
+        let c = catalog(&own, &[], &own, false);
+        assert!(entry(&c, "broken").is_none(), "a recipe naming a skill that is not here is refused at load");
+        assert!(c.problems.iter().any(|p| p.contains("broken") && p.contains("missing")), "{:?}", c.problems);
+        assert!(c.refused.iter().any(|(n, why)| n == "broken" && why.contains("missing")), "{:?}", c.refused);
+        let _ = std::fs::remove_dir_all(&own);
+    }
+
+    /// A `SKILL.md` with no description is reported and refused, not dropped silently.
+    #[test]
+    fn a_skill_without_a_description_is_reported() {
+        let own = temp("nodesc");
+        let d = own.join("nameless");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("SKILL.md"), "---\nname: nameless\n---\nDo the work.\n").unwrap();
+        let c = catalog(&own, &[], &own, false);
+        assert!(c.entries.iter().all(|e| e.name != "nameless"));
+        assert!(c.problems.iter().any(|p| p.contains("nameless") && p.contains("description")), "{:?}", c.problems);
+        assert!(c.refused.iter().any(|(n, why)| n == "nameless" && why.contains("description")), "{:?}", c.refused);
         let _ = std::fs::remove_dir_all(&own);
     }
 

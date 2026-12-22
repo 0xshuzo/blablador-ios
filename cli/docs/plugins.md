@@ -392,7 +392,8 @@ recipe named like a bla command is not loaded either. A package's skills and rec
 `package:name`, as Claude Code names a plugin's skills: when two have one name, the first folder keeps it and a
 package's other goes by `package:name` alone, and a package's recipe named like a bla command or a built-in is
 `/package:name`. A plain skill named like a bla command still loads, since the model may use it, but typing the name
-runs bla's command. `/skills` lists every such clash, and a skill that is not loaded at all. Recipe files from before, JSON in `~/.bla/recipes/` and a
+runs bla's command. `/skills` lists every such clash, and a skill that is not loaded at all: a `SKILL.md` without a
+`description:` in its front matter, or a recipe whose `uses` names a skill or recipe that is not here. Recipe files from before, JSON in `~/.bla/recipes/` and a
 trusted project's `.bla/recipes/`, still load with every field: `brief`, `solo`, `check`, `budget`, `units`, and the
 `members` of the old board-based swarm, each of which becomes a starting unit, a verifier (`verifies`) a unit after
 what it checks, and each of the `phases` waiting for the one before.
