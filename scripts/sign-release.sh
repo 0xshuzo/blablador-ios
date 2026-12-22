@@ -1,13 +1,13 @@
 #!/bin/sh
 # Signs a release's SHA256SUMS.txt with the release key, on the maintainer's computer: the last step of a release,
-# after the Desktop and Xbox workflows have attached their builds. bla's updater, docs/install.sh and the apt
-# workflow refuse a release whose SHA256SUMS.txt isn't signed by this key.
+# after the Desktop and Xbox workflows have attached their builds. bla's updater, docs/install.sh, the apt workflow and
+# the Blablador review workflow refuse a release whose SHA256SUMS.txt isn't signed by this key.
 #
 #   scripts/sign-release.sh vX.Y.Z
 #
 # The key: ~/.config/blablador/release-ed25519.pem, or BLA_RELEASE_KEY. It never goes to CI or GitHub. Its public
-# half is pinned in cli/src/update.rs, docs/install.sh and .github/workflows/apt.yml; a new key goes there a release
-# before it signs.
+# half is pinned in cli/src/update.rs, docs/install.sh, .github/workflows/apt.yml and
+# .github/workflows/blablador-review.yml; a new key goes there a release before it signs.
 #
 # What is signed is what this computer downloaded from the release just now: every file CI built must carry
 # GitHub's attestation that this repository's workflows made it, and the files uploaded by hand (the Mac app and the
@@ -39,10 +39,10 @@ trap 'rm -rf "$work"' EXIT INT TERM
 public=$(tail -c 32 "$work/release.der" | "$ssl" base64 -A)
 [ ${#public} -eq 44 ] || { echo "the key at $KEY is not an Ed25519 key" >&2; exit 1; }
 grep -q "\"$public\"" "$ROOT/cli/src/update.rs" || { echo "the key at $KEY is not in RELEASE_KEYS (cli/src/update.rs)" >&2; exit 1; }
-# The other two pins hold the key as PEM: the same bytes with their header, in base64.
+# The other pins hold the key as PEM: the same bytes with their header, in base64.
 pem=$("$ssl" base64 -A -in "$work/release.der")
 [ ${#pem} -eq 60 ] || exit 1
-for pin in docs/install.sh .github/workflows/apt.yml; do
+for pin in docs/install.sh .github/workflows/apt.yml .github/workflows/blablador-review.yml; do
     grep -q "$pem" "$ROOT/$pin" || { echo "the key at $KEY is not the one pinned in $pin" >&2; exit 1; }
 done
 mkdir "$work/files"

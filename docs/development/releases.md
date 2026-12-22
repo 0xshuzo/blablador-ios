@@ -70,7 +70,7 @@ tagline from the release name for their banners. Check [Swift](../../Tests/Blabl
   by a manual run of a workflow are refused: publish the release to start them. Then it signs a fresh `SHA256SUMS.txt` with `~/.config/blablador/release-ed25519.pem` and uploads
   `SHA256SUMS.txt.sig`. Until then [bla update](../../cli/src/update.rs), [install.sh](../install.sh) and apt
   refuse the release. The key never goes to CI or GitHub; keep a copy somewhere safe. Its public half is pinned
-  in `update.rs`, `install.sh` and `apt.yml`; add a new key there a release before it signs.
+  in `update.rs`, `install.sh`, `apt.yml` and `blablador-review.yml`; add a new key there a release before it signs.
 - The signing script starts the [apt workflow](../../.github/workflows/apt.yml). It checks the signature,
   packages the existing Linux builds with the packaging script from `main`, and signs the packages in its `apt`
   environment, which only `main` may use. The Xbox workflow builds a separate UWP package.

@@ -25,7 +25,8 @@ const REPO: &str = "surak/blablador-ios";
 pub const RELEASES: &str = "https://github.com/surak/blablador-ios/releases";
 
 /// The public halves of the keys that sign SHA256SUMS.txt, as raw Ed25519 keys in base64. A new key is added here a
-/// release before the old one stops signing. The same key is in docs/install.sh and .github/workflows/apt.yml.
+/// release before the old one stops signing. The same key is in docs/install.sh, .github/workflows/apt.yml and
+/// .github/workflows/blablador-review.yml.
 pub const RELEASE_KEYS: &[&str] = &["3RToPfuQjc1+/aNqURGfXUvZKffOha8gGXRRA2tDZiY="];
 
 /// Whether `signature` (SHA256SUMS.txt.sig: a raw Ed25519 signature in base64) signs `sums` under one of `keys`.
