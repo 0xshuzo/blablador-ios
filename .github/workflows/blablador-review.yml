@@ -87,10 +87,13 @@ jobs:
           sudo mkdir -p "$work"
           sudo chown "$(id -u):$(id -g)" "$work"
           mkdir -p "$work/repo" "$home"
-          # A comment run checks out the default branch; move to the pull request head.
+          # A comment run checks out the default branch; fetch the pull request head detached.
           if [ "${{ github.event_name }}" = "issue_comment" ]; then
-            gh pr checkout "$PR"
+            git fetch --depth=1 origin "refs/pull/$PR/head"
+            git checkout --detach FETCH_HEAD
           fi
+          head=$(gh pr view "$PR" --json headRefOid -q .headRefOid)
+          [ "$(git rev-parse HEAD)" = "$head" ] || { echo "checked out $(git rev-parse HEAD), expected $head"; exit 1; }
           gh pr view "$PR" --json title,body,baseRefName,headRefName > "$home/pr.json"
           gh pr diff "$PR" > "$home/pr.diff"
           python3 -I - "$home/pr.diff" <<'PY'
@@ -107,7 +110,8 @@ jobs:
           kept = [parts[0]] if parts[0].strip() else []
           for part in parts[1:]:
               names = part.split("\n", 1)[0].split()
-              if any(n.startswith(("a/", "b/")) and n[2:] in excluded for n in names):
+              paths = [n[2:] for n in names if n.startswith(("a/", "b/"))]
+              if paths and all(p in excluded for p in paths):
                   continue
               kept.append("diff --git " + part)
           open(path, "w", encoding="utf-8").write("".join(kept))
@@ -136,8 +140,8 @@ jobs:
           PY
           find "$work/repo" \( -name AGENTS.md -o -name CLAUDE.md -o -name CLAUDE.local.md \
             -o -name .claude -o -name .bla -o -name .agents -o -name .mcp.json \
-            -o -name .gitattributes -o -name .gitignore \) -prune -exec rm -rf {} +
-          rm -f "$work/repo/shared/web/katex.min.js" "$work/repo/shared/web/auto-render.min.js" \
+            -o -name .gitattributes -o -name .gitignore -o -name .ignore -o -name .rgignore \) -prune -exec rm -rf {} +
+          rm -rf "$work/repo/shared/web/katex.min.js" "$work/repo/shared/web/auto-render.min.js" \
             "$work/repo/shared/web/katex.min.css" "$work/repo/shared/web/marked.min.js" \
             "$work/repo/shared/web/mermaid.min.js" "$work/repo/shared/web/purify.min.js" \
             "$work/repo/shared/web/LICENSES.txt"
