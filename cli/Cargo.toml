@@ -10,10 +10,10 @@ license = "MIT"
 blablador-vault = { path = "../shared/vault" }
 blablador-models = { path = "../shared" }
 blablador-engine = { path = "../shared/engine" }
+keyring = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json", "platform-verifier"] }
-keyring = "3"
 directories = "6"
 ctrlc = { version = "3", features = ["termination"] }
 rpassword = "7"
@@ -35,16 +35,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # Asks the terminal for its background colour, with a time limit.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["event", "process", "termios"] }
-
-# Each system's own key store, asked for only on that system.
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", features = ["apple-native"] }
-
-[target.'cfg(windows)'.dependencies]
-keyring = { version = "3", features = ["windows-native"] }
-
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [profile.release]
 opt-level = 3
