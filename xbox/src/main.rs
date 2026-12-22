@@ -45,6 +45,11 @@ struct View {
     window: RefCell<Option<CoreWindow>>,
 }
 
+// windows-core 0.101's IUnknownImpl requires the implementing type to be Send + Sync. A UWP view lives and runs
+// on the one UI thread, and the CoreWindow handle is only touched there.
+unsafe impl Send for View {}
+unsafe impl Sync for View {}
+
 impl IFrameworkView_Impl for View_Impl {
     fn Initialize(&self, _view: Ref<CoreApplicationView>) -> Result<()> {
         Ok(())
