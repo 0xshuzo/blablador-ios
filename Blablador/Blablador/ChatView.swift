@@ -171,11 +171,6 @@ struct ChatView: View {
         chatContent
             .sheet(isPresented: $showDecision) { DecisionView().environmentObject(store) }
             .sheet(isPresented: $showCloneVoice) { AddVoiceView().environmentObject(store) }
-#if os(iOS)
-            .fullScreenCover(isPresented: $store.talking) { VoiceConversationView().environmentObject(store) }
-#else
-            .sheet(isPresented: $store.talking) { VoiceConversationView().environmentObject(store) }
-#endif
             .sheet(isPresented: $showWhatsNew, onDismiss: WhatsNew.markSeen) {
                 if let whatsNew {
                     WhatsNewView(version: whatsNew.version, items: whatsNew.items, onTry: tryWhatsNew) { showWhatsNew = false }
@@ -306,6 +301,15 @@ struct ChatView: View {
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            if store.talking {
+                VoiceConversationView()
+                    .environmentObject(store)
+                    .padding(.horizontal)
+                    .padding(.top, 6)
+                    .frame(maxWidth: 800)
+                    .frame(maxWidth: .infinity)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             ComposerView(draft: $draft, attachments: $attachments, documents: $documents, mentions: $mentions, imageMode: $imageMode, videoMode: $videoMode, speechMode: $speechMode, droppedFiles: $droppedFiles, speech: speech, focused: $inputFocused, onSend: send)
         }
         // Drop images and PDFs from Finder or Files onto the chat to attach them.
@@ -328,6 +332,7 @@ struct ChatView: View {
         .animation(.spring(duration: 0.25), value: store.commandApproval?.id)
         .animation(.spring(duration: 0.25), value: store.folderOffer?.id)
         .animation(.spring(duration: 0.25), value: store.queued.map(\.id))
+        .animation(.spring(duration: 0.25), value: store.talking)
         .onChange(of: store.currentID) { _, _ in store.sendQueued() }
         .background(Theme.background)
         .toolbar { toolbar }

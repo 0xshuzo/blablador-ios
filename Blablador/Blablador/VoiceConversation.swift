@@ -1252,146 +1252,147 @@ private final class Once: @unchecked Sendable {
     }
 }
 
-/// Full-screen conversation: the orb, what was heard or is being said, the voice, pause and end.
+/// The voice conversation as a compact bar docked above the composer: one line when collapsed (orb, status, level
+/// meter, chevron, mute, end), expanding in place to the caption and the voice and language pickers. The chat stays
+/// visible and the composer stays usable while it runs; the bar is fixed there and cannot be moved.
 struct VoiceConversationView: View {
     @EnvironmentObject private var store: ChatStore
     @StateObject private var conversation = VoiceConversation()
     @ObservedObject private var voices = VoiceLibrary.shared
-    @Environment(\.dismiss) private var dismiss
     @State private var choosingLanguage = false
+    @State private var expanded = false
 
     var body: some View {
-        VStack(spacing: 24) {
-            HStack {
-                Picker(selection: Binding(
-                    get: { conversation.speaker == .device ? "device" : voices.selectedID },
-                    set: { id in
-                        if id == "device" {
-                            conversation.speaker = .device
-                        } else {
-                            conversation.speaker = .blablador
-                            voices.selectedID = id
-                        }
-                        conversation.revoice()
-                    }
-                )) {
-                    ForEach(voices.voices) { voice in
-                        Text(voice.isCloned ? "\(voice.name) (cloned)" : voice.name).tag(voice.id)
-                    }
-                    Divider()
-                    Text("Device voice (fast)").tag("device")
-                } label: {
-                    Label("Voice", systemImage: "person.wave.2")
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .tint(.white)
-                .frame(maxWidth: 190)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .background(.white.opacity(0.12), in: Capsule())
-                .help("The voice that speaks the answers. Cloned voices are slower and are spoken in parts.")
-                Button { choosingLanguage = true } label: {
-                    Label(conversation.language.isEmpty ? "Automatic" : Locale.current.localizedString(forIdentifier: conversation.language) ?? conversation.language,
-                          systemImage: "globe")
-                        .scaledFont(.subheadline, weight: .medium)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 150)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(.white.opacity(0.12), in: Capsule())
+        VStack(spacing: 0) {
+            HStack(spacing: 11) {
+                orb
+                Text(barStatus)
+                    .scaledFont(.caption, weight: .semibold)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(expanded ? 3 : 2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                levelBars
+                Button { withAnimation(.snappy) { expanded.toggle() } } label: {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.up")
+                        .scaledFont(.caption, weight: .semibold)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 30)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .sheet(isPresented: $choosingLanguage) {
-                    NavigationStack {
-                        LanguageList(selection: Binding(get: { conversation.language }, set: { conversation.language = $0 }))
-                    }
-                    // The conversation's white text style would otherwise leak into the sheet:
-                    // `.primary` resolves to the inherited style, white on a light sheet.
-                    .foregroundStyle(Color.primary)
-#if os(macOS)
-                    .frame(minWidth: 360, minHeight: 480)
-#endif
+                .accessibilityLabel(expanded ? "Hide voice details" : "Show voice details")
+                .help(expanded ? "Hide the caption and voice settings" : "Show the caption and voice settings")
+                Button { conversation.togglePause() } label: {
+                    Image(systemName: conversation.muted || conversation.phase == .paused ? "mic.slash.fill" : "mic.fill")
+                        .scaledFont(.caption, weight: .semibold)
+                        .frame(width: 32, height: 32)
+                        .background(Color.primary.opacity(0.08), in: Circle())
                 }
-                Spacer()
+                .buttonStyle(.plain)
+                .accessibilityLabel(conversation.muted || conversation.phase == .paused ? "Unmute" : "Mute")
                 Button { close() } label: {
-                    Image(systemName: "xmark")
-                        .scaledFont(.body, weight: .semibold)
-                        .frame(width: 40, height: 40)
-                        .background(.white.opacity(0.12), in: Circle())
+                    Image(systemName: "phone.down.fill")
+                        .scaledFont(.caption, weight: .semibold)
+                        .frame(width: 32, height: 32)
+                        .background(Color.red, in: Circle())
+                        .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("End conversation")
                 .keyboardShortcut(.cancelAction)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
 
-            Spacer(minLength: 0)
-            // The circle gives way when the window is short, so the buttons stay inside it.
-            GeometryReader { space in
-                let scale = min(1, max(0.35, space.size.height / 260))
-                orb(scale: store.commandApproval == nil ? scale : min(scale, 0.6))
-                    .frame(width: space.size.width, height: space.size.height)
-            }
-            .frame(minHeight: 90, maxHeight: 260)
-            .layoutPriority(-1)
-            VStack(spacing: 10) {
-                Text(status)
-                    .scaledFont(.headline)
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(.white.opacity(0.8))
-                Text(caption)
-                    .scaledFont(.title3)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(6)
-                    .frame(maxWidth: 520, alignment: .top)
-                    .animation(.default, value: caption)
-            }
-            Spacer(minLength: 0)
-
-            if let approval = store.commandApproval {
-                VStack(spacing: 8) {
-                    CommandApprovalCard(approval: approval) { store.answerApproval($0) }
-                        .foregroundStyle(.primary)
-                        .environment(\.colorScheme, .dark)
-                    Text("Or say “yes” or “no”.")
-                        .scaledFont(.caption)
-                        .foregroundStyle(.white.opacity(0.7))
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-#if os(iOS)
-            Text(conversation.diagnostics)
-                .scaledFont(.caption2, design: .monospaced)
-                .foregroundStyle(.white.opacity(0.5))
-                .lineLimit(2)
-                .multilineTextAlignment(.center)
+            if expanded {
+                Divider()
+                    .opacity(0.5)
+                    .padding(.horizontal, 12)
+                VStack(alignment: .leading, spacing: 8) {
+                    if !caption.isEmpty {
+                        Text(caption)
+                            .scaledFont(.subheadline)
+                            .lineLimit(5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack(spacing: 8) {
+                        Picker(selection: Binding(
+                            get: { conversation.speaker == .device ? "device" : voices.selectedID },
+                            set: { id in
+                                if id == "device" {
+                                    conversation.speaker = .device
+                                } else {
+                                    conversation.speaker = .blablador
+                                    voices.selectedID = id
+                                }
+                                conversation.revoice()
+                            }
+                        )) {
+                            ForEach(voices.voices) { voice in
+                                Text(voice.isCloned ? "\(voice.name) (cloned)" : voice.name).tag(voice.id)
+                            }
+                            Divider()
+                            Text("Device voice (fast)").tag("device")
+                        } label: {
+                            Label("Voice", systemImage: "person.wave.2")
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .fixedSize()
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .help("The voice that speaks the answers. Cloned voices are slower and are spoken in parts.")
+                        Button { choosingLanguage = true } label: {
+                            Label(conversation.language.isEmpty ? "Automatic" : Locale.current.localizedString(forIdentifier: conversation.language) ?? conversation.language,
+                                  systemImage: "globe")
+                                .scaledFont(.caption, weight: .medium)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: 140)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .sheet(isPresented: $choosingLanguage) {
+                            NavigationStack {
+                                LanguageList(selection: Binding(get: { conversation.language }, set: { conversation.language = $0 }))
+                            }
+                            // The bar's own colours would otherwise leak into the sheet.
+                            .foregroundStyle(Color.primary)
+#if os(macOS)
+                            .frame(minWidth: 360, minHeight: 480)
 #endif
-            HStack(spacing: 40) {
-                Button { conversation.togglePause() } label: {
-                    Image(systemName: conversation.muted || conversation.phase == .paused ? "mic.slash.fill" : "mic.fill")
-                        .scaledFont(.title2)
-                        .frame(width: 64, height: 64)
-                        .background(.white.opacity(conversation.muted || conversation.phase == .paused ? 0.3 : 0.12), in: Circle())
+                        }
+                        Spacer(minLength: 4)
+                        Text(interruptHint)
+                            .scaledFont(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+#if os(iOS)
+                    if !conversation.diagnostics.isEmpty {
+                        Text(conversation.diagnostics)
+                            .scaledFont(.caption2, design: .monospaced)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+#endif
                 }
-                .accessibilityLabel(conversation.muted || conversation.phase == .paused ? "Unmute" : "Mute")
-                Button { close() } label: {
-                    Image(systemName: "phone.down.fill")
-                        .scaledFont(.title2)
-                        .frame(width: 64, height: 64)
-                        .background(Color.red, in: Circle())
-                }
-                .accessibilityLabel("End conversation")
+                .padding(.horizontal, 12)
+                .padding(.top, 9)
+                .padding(.bottom, 11)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
-            .buttonStyle(.plain)
         }
-        .foregroundStyle(.white)
-        .padding(24)
-        .background(
-            LinearGradient(colors: [Color(red: 0.13, green: 0.09, blue: 0.27), Color(red: 0.04, green: 0.04, blue: 0.1)], startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
-        )
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20)
+                .strokeBorder(Theme.gradient.opacity(0.35), lineWidth: 1)
+        }
         .task { await conversation.start(with: store) }
         .onDisappear { conversation.stop() }
         .alert("Talking with Blablador", isPresented: Binding(
@@ -1402,58 +1403,98 @@ struct VoiceConversationView: View {
         } message: {
             Text(conversation.errorMessage ?? "")
         }
-#if os(macOS)
-        .frame(minWidth: 440, idealWidth: 480, minHeight: 400, idealHeight: 600)
-#endif
+        // A command approval appears in the chat above; open the bar so the caption and controls are at hand.
+        .onChange(of: store.commandApproval?.id) { _, approval in
+            if approval != nil { expanded = true }
+        }
     }
 
-    private func orb(scale: CGFloat) -> some View {
+    private var orb: some View {
         // A real button: a tap gesture on a view that redraws every frame missed clicks on macOS 26.
-        Button { conversation.tap() } label: { orbFace(scale: scale) }
+        Button { conversation.tap() } label: { orbFace }
             .buttonStyle(.plain)
             .accessibilityLabel(status)
+            .help("Tap to interrupt or send")
     }
 
-    private func orbFace(scale: CGFloat) -> some View {
+    private var orbFace: some View {
         TimelineView(.animation) { timeline in
             let time = timeline.date.timeIntervalSinceReferenceDate
             let pulse: CGFloat = switch conversation.phase {
-            case .listening: 1 + CGFloat(conversation.level) * 0.35
-            case .speaking: 1 + 0.06 * CGFloat(sin(time * 7)) + 0.04 * CGFloat(sin(time * 11.3))
+            case .listening: 1 + CGFloat(conversation.level) * 0.25
+            case .speaking: 1 + 0.05 * CGFloat(sin(time * 7)) + 0.03 * CGFloat(sin(time * 11.3))
             case .thinking: 1 + 0.03 * CGFloat(sin(time * 3))
             default: 1
             }
             ZStack {
                 Circle()
                     .fill(Theme.gradient)
-                    .frame(width: 200, height: 200)
-                    .scaleEffect(pulse * 1.15)
+                    .frame(width: 36, height: 36)
+                    .scaleEffect(pulse * 1.18)
                     .opacity(conversation.phase == .paused ? 0.15 : 0.35)
-                    .blur(radius: 24)
+                    .blur(radius: 6)
                 Circle()
                     .fill(Theme.gradient)
-                    .frame(width: 170, height: 170)
+                    .frame(width: 36, height: 36)
                     .scaleEffect(pulse)
                     .rotationEffect(.degrees(conversation.phase == .thinking ? time * 90 : 0))
                 Image("Avatar")
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: 96, height: 96)
+                    .frame(width: 20, height: 20)
                     .opacity(conversation.phase == .paused ? 0.5 : 1)
-                if conversation.phase == .listening, !conversation.heard.isEmpty {
-                    Text("tap me to send")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .offset(y: 64)
-                }
             }
+            .frame(width: 40, height: 40)
             .animation(.easeOut(duration: 0.12), value: conversation.level)
         }
-        .frame(width: 260, height: 260)
-        .scaleEffect(scale)
-        .frame(width: 260 * scale, height: 260 * scale)
-        .animation(.spring(duration: 0.4), value: scale)
+        .frame(width: 40, height: 40)
         .contentShape(Circle())
+    }
+
+    /// The level bars beside the status: the microphone while listening, a gentle motion while speaking or thinking.
+    private var levelBars: some View {
+        TimelineView(.animation) { timeline in
+            let time = timeline.date.timeIntervalSinceReferenceDate
+            let active: Double = switch conversation.phase {
+            case .listening: max(0.12, Double(conversation.level))
+            case .speaking: 0.55 + 0.35 * abs(sin(time * 6.3))
+            case .thinking: 0.3 + 0.12 * abs(sin(time * 2.7))
+            case .starting: 0.18
+            case .paused: 0.08
+            }
+            HStack(alignment: .center, spacing: 2.5) {
+                ForEach(0..<8, id: \.self) { i in
+                    let wave = 0.45 + 0.55 * abs(sin(time * 3.1 + Double(i) * 0.7))
+                    Capsule()
+                        .fill(Theme.gradient)
+                        .frame(width: 3, height: max(3, CGFloat(active * wave) * 20))
+                }
+            }
+            .frame(height: 22)
+            .animation(.easeOut(duration: 0.12), value: conversation.level)
+        }
+        .accessibilityHidden(true)
+    }
+
+    /// A short line for the collapsed bar; the full status (with what to do about it) is `status`.
+    private var barStatus: String {
+        if let problem = conversation.audioProblem { return problem }
+        if conversation.phase == .listening, conversation.heard.isEmpty, let notice = conversation.notice { return notice }
+        switch conversation.phase {
+        case .starting: return "Starting…"
+        case .listening:
+            if let microphone = conversation.silentMicrophone { return "No sound from \(microphone)" }
+            return conversation.muted ? "Muted" : "Listening…"
+        case .thinking:
+            if store.commandApproval != nil { return "Blablador needs your OK" }
+            if conversation.waitingForVoice { return "Preparing voice…" }
+            return replyStatus ?? "Potatoing…"
+        case .speaking:
+            if conversation.waitingForVoice { return "Preparing voice…" }
+            return "Speaking…"
+        case .paused:
+            return conversation.muted ? "Muted" : "Paused"
+        }
     }
 
     private var status: String {
@@ -1463,7 +1504,7 @@ struct VoiceConversationView: View {
     }
 
     private var interruptHint: String {
-        conversation.muted ? "muted · tap the circle to interrupt" : conversation.canTalkOver ? "talk or tap the circle to interrupt" : "tap the circle to interrupt"
+        conversation.muted ? "muted · tap the orb to interrupt" : conversation.canTalkOver ? "talk or tap the orb to interrupt" : "tap the orb to interrupt"
     }
 
     private var phaseStatus: String {
@@ -1495,7 +1536,7 @@ struct VoiceConversationView: View {
             } else {
                 "Speaking · \(interruptHint)"
             }
-        case .paused: conversation.muted ? "Muted · tap the microphone or the circle to talk" : "Paused · tap the circle to talk"
+        case .paused: conversation.muted ? "Muted · tap the microphone or the orb to talk" : "Paused · tap the orb to talk"
         }
     }
 
@@ -1515,7 +1556,7 @@ struct VoiceConversationView: View {
 
     private func close() {
         conversation.stop()
-        dismiss()
+        store.talking = false
     }
 }
 
