@@ -99,7 +99,7 @@ final class ToolPermissions: ObservableObject {
         case "current_location": "location"
         case "set_timer", "set_alarm", "list_timers", "cancel_timer": "timers"
         case "identify_song": "song"
-        case "run_shortcut": "shortcuts"
+        case "list_shortcuts", "run_shortcut": "shortcuts"
         case "run_applescript": "applescript"
         case "schedule_task": "schedule"
         case "drive_search", "drive_read": "driveRead"

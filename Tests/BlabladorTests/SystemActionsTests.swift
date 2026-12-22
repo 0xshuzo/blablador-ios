@@ -18,6 +18,7 @@ final class SystemActionsTests: XCTestCase {
         XCTAssertEqual(ToolPermissions.kind(of: "set_timer"), "timers")
         XCTAssertEqual(ToolPermissions.kind(of: "run_applescript"), "applescript")
         XCTAssertEqual(ToolPermissions.kind(of: "run_shortcut"), "shortcuts")
+        XCTAssertEqual(ToolPermissions.kind(of: "list_shortcuts"), "shortcuts", "listing Shortcuts follows the same rule as running one")
     }
 
 #if os(macOS)
