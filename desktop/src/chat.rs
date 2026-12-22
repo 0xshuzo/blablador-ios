@@ -16,7 +16,7 @@ use std::time::Instant;
 
 /// What a reply says while the model works, picked at random like a potato would.
 pub fn potato_verb() -> String {
-    use rand::seq::SliceRandom;
+    use rand::seq::IndexedRandom;
     const VERBS: &[&str] = &["Potatoing", "Spudding", "Mashing", "Tuberising", "Peeling", "Sprouting", "Roasting", "Baking",
         "Frying", "Boiling", "Chipping", "Hash-browning", "Rösti-ing", "Gratinating", "Scalloping",
         "Wedging", "Tater-totting", "Jacketing", "Eye-sprouting", "Earthing up", "Harvesting", "Digging",
@@ -29,7 +29,7 @@ pub fn potato_verb() -> String {
         "King-Edwarding", "Yukon-Golding", "Bintje-ing", "Russet-ing", "Chitting", "Hilling up",
         "Trenching", "Lifting", "Curing", "Sacking", "Grating", "Chive-snipping", "Sour-creaming",
         "Spud-gunning", "Mr-Potato-Head-ing"];
-    format!("{}…", VERBS.choose(&mut rand::thread_rng()).unwrap_or(&"Potatoing"))
+    format!("{}…", VERBS.choose(&mut rand::rng()).unwrap_or(&"Potatoing"))
 }
 use tokio::sync::oneshot;
 use uuid::Uuid;

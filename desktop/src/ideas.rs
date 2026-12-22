@@ -75,7 +75,7 @@ mod tests {
 
     #[test]
     fn six_ideas_with_the_featured_ones() {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         for _ in 0..20 {
             let picked = pick(6, &mut rng);
             assert_eq!(picked.len(), 6);
@@ -115,7 +115,7 @@ pub fn greetings(hour: u32) -> &'static [&'static str] {
 }
 
 pub fn greeting(hour: u32, rng: &mut impl rand::Rng) -> &'static str {
-    use rand::seq::SliceRandom;
+    use rand::seq::IndexedRandom;
     greetings(hour).choose(rng).copied().unwrap_or("Hello")
 }
 

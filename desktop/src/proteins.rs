@@ -13,7 +13,7 @@ use blablador_models::molecular as mol;
 use chrono::{DateTime, Utc};
 use eframe::egui::{self, Color32, Pos2, Vec2};
 use mol::{Download, Failure, Form, Mode, Model, Progress, State, StructureCheck};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -57,7 +57,7 @@ async fn artifact(api: &Api, model: &str, job_id: &str, mut progress: impl FnMut
             Err(error) if error.transient() && attempts < 5 => {
                 attempts += 1;
                 // The jitter is drawn before the wait: the generator must not be held across it.
-                let jitter: f64 = rand::thread_rng().gen();
+                let jitter: f64 = rand::rng().random();
                 tokio::time::sleep(Duration::from_secs_f64(Download::backoff(attempts, jitter))).await;
             }
             Err(error) => return Err(error),

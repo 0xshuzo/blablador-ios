@@ -5,7 +5,7 @@ use crate::api::Api;
 use anyhow::{anyhow, Result};
 use base64::Engine;
 use eframe::egui::{self, Color32, ColorImage, Pos2, TextureHandle, Vec2};
-use rand::Rng;
+use rand::RngExt;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -22,8 +22,8 @@ pub fn valid_session(name: &str) -> bool {
 
 pub fn default_session() -> String {
     const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let mut rng = rand::thread_rng();
-    let tail: String = (0..4).map(|_| LETTERS[rng.gen_range(0..LETTERS.len())] as char).collect();
+    let mut rng = rand::rng();
+    let tail: String = (0..4).map(|_| LETTERS[rng.random_range(0..LETTERS.len())] as char).collect();
     format!("room-{}-{tail}", chrono::Local::now().format("%Y%m%d-%H%M"))
 }
 
