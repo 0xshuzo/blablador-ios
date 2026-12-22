@@ -118,7 +118,7 @@ fi
 
 # SHA256SUMS.txt is signed with the release key, which is kept on the maintainer's computer and never in CI, so
 # whoever can change a release's files can't hand out a different bla. Its public half, also pinned in bla's updater
-# (cli/src/update.rs) and the apt packaging:
+# (cli/src/update.rs), the apt packaging and the Blablador review workflow (.github/workflows/blablador-review.yml):
 RELEASE_KEY='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA3RToPfuQjc1+/aNqURGfXUvZKffOha8gGXRRA2tDZiY=
 -----END PUBLIC KEY-----'

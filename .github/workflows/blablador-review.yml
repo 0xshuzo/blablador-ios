@@ -94,7 +94,7 @@ jobs:
           gh pr view "$PR" --json title,body,baseRefName,headRefName > "$home/pr.json"
           gh pr diff "$PR" > "$home/pr.diff"
           python3 -I - "$home/pr.diff" <<'PY'
-          import sys
+          import re, sys
           excluded = {
               "shared/web/katex.min.js", "shared/web/auto-render.min.js",
               "shared/web/katex.min.css", "shared/web/marked.min.js",
@@ -103,8 +103,9 @@ jobs:
           }
           path = sys.argv[1]
           data = open(path, encoding="utf-8", errors="replace").read()
-          kept = []
-          for part in data.split("diff --git ")[1:]:
+          parts = re.split(r"(?m)^diff --git ", data)
+          kept = [parts[0]] if parts[0].strip() else []
+          for part in parts[1:]:
               names = part.split("\n", 1)[0].split()
               if any(n.startswith(("a/", "b/")) and n[2:] in excluded for n in names):
                   continue
@@ -178,24 +179,28 @@ jobs:
                 "*(/var)", "*(/var/**)", "*(/usr)", "*(/usr/**)",
                 "*(/opt)", "*(/opt/**)", "*(/dev)", "*(/dev/**)",
                 "*(/bin)", "*(/bin/**)", "*(/sbin)", "*(/sbin/**)",
-                "*(/lib)", "*(/lib/**)", "*(/mnt)", "*(/mnt/**)",
-                "*(/media)", "*(/media/**)", "*(/srv)", "*(/srv/**)",
-                "*(/boot)", "*(/boot/**)"
+                "*(/lib)", "*(/lib/**)", "*(/lib32)", "*(/lib32/**)",
+                "*(/lib64)", "*(/lib64/**)", "*(/libx32)", "*(/libx32/**)",
+                "*(/mnt)", "*(/mnt/**)", "*(/media)", "*(/media/**)",
+                "*(/srv)", "*(/srv/**)", "*(/boot)", "*(/boot/**)",
+                "*(/blablador-review)"
               ]
             }
           }
           JSON
           cd "$work/repo"
-          BLABLADOR_NO_KEYRING=1 BLA_NO_AUTO_UPDATE=1 BLA_NO_UPDATE_CHECK=1 BLA_HOME="$home/bla-home" \
+          if ! BLABLADOR_NO_KEYRING=1 BLA_NO_AUTO_UPDATE=1 BLA_NO_UPDATE_CHECK=1 BLA_HOME="$home/bla-home" \
             bla --json --quiet -m "$BLA_MODEL" \
             --no-plugin web --no-plugin swarm --no-plugin memory --no-plugin messages \
             --no-plugin timer --no-plugin artifacts --no-plugin ask --no-plugin plan \
             --no-plugin lean --no-plugin tools --no-plugin mcp --no-plugin blablador \
             --no-plugin checkpoints --no-plugin processes --no-plugin skills \
-            "$(cat "$home/prompt.md")" < /dev/null > "$home/bla.jsonl" 2> "$home/bla.err" || {
-              cat "$home/bla.err" >&2
-              exit 1
-            }
+            "$(cat "$home/prompt.md")" < /dev/null > "$home/bla.jsonl" 2> "$home/bla.err"; then
+            echo "bla failed; events:" >&2
+            cat "$home/bla.jsonl" >&2 || true
+            cat "$home/bla.err" >&2 || true
+            exit 1
+          fi
           python3 -I - "$home/bla.jsonl" "$home/review.md" <<'PY'
           import json, sys
           src, dst = sys.argv[1], sys.argv[2]

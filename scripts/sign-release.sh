@@ -39,7 +39,7 @@ trap 'rm -rf "$work"' EXIT INT TERM
 public=$(tail -c 32 "$work/release.der" | "$ssl" base64 -A)
 [ ${#public} -eq 44 ] || { echo "the key at $KEY is not an Ed25519 key" >&2; exit 1; }
 grep -q "\"$public\"" "$ROOT/cli/src/update.rs" || { echo "the key at $KEY is not in RELEASE_KEYS (cli/src/update.rs)" >&2; exit 1; }
-# The other two pins hold the key as PEM: the same bytes with their header, in base64.
+# The other pins hold the key as PEM: the same bytes with their header, in base64.
 pem=$("$ssl" base64 -A -in "$work/release.der")
 [ ${#pem} -eq 60 ] || exit 1
 for pin in docs/install.sh .github/workflows/apt.yml .github/workflows/blablador-review.yml; do
