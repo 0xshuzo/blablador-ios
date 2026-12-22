@@ -419,7 +419,7 @@ dependencies = [
  "keyring",
  "pdf-extract",
  "qrcode",
- "rand 0.8.8",
+ "rand 0.10.3",
  "regex",
  "reqwest",
  "rfd",
