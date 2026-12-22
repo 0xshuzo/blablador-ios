@@ -653,38 +653,37 @@ fn decode_wav(bytes: &[u8]) -> Result<Sound, String> {
 }
 
 fn decode_mp3(bytes: &[u8]) -> Result<Sound, String> {
-    use symphonia::core::audio::SampleBuffer;
-    use symphonia::core::codecs::DecoderOptions;
-    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
+    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::formats::{FormatOptions, TrackType};
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
-    use symphonia::core::probe::Hint;
 
     let source = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes.to_vec())), Default::default());
     let mut hint = Hint::new();
     hint.with_extension("mp3");
-    let probed = symphonia::default::get_probe()
-        .format(&hint, source, &FormatOptions::default(), &MetadataOptions::default())
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, source, FormatOptions::default(), MetadataOptions::default())
         .map_err(|e| format!("The speech came back in a sound file Blablador can't read: {e}"))?;
-    let mut format = probed.format;
-    let track = format.default_track().ok_or("The speech came back empty.")?;
-    let rate = track.codec_params.sample_rate.unwrap_or(24_000);
+    let track = format.first_track(TrackType::Audio).ok_or("The speech came back empty.")?;
+    let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or("The speech came back empty.")?;
+    let rate = params.sample_rate.unwrap_or(24_000);
     let id = track.id;
+    let params = params.clone();
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|e| format!("The speech came back in a sound file Blablador can't read: {e}"))?;
     let mut out: Vec<f32> = Vec::new();
-    let mut buffer: Option<SampleBuffer<f32>> = None;
-    while let Ok(packet) = format.next_packet() {
-        if packet.track_id() != id {
+    let mut interleaved: Vec<f32> = Vec::new();
+    while let Ok(Some(packet)) = format.next_packet() {
+        if packet.track_id != id {
             continue;
         }
         let Ok(decoded) = decoder.decode(&packet) else { continue };
-        let spec = *decoded.spec();
-        let buf = buffer.get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
-        buf.copy_interleaved_ref(decoded);
-        let channels = spec.channels.count().max(1);
-        out.extend(buf.samples().chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32));
+        let channels = decoded.spec().channels().count().max(1);
+        interleaved.clear();
+        decoded.copy_to_vec_interleaved(&mut interleaved);
+        out.extend(interleaved.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32));
     }
     if out.is_empty() {
         return Err("The speech came back empty.".into());
