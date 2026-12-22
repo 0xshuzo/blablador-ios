@@ -2708,16 +2708,21 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
                 .title_bottom(Line::from(Span::styled(footer, dim)).right_aligned()),
             rect,
         );
-        let label_w = shown.iter().map(|&i| p.choices[i].1.width()).max().unwrap_or(0) + 2;
+        let row_w = rect.width.saturating_sub(2) as usize;
+        let labels: Vec<&str> = shown.iter().map(|&i| p.choices[i].1.as_str()).collect();
+        let details: Vec<&str> = shown.iter().map(|&i| p.choices[i].2.as_str()).collect();
+        let (label_w, detail_w) = picker_columns(&labels, &details, row_w);
         for (n, &i) in shown.iter().enumerate().skip(p.top).take(visible) {
             let row = Rect { x: rect.x + 1, y: rect.y + 1 + (n - p.top) as u16, width: rect.width - 2, height: 1 };
             let (_, label, detail, current) = &p.choices[i];
             let selected = n == p.selected;
             let style = if selected { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default() };
             let mark = if *current { "* " } else { "  " };
+            let label = fit_text(label, label_w.saturating_sub(2));
+            let detail = fit_text(detail, detail_w);
             let line = Line::from(vec![
                 Span::styled(format!("{mark}{label:<label_w$}"), style.add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{detail} "), if selected { style } else { dim }),
+                Span::styled(format!("{detail:<detail_w$} "), if selected { style } else { dim }),
             ]);
             frame.render_widget(Paragraph::new(line).style(style), row);
             hits.picks.push((row, n));
@@ -2729,6 +2734,37 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         hits.picker = Some(rect);
     }
     s.hits = hits;
+}
+
+/// How wide the label and detail columns of a picker are in `row_w` columns: the detail (a context length, a
+/// description) always fits, so a long model name is cut with an ellipsis instead of pushing it off the edge.
+fn picker_columns(labels: &[&str], details: &[&str], row_w: usize) -> (usize, usize) {
+    let detail_w = details.iter().map(|d| d.width()).max().unwrap_or(0).min(row_w.saturating_sub(12));
+    let label_max = row_w.saturating_sub(5 + detail_w).max(10);
+    let label_w = labels.iter().map(|l| l.width()).max().unwrap_or(0).min(label_max) + 2;
+    (label_w, detail_w)
+}
+
+/// `text` cut to at most `max` columns, ending in an ellipsis when it was cut.
+fn fit_text(text: &str, max: usize) -> String {
+    if text.width() <= max {
+        return text.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = c.to_string().width();
+        if used + w + 1 > max {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 fn tokens(n: u64) -> String {
@@ -4950,6 +4986,21 @@ mod tests {
         assert_eq!(s.file_matches().len(), 4, "everything, for a bare @");
         press(&mut s, KeyCode::Esc);
         assert!(s.file_matches().is_empty(), "Esc closes it");
+    }
+
+    /// Blablador's model names are whole sentences; the picker used to pad every label to the longest one, pushing
+    /// the context length column off the right edge. The detail always fits and a long label is cut with an ellipsis.
+    #[test]
+    fn a_long_model_name_leaves_room_for_its_context_length() {
+        let labels = ["Apertus 1.5 70B (Swiss AI) – fully open, many European languages, 256k context, and more text", "Short"];
+        let details = ["256k tokens", "1M tokens"];
+        let (label_w, detail_w) = super::picker_columns(&labels, &details, 98);
+        assert!(2 + label_w + detail_w + 1 <= 98, "the row fits: label {label_w} detail {detail_w}");
+        let cut = super::fit_text(labels[0], label_w - 2);
+        assert!(cut.width() <= label_w - 2);
+        assert!(cut.ends_with('…'), "a cut label says so: {cut}");
+        assert_eq!(super::fit_text("Short", 20), "Short");
+        assert_eq!(super::fit_text("anything", 0), "");
     }
 
     /// Hermes' path scoring: an exact name beats a prefix, a prefix beats a name that has it, and the letters in

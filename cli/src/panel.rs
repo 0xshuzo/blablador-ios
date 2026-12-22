@@ -98,12 +98,18 @@ fn agents_line(settings: &Settings) -> String {
     format!("{running} running · at most {} at once, {} deep · /config changes it", settings.max_agents, settings.max_agent_depth)
 }
 
+/// The bla version this session is running, so /status answers which build a report came from.
+fn version_row() -> Row {
+    Row::Pair("Version", env!("CARGO_PKG_VERSION").to_string())
+}
+
 fn session_sections(agent: &Agent, settings: &Settings, output: u64, permissions: &str) -> Sections {
     let project = crate::config::project_root(&agent.session.cwd);
     let branch = crate::plugins::context::git_branch(&agent.session.cwd).map(|b| format!(" · ⎇ {b}")).unwrap_or_default();
     let project_name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut rows = identity_rows(&agent.session.id, &agent.session.title(), agent_id_for(&agent.session.id, crate::registry::self_id()).as_deref());
     rows.extend([
+        version_row(),
         Row::Pair("Project", format!("{project_name}{branch}")),
         Row::Pair("Folder", crate::util::display_path(&crate::util::home(), &agent.session.cwd)),
         Row::Pair(
@@ -1686,6 +1692,11 @@ mod tests {
     }
 
     /// The lookup reads the registry: a session that was recorded finds its agent id, one that never ran does not.
+    #[test]
+    fn the_status_shows_this_bla_version() {
+        assert_eq!(pairs(&[version_row()]), vec![("Version", env!("CARGO_PKG_VERSION").to_string())]);
+    }
+
     #[test]
     fn the_agent_id_comes_from_the_registry_record_of_the_session() {
         let session = format!("sess-panel-{}", crate::util::random_hex(6));
