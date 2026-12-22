@@ -1701,15 +1701,16 @@ final class ChatStore: ObservableObject {
                         updateMessage(reply.id) { $0.status = "Knowledge search failed, answering without it…" }
                     }
                 }
-                // PDFs and knowledge excerpts come from outside the chat; see runTurn's memory lock.
-                let outsideContent = (chat(chatID)?.isMemoryLocked ?? false) || folder != nil || conversation.messages.contains { !$0.documents.isEmpty }
-                    || message(reply.id)?.citations.isEmpty == false
                 var tools = tools
                 let mcpTools = await MCPLibrary.shared.availableTools().filter { ToolPermissions.shared.rule("mcp:\($0.server)") != .never }
                 if !mcpTools.isEmpty {
                     tools += mcpTools.map(\.definition)
                     wire[0]["content"] = (wire[0]["content"] as? String ?? "") + "\n\nTools named <service>__<tool> belong to services the user connected (MCP). Use them when they fit the request."
                 }
+                // PDFs, knowledge excerpts and MCP server metadata (tool names, descriptions and schemas come from the
+                // connected service) are outside content; see runTurn's memory lock and new-address approval.
+                let outsideContent = (chat(chatID)?.isMemoryLocked ?? false) || folder != nil || conversation.messages.contains { !$0.documents.isEmpty }
+                    || message(reply.id)?.citations.isEmpty == false || !mcpTools.isEmpty
                 readOutside = try await runTurn(model: model, messages: wire, tools: tools, replyID: reply.id, chatID: chatID, workspace: folder, outsideContent: outsideContent, mcp: mcpTools)
                 // Once a chat read outside content, memory changes stay refused in it until the user lifts the lock.
                 if readOutside, !disappearing, chat(chatID)?.memoryLocked != true, !library.memoryResumed.contains(chatID) { updateChat(chatID) { $0.memoryLocked = true } }

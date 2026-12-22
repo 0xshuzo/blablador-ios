@@ -160,9 +160,18 @@ enum MCPError: LocalizedError {
     }
 }
 
+/// Refuses every HTTP redirect. The server URL is checked before sending (https, or http only to localhost); a
+/// redirect could otherwise take the JSON-RPC request to a private address or a plain-http host.
+private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// JSON-RPC over HTTP POST; answers come as JSON or as a server-sent event stream.
 actor MCPClient {
     let server: MCPServer
+    private let noRedirects = NoRedirects()
     private var sessionID: String?
     private var initialized = false
     private var nextID = 1
@@ -270,7 +279,7 @@ actor MCPClient {
         if let sessionID { request.setValue(sessionID, forHTTPHeaderField: "Mcp-Session-Id") }
         request.httpBody = try JSONSerialization.data(withJSONObject: message)
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let (bytes, response) = try await URLSession.shared.bytes(for: request, delegate: noRedirects)
         let http = response as? HTTPURLResponse
         if let session = http?.value(forHTTPHeaderField: "Mcp-Session-Id") { sessionID = session }
         if let status = http?.statusCode, !(200..<300).contains(status) {
