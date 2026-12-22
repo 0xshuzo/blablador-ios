@@ -147,18 +147,32 @@ struct WorkspaceChip: View {
 struct CommandApprovalCard: View {
     let approval: ChatStore.CommandApproval
     let onAnswer: (ChatStore.ApprovalChoice) -> Void
+    @State private var showFull = false
 
     var body: some View {
+        let preview = ChatStore.approvalPreview(approval.detail)
+        let locked = preview.hidden > 0 && !showFull
         VStack(alignment: .leading, spacing: 8) {
             Label { Text(approval.title) } icon: { ToolIcon(name: approval.icon, size: 20) }
                 .scaledFont(.subheadline, weight: .semibold)
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(approval.detail)
+                Text(showFull ? approval.detail : preview.text)
                     .scaledFont(.callout, design: .monospaced)
                     .textSelection(.enabled)
                     .padding(8)
             }
             .background(Theme.background, in: RoundedRectangle(cornerRadius: 8))
+            if preview.hidden > 0 {
+                Button(showFull ? "Hide the rest" : "Show all \(approval.detail.count) characters") {
+                    showFull.toggle()
+                }
+                .scaledFont(.caption, weight: .semibold)
+                if locked {
+                    Text("Only the beginning is shown. Show all of it before allowing.")
+                        .scaledFont(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
             HStack {
                 Button("Deny", role: .cancel) { onAnswer(.deny) }
                     .keyboardShortcut(.cancelAction)
@@ -168,9 +182,11 @@ struct CommandApprovalCard: View {
                     Button("Always allow") { onAnswer(.always) }
                 }
                 .fixedSize()
+                .disabled(locked)
                 Button(approval.confirm) { onAnswer(.once) }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
+                    .disabled(locked)
             }
         }
         .padding(12)
