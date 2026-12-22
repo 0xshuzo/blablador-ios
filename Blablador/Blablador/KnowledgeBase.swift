@@ -83,15 +83,16 @@ final class KnowledgeLibrary: ObservableObject {
 
     func remove(_ document: KnowledgeDocument, from baseID: UUID) {
         guard let index = bases.firstIndex(where: { $0.id == baseID }) else { return }
-        var store = load(baseID)
-        let dimension = store.dimension
+        let old = load(baseID)
+        let dimension = old.dimension
+        // A corrupted vector file must not turn removing a document into an out-of-bounds slice.
+        let intact = dimension > 0 && old.vectors.count == old.chunks.count * dimension
         var chunks: [Chunk] = [], vectors: [Float] = []
-        for (position, chunk) in store.chunks.enumerated() where chunk.document != document.id {
+        for (position, chunk) in old.chunks.enumerated() where chunk.document != document.id {
             chunks.append(chunk)
-            vectors += store.vectors[position * dimension ..< (position + 1) * dimension]
+            if intact { vectors += old.vectors[position * dimension ..< (position + 1) * dimension] }
         }
-        store = (chunks, vectors, dimension)
-        save(store, for: baseID)
+        save((chunks, vectors, intact ? dimension : 0), for: baseID)
         bases[index].documents.removeAll { $0.id == document.id }
         persist()
     }
@@ -156,10 +157,15 @@ final class KnowledgeLibrary: ObservableObject {
                 }
                 embeddings = try await Self.embed(texts, model: model, api: api)
             }
-            for embedding in embeddings {
-                dimension = embedding.count
-                vectors += Self.normalized(embedding)
+            guard embeddings.count == texts.count, let batchDimension = embeddings.first?.count, batchDimension > 0,
+                  embeddings.allSatisfy({ $0.count == batchDimension }) else {
+                throw BlabladorAPIError.http(status: 0, body: "The embedding service returned the wrong number or shape of vectors.")
             }
+            if dimension != 0 && dimension != batchDimension {
+                throw BlabladorAPIError.http(status: 0, body: "Embedding size changed; create a new knowledge base.")
+            }
+            dimension = batchDimension
+            for embedding in embeddings { vectors += Self.normalized(embedding) }
         }
 
         var store = load(baseID)
@@ -228,7 +234,8 @@ final class KnowledgeLibrary: ObservableObject {
             let vector = Self.normalized(embedding)
             for base in ids {
                 let store = load(base.id)
-                guard store.dimension == vector.count, !store.chunks.isEmpty else { continue }
+                guard store.dimension > 0, store.dimension == vector.count, !store.chunks.isEmpty,
+                      store.vectors.count == store.chunks.count * store.dimension else { continue }
                 let names = Dictionary(uniqueKeysWithValues: base.documents.map { ($0.id, $0.name) })
                 var scores = [Float](repeating: 0, count: store.chunks.count)
                 // Vectors are normalized, so a matrix-vector product gives cosine similarity.
@@ -243,7 +250,8 @@ final class KnowledgeLibrary: ObservableObject {
         guard top.count > Self.resultCount else { return top }
         do {
             let order = try await Self.retrying { try await api.rerank(query: query, documents: top.map(\.text)) }
-            return order.prefix(Self.resultCount).map { top[$0] }
+            let picked = order.filter { top.indices.contains($0) }.prefix(Self.resultCount).map { top[$0] }
+            return picked.isEmpty ? Array(top.prefix(Self.resultCount)) : Array(picked)
         } catch {
             return Array(top.prefix(Self.resultCount))
         }
