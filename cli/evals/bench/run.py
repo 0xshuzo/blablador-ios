@@ -12,13 +12,32 @@ sees. The key comes from bla's normal lookup (BLABLADOR_API_KEY or the system ke
 import argparse, json, os, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SKIP = 77
+PASS, FAIL, SKIP = 0, 1, 77
+
+
+def verdict_of(code):
+    """0 pass, 1 fail, 77 skip; any other exit is the grader failing to run, not a fail."""
+    return {PASS: "pass", FAIL: "fail", SKIP: "skip"}.get(code, "error")
+
+
+def tally(verdicts):
+    """(passed, graded, skipped, errored): a grader that failed leaves the run ungraded, never a fail."""
+    graded = [v for v in verdicts if v not in ("skip", "error")]
+    return sum(v == "pass" for v in graded), len(graded), sum(v == "skip" for v in verdicts), sum(v == "error" for v in verdicts)
+
+
+def assert_no_answers(work):
+    """The grader and reference solution stay beside the task, never in the folder bla works in."""
+    for name in ("grade.py", "solution"):
+        if os.path.exists(os.path.join(work, name)):
+            raise RuntimeError(f"answer material {name} is in the work folder given to bla")
 
 
 def run_one(bla, model, task, timeout, keep):
     tmp = tempfile.mkdtemp(prefix="bla-eval-")
     work, home = os.path.join(tmp, "work"), os.path.join(tmp, "home")
     shutil.copytree(os.path.join(task, "fixture"), work)
+    assert_no_answers(work)
     os.makedirs(home)
     # A key kept only in ~/.bla/.apikey would be lost with a fresh BLA_HOME: link to it rather than copy it.
     real = os.path.join(os.path.expanduser("~"), ".bla", ".apikey")
@@ -38,11 +57,20 @@ def run_one(bla, model, task, timeout, keep):
     except subprocess.TimeoutExpired:
         note = f"timed out after {timeout}s"
     took = time.time() - start
-    g = subprocess.run([sys.executable, "-I", os.path.join(task, "grade.py"), work], capture_output=True, text=True, timeout=600)
-    verdict = {0: "pass", SKIP: "skip"}.get(g.returncode, "fail")
-    if verdict != "pass":
+    try:
+        g = subprocess.run([sys.executable, "-I", os.path.join(task, "grade.py"), work], capture_output=True, text=True, timeout=600)
+        verdict = verdict_of(g.returncode)
         said = (g.stdout + g.stderr).strip().splitlines()
-        note = (note + " " + (said[-1] if said else "")).strip()
+        if verdict == "error":
+            note = (note + f" [grader exited {g.returncode}]").strip()
+        if verdict != "pass" and said:
+            note = (note + " " + said[-1]).strip()
+    except subprocess.TimeoutExpired:
+        verdict = "error"
+        note = (note + " [grader timed out]").strip()
+    except OSError as e:
+        verdict = "error"
+        note = (note + f" [grader could not run: {e}]").strip()
     if not keep:
         shutil.rmtree(tmp, ignore_errors=True)
     return {"verdict": verdict, "seconds": round(took, 1), "note": note, "dir": tmp if keep else None}
@@ -78,7 +106,13 @@ def main():
         cells = []
         for b in blas:
             vs = [results[(b, n, i)]["verdict"] for i in range(a.runs)]
-            cell = "skip" if all(v == "skip" for v in vs) else "%d/%d" % (vs.count("pass"), len(vs))
+            passed, graded, skipped, errored = tally(vs)
+            if skipped == len(vs):
+                cell = "skip"
+            elif errored == len(vs):
+                cell = "error"
+            else:
+                cell = f"{passed}/{graded}" + (f" +{errored}err" if errored else "")
             cells.append(f"{cell:>10}")
         print(f"{n:<{width}}  " + "  ".join(cells))
         for b in blas:
@@ -88,10 +122,11 @@ def main():
                     print(f"{'':<{width}}    {'' if len(blas) == 1 else f'bla {blas.index(b) + 1}: '}{r['note'][:160]}")
     print()
     for i, b in enumerate(blas):
-        graded = [r for (bb, _, _), r in results.items() if bb == b and r["verdict"] != "skip"]
-        passed = sum(r["verdict"] == "pass" for r in graded)
-        rate = 100 * passed / len(graded) if graded else 0
-        print(f"bla {i + 1} ({b}): {passed}/{len(graded)} passed, {rate:.0f}%  model: {a.model or 'default'}")
+        vs = [r["verdict"] for (bb, _, _), r in results.items() if bb == b]
+        passed, graded, skipped, errored = tally(vs)
+        rate = 100 * passed / graded if graded else 0
+        extra = f", {errored} ungraded (grader failed)" if errored else ""
+        print(f"bla {i + 1} ({b}): {passed}/{graded} passed, {rate:.0f}%  model: {a.model or 'default'}{extra}")
     if a.out:
         with open(a.out, "w") as f:
             json.dump([{"bla": b, "task": n, "run": i, **r} for (b, n, i), r in results.items()], f, indent=1)
