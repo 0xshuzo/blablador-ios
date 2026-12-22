@@ -23,6 +23,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::buffer::Buffer;
 use ratatui::Frame;
 use std::io::Write;
 use std::path::PathBuf;
@@ -725,8 +726,9 @@ impl State {
         (before.get(start) == Some(&'@')).then(|| (start, before[start + 1..].iter().collect()))
     }
 
-    /// Files matching the `@word` being typed, best first: a name that starts with it, then one that has it, then a path
-    /// that has it. The way to attach a file without remembering where it is.
+    /// Files matching the `@word` being typed, best first, scored like Hermes: an exact name, a name that starts
+    /// with what was typed, one that has it, a path that has it, or the letters in order in the name with a bonus
+    /// when they start words ("fop" finds "file_operations.rs"). The way to attach a file without remembering where it is.
     fn file_matches(&mut self) -> Vec<String> {
         if self.browsing.is_some() || self.hide_suggestions || self.question.is_some() || self.input.first() == Some(&'/') {
             return Vec::new();
@@ -735,7 +737,7 @@ impl State {
         if self.files.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(10)) {
             self.files = Some((Instant::now(), project_files(&std::env::current_dir().unwrap_or_default())));
         }
-        let typed = typed.to_lowercase();
+        let query = typed.to_lowercase();
         let mut found: Vec<(u8, usize, &String)> = self
             .files
             .as_ref()
@@ -743,22 +745,42 @@ impl State {
             .unwrap_or_default()
             .iter()
             .filter_map(|path| {
-                let lower = path.to_lowercase();
-                let name = lower.rsplit('/').next().unwrap_or(&lower);
-                let rank = if name.starts_with(&typed) {
-                    0
-                } else if name.contains(&typed) {
-                    1
-                } else if lower.contains(&typed) {
-                    2
-                } else {
-                    return None;
-                };
-                Some((rank, path.len(), path))
+                let score = score_path(path, &query);
+                (score > 0).then_some((score, path.len(), path))
             })
             .collect();
-        found.sort();
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
         found.into_iter().take(50).map(|(_, _, p)| p.clone()).collect()
+    }
+
+    /// What the completion menu offers: `@` file mentions, or entries of the path being typed.
+    fn completion_choices(&mut self) -> Vec<FileChoice> {
+        let files = self.file_matches();
+        if !files.is_empty() {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            return files
+                .into_iter()
+                .map(|path| {
+                    let meta = file_size_label(&cwd.join(&path));
+                    FileChoice { text: path, mention: true, meta }
+                })
+                .collect();
+        }
+        self.path_matches().into_iter().map(|c| FileChoice { text: c.path, mention: false, meta: c.meta }).collect()
+    }
+
+    /// Entries in the folder of the path being typed (a word with `/` that is not a URL and not a / command).
+    fn path_matches(&self) -> Vec<PathChoice> {
+        if self.browsing.is_some() || self.hide_suggestions || self.question.is_some() || self.input.first() == Some(&'/') {
+            return Vec::new();
+        }
+        let before = &self.input[..self.cursor.min(self.input.len())];
+        let start = before.iter().rposition(|c| c.is_whitespace()).map(|i| i + 1).unwrap_or(0);
+        let word: String = before[start..].iter().collect();
+        if word.starts_with('@') || word.contains("://") || !word.contains('/') {
+            return Vec::new();
+        }
+        path_matches_in(&word, &std::env::current_dir().unwrap_or_default())
     }
 
     /// Commands matching what is typed, while the input is a / command without arguments yet.
@@ -775,6 +797,114 @@ impl State {
         let typed: String = self.input[1..].iter().collect::<String>().to_lowercase();
         self.commands.iter().enumerate().filter(|(_, (name, _))| name.starts_with(&typed)).map(|(i, _)| i).collect()
     }
+}
+
+/// One entry in the path completion menu: the path in the user's style (with a trailing `/` for a directory) and
+/// what it is: `dir` or a size.
+#[derive(Clone, PartialEq)]
+struct PathChoice {
+    path: String,
+    meta: String,
+}
+
+/// One entry of the completion menu above the input: an `@` file mention or a path being typed.
+#[derive(Clone)]
+struct FileChoice {
+    /// What replaces the typed word (without `@` for a mention; the path in the user's style for a path word).
+    text: String,
+    /// True for an `@` mention.
+    mention: bool,
+    /// `dir`, a size, or empty.
+    meta: String,
+}
+
+/// Hermes' score for a project file against an `@` query: exact name 100, name starts with it 80, name contains it
+/// 60, path contains it 40, the query's letters in order in the name 35 when at least half start a word else 25.
+fn score_path(path: &str, query: &str) -> u8 {
+    if query.is_empty() {
+        return 1;
+    }
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    if name == query {
+        return 100;
+    }
+    if name.starts_with(query) {
+        return 80;
+    }
+    if name.contains(query) {
+        return 60;
+    }
+    if lower.contains(query) {
+        return 40;
+    }
+    let query: Vec<char> = query.chars().collect();
+    let (mut qi, mut boundary) = (0, 0);
+    let mut prev = '_';
+    for c in name.chars() {
+        if qi < query.len() && c == query[qi] {
+            if "_-./".contains(prev) {
+                boundary += 1;
+            }
+            qi += 1;
+        }
+        prev = c;
+    }
+    if qi < query.len() {
+        0
+    } else if boundary * 2 >= query.len() {
+        35
+    } else {
+        25
+    }
+}
+
+/// A compact size like Hermes shows: `12B`, `4K`, `1.2M`, `dir` for a folder.
+fn file_size_label(path: &std::path::Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => "dir".into(),
+        Ok(m) => {
+            let size = m.len();
+            if size < 1024 {
+                format!("{size}B")
+            } else if size < 1024 * 1024 {
+                format!("{:.0}K", size as f64 / 1024.0)
+            } else if size < 1024 * 1024 * 1024 {
+                format!("{:.1}M", size as f64 / (1024.0 * 1024.0))
+            } else {
+                format!("{:.1}G", size as f64 / (1024.0 * 1024.0 * 1024.0))
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// Directory entries matching the path word being typed: case-insensitive prefix on the name, sorted, folders with a
+/// trailing `/`, at most 30, keeping `~`, absolute or relative style. Like Hermes, a trailing `/` lists hidden
+/// entries too.
+fn path_matches_in(word: &str, cwd: &std::path::Path) -> Vec<PathChoice> {
+    let Some(split) = word.rfind('/') else { return Vec::new() };
+    let (dir, prefix) = (&word[..=split], &word[split + 1..]);
+    let base = crate::util::resolve(cwd, dir);
+    let Ok(entries) = std::fs::read_dir(&base) else { return Vec::new() };
+    let prefix_lower = prefix.to_lowercase();
+    let mut names: Vec<(String, bool)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.to_lowercase().starts_with(&prefix_lower).then(|| (name, entry.path().is_dir()))
+        })
+        .collect();
+    names.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then(a.0.cmp(&b.0)));
+    names.truncate(30);
+    names
+        .into_iter()
+        .map(|(name, is_dir)| {
+            let path = format!("{dir}{name}{}", if is_dir { "/" } else { "" });
+            let meta = if is_dir { "dir".into() } else { file_size_label(&crate::util::resolve(cwd, &path)) };
+            PathChoice { path, meta }
+        })
+        .collect()
 }
 
 /// The main thread's side of the screen.
@@ -1718,8 +1848,8 @@ fn welcome(text: &str, width: usize) -> Vec<Row> {
     info.iter().flat_map(|(t, s)| wrapped(t, width, (" ", Style::default()), (" ", Style::default()), *s)).collect()
 }
 
-/// The pinned logo, 14 × 6 characters: blablador-ng-notext.svg (28 × 30 pixels) an eighth of its height, drawn in
-/// the terminal's own colour so it is dark on light terminals and light on dark ones, like the SVG's dark mode.
+/// The pinned logo, 14 × 6 characters: blablador-ng-notext.svg (28 × 30 pixels) an eighth of its height, drawn
+/// white on a dark terminal and black on a light one, never in the style of the text underneath it.
 pub const SMALL_LOGO: [&str; 6] = ["▄▀▀▀▀▀▀▀▀▀▀▀▀▄", "█ ▄█▄  ▄█    █", "█   ▄▄▄   ██ █", "█    ▀    ██ █", "▀▄▄▄▄▄▄▄▄▄██ █", "            ▀█"];
 
 /// The same logo with the eyes shut — a lid where each pupil was, the usual way block art blinks. Same width, so it
@@ -1746,8 +1876,22 @@ fn draw_logo(frame: &mut Frame, transcript: Rect, tick: usize) {
         return;
     }
     let x = transcript.x + transcript.width.saturating_sub(w + 2);
+    draw_logo_cells(frame.buffer_mut(), x, transcript.y, logo);
+}
+
+/// Writes the logo over the buffer. `Buffer::set_string` patches the style, so a highlighted or bold line underneath
+/// would show through the logo; its cells are set outright instead: white on a dark terminal, black on a light one.
+fn draw_logo_cells(buffer: &mut Buffer, x: u16, y: u16, logo: &[&str; 6]) {
+    let fg = crate::colours::strong().unwrap_or(Color::Reset);
     for (i, line) in logo.iter().enumerate() {
-        frame.buffer_mut().set_string(x, transcript.y + i as u16, line, Style::default());
+        for (j, ch) in line.chars().enumerate() {
+            if let Some(cell) = buffer.cell_mut((x + j as u16, y + i as u16)) {
+                cell.set_char(ch);
+                cell.fg = fg;
+                cell.bg = Color::Reset;
+                cell.modifier = Modifier::empty();
+            }
+        }
     }
 }
 
@@ -2477,25 +2621,31 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), Rect { x: 0, y, width: area.width, height: 1 });
 
-    // Files for the `@word` being typed, over the conversation just above the input, the way commands are.
-    let files = s.file_matches();
-    if !files.is_empty() {
-        s.suggestion = s.suggestion.min(files.len() - 1);
-        let rows = files.len().min(SUGGESTIONS_SHOWN).min(r.y as usize).max(1);
-        let first = s.suggestion.saturating_sub(rows - 1).min(files.len() - rows);
+    // Files for the `@word` or entries for the path being typed, over the conversation just above the input, the way
+    // commands are.
+    let choices = s.completion_choices();
+    if !choices.is_empty() {
+        s.suggestion = s.suggestion.min(choices.len() - 1);
+        let rows = choices.len().min(SUGGESTIONS_SHOWN).min(r.y as usize).max(1);
+        let first = s.suggestion.saturating_sub(rows - 1).min(choices.len() - rows);
         let top = r.y.saturating_sub(rows as u16);
-        for (n, path) in files.iter().enumerate().skip(first).take(rows) {
+        for (n, choice) in choices.iter().enumerate().skip(first).take(rows) {
             let row = Rect { x: 1, y: top + (n - first) as u16, width: area.width.saturating_sub(2), height: 1 };
             let arrow = if n == first && first > 0 {
                 "↑"
-            } else if n + 1 == first + rows && first + rows < files.len() {
+            } else if n + 1 == first + rows && first + rows < choices.len() {
                 "↓"
             } else {
                 " "
             };
             let style = if n == s.suggestion { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default() };
+            let mark = if choice.mention { "@" } else { "" };
             frame.render_widget(Clear, row);
-            frame.render_widget(Paragraph::new(Line::from(Span::styled(format!("{arrow}@{path}"), style))).style(style), row);
+            let line = Line::from(vec![
+                Span::styled(format!("{arrow}{mark}{}", choice.text), style),
+                Span::styled(format!("  {} ", choice.meta), if n == s.suggestion { style } else { dim }),
+            ]);
+            frame.render_widget(Paragraph::new(line).style(style), row);
         }
     }
     // / suggestions, over the conversation just above the input.
@@ -2879,50 +3029,37 @@ pub fn copy(text: &str) {
     let _ = out.flush();
 }
 
-/// Completes the @path being typed at the cursor with names in the folder.
+/// Completes the path being typed at the cursor to what its matches share, or lists them when they share nothing more.
 fn complete_path(s: &mut State) -> bool {
-    let before: String = s.input[..s.cursor].iter().collect();
-    let Some(at) = before.rfind('@') else {
-        return false;
-    };
-    let word = &before[at + 1..];
-    if word.contains(char::is_whitespace) {
+    let choices = s.path_matches();
+    if choices.is_empty() {
         return false;
     }
-    let (dir, prefix) = match word.rfind('/') {
-        Some(i) => (&word[..=i], &word[i + 1..]),
-        None => ("", word),
-    };
-    let base = if dir.is_empty() { PathBuf::from(".") } else { crate::util::resolve(&std::env::current_dir().unwrap_or_default(), dir) };
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return false;
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            (name.starts_with(prefix) && (!name.starts_with('.') || prefix.starts_with('.'))).then(|| if e.path().is_dir() { format!("{name}/") } else { name })
-        })
-        .collect();
-    names.sort();
-    let Some(first) = names.first() else {
-        return false;
-    };
-    // The longest start all names share.
-    let mut common = first.clone();
-    for n in &names[1..] {
-        while !n.starts_with(&common) {
+    let before: String = s.input[..s.cursor].iter().collect();
+    let start = before.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    let typed = &before[start..];
+    let mut common = choices[0].path.clone();
+    for choice in &choices[1..] {
+        while !choice.path.starts_with(&common) {
             common.pop();
         }
     }
-    if common.len() <= prefix.len() {
-        s.toast(names.iter().take(12).cloned().collect::<Vec<_>>().join("  "));
+    if common.len() > typed.len() && common.starts_with(typed) {
+        let add: Vec<char> = common[typed.len()..].chars().collect();
+        let n = add.len();
+        s.input.splice(s.cursor..s.cursor, add);
+        s.cursor += n;
         return true;
     }
-    let add: Vec<char> = common[prefix.len()..].chars().collect();
-    let n = add.len();
-    s.input.splice(s.cursor..s.cursor, add);
-    s.cursor += n;
+    if common.len() > typed.len() {
+        // Matched without regard to case: put the real case in.
+        let chars: Vec<char> = common.chars().collect();
+        let n = chars.len();
+        s.input.splice(start..s.cursor, chars);
+        s.cursor = start + n;
+        return true;
+    }
+    s.toast(choices.iter().take(12).map(|c| c.path.clone()).collect::<Vec<_>>().join("  "));
     true
 }
 
@@ -2968,13 +3105,22 @@ fn project_files(dir: &std::path::Path) -> Vec<String> {
     out
 }
 
-/// Puts the picked file in place of the `@word` being typed, with a space after it so typing goes on.
-fn pick_file(s: &mut State, path: &str) {
-    let Some((start, _)) = s.mention() else { return };
+/// Puts the picked file or path in place of the word being typed. A mention gets a space after it; a folder path
+/// keeps its trailing `/` so typing goes on inside it.
+fn pick_choice(s: &mut State, choice: &FileChoice) {
+    let before = &s.input[..s.cursor.min(s.input.len())];
+    let start = before.iter().rposition(|c| c.is_whitespace()).map(|i| i + 1).unwrap_or(0);
     let end = s.cursor.min(s.input.len());
-    let text: Vec<char> = format!("@{path} ").chars().collect();
-    let n = text.len();
-    s.input.splice(start..end, text);
+    let text = if choice.mention {
+        format!("@{} ", choice.text)
+    } else if choice.text.ends_with('/') {
+        choice.text.clone()
+    } else {
+        format!("{} ", choice.text)
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    s.input.splice(start..end, chars);
     s.cursor = start + n;
     s.suggestion = 0;
 }
@@ -3301,15 +3447,16 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
         return;
     }
     let suggestions = s.suggestions();
-    let files = s.file_matches();
+    let choices = s.completion_choices();
     match k.code {
-        // A file for the `@word` being typed: Enter or Tab puts it in, the arrows move through them, Esc closes them.
-        KeyCode::Enter | KeyCode::Tab if !files.is_empty() => {
-            let path = files[s.suggestion.min(files.len() - 1)].clone();
-            pick_file(s, &path);
+        // A file for the `@word` or an entry for the path being typed: Enter or Tab puts it in, the arrows move
+        // through them, Esc closes them.
+        KeyCode::Enter | KeyCode::Tab if !choices.is_empty() => {
+            let choice = choices[s.suggestion.min(choices.len() - 1)].clone();
+            pick_choice(s, &choice);
         }
-        KeyCode::Up if !files.is_empty() => s.suggestion = s.suggestion.checked_sub(1).unwrap_or(files.len() - 1),
-        KeyCode::Down if !files.is_empty() => s.suggestion = (s.suggestion + 1) % files.len(),
+        KeyCode::Up if !choices.is_empty() => s.suggestion = s.suggestion.checked_sub(1).unwrap_or(choices.len() - 1),
+        KeyCode::Down if !choices.is_empty() => s.suggestion = (s.suggestion + 1) % choices.len(),
         KeyCode::Char('c') if ctrl => {
             if s.selection.is_some() {
                 let text = selected_text(s);
@@ -3341,7 +3488,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             let _ = lines.send(None);
         }
         KeyCode::Esc => {
-            if !suggestions.is_empty() || !files.is_empty() {
+            if !suggestions.is_empty() || !choices.is_empty() {
                 s.hide_suggestions = true;
             } else if s.selection.is_some() {
                 s.selection = None;
@@ -4791,7 +4938,7 @@ mod tests {
         let press = |s: &mut State, code| key(s, KeyEvent::new(code, KeyModifiers::NONE), &tx, &cancel);
         let mut s = screen_for_tests("look at @pars");
         s.files = Some((Instant::now(), vec!["docs/parsing.md".into(), "src/parser.rs".into(), "src/compare.rs".into(), "README.md".into()]));
-        assert_eq!(s.file_matches(), ["src/parser.rs", "docs/parsing.md"], "both have it in the name; the shorter first");
+        assert_eq!(s.file_matches(), ["src/parser.rs", "docs/parsing.md", "src/compare.rs"], "both start with it, the shorter first; then the letters in order");
         press(&mut s, KeyCode::Down);
         press(&mut s, KeyCode::Enter);
         assert_eq!(s.input_text(), "look at @docs/parsing.md ");
@@ -4803,6 +4950,93 @@ mod tests {
         assert_eq!(s.file_matches().len(), 4, "everything, for a bare @");
         press(&mut s, KeyCode::Esc);
         assert!(s.file_matches().is_empty(), "Esc closes it");
+    }
+
+    /// Hermes' path scoring: an exact name beats a prefix, a prefix beats a name that has it, and the letters in
+    /// order still find a file when they start words.
+    #[test]
+    fn path_scores_follow_hermes() {
+        assert_eq!(super::score_path("src/parser.rs", "parser.rs"), 100);
+        assert_eq!(super::score_path("src/parser.rs", "pars"), 80);
+        assert_eq!(super::score_path("src/my_parser.rs", "parser"), 60);
+        assert_eq!(super::score_path("docs/parser.md", "docs/"), 40);
+        assert_eq!(super::score_path("src/file_operations.rs", "fop"), 35);
+        assert_eq!(super::score_path("src/file_operations.rs", "ops"), 25);
+        assert_eq!(super::score_path("src/file_operations.rs", "zzz"), 0);
+        assert_eq!(super::score_path("README.md", ""), 1, "a bare @ lists everything");
+    }
+
+    /// Typing a path lists the folder: case-insensitive prefix, folders with a trailing `/`, `dir` or a size beside
+    /// it, hidden files only when asked for, and URLs are not paths.
+    #[test]
+    fn a_path_lists_its_folder_like_hermes() {
+        let dir = std::env::temp_dir().join(format!("bla-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("README.md"), b"hello").unwrap();
+        std::fs::write(dir.join(".hidden"), b"x").unwrap();
+        let root = dir.to_string_lossy().to_string();
+        let word = format!("{root}/sr");
+        let found = super::path_matches_in(&word, &dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, format!("{root}/src/"));
+        assert_eq!(found[0].meta, "dir");
+        // Case-insensitive: "re" finds README.md, with its size beside it.
+        let found = super::path_matches_in(&format!("{root}/re"), &dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, format!("{root}/README.md"));
+        assert_eq!(found[0].meta, "5B");
+        // A trailing slash lists every entry, hidden ones too, as Hermes does.
+        assert_eq!(super::path_matches_in(&format!("{root}/"), &dir).len(), 3);
+        assert_eq!(super::path_matches_in(&format!("{root}/."), &dir).len(), 1);
+        assert!(super::path_matches_in("https://example.com/a", &dir).is_empty());
+        assert!(super::path_matches_in("plain", &dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tab/Enter on a path word completes it: a folder keeps its trailing slash and no space, a file gets a space.
+    #[test]
+    fn a_typed_path_is_completed_by_enter_or_tab() {
+        let dir = std::env::temp_dir().join(format!("bla-path-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("README.md"), b"hi").unwrap();
+        let root = dir.to_string_lossy().to_string();
+        let (tx, rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let press = |s: &mut State, code| key(s, KeyEvent::new(code, KeyModifiers::NONE), &tx, &cancel);
+        let mut s = screen_for_tests(&format!("look at {root}/sr"));
+        press(&mut s, KeyCode::Enter);
+        assert_eq!(s.input_text(), format!("look at {root}/src/"), "a folder keeps the slash, ready for the next part");
+        assert!(rx.try_recv().is_err(), "completing sends nothing");
+        s.set_input(&format!("look at {root}/re"));
+        press(&mut s, KeyCode::Tab);
+        assert_eq!(s.input_text(), format!("look at {root}/README.md "), "a file is complete with a space");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The logo has its own colours: a highlighted or bold line underneath must not show through it.
+    #[test]
+    fn the_logo_does_not_inherit_the_text_style() {
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buffer = Buffer::empty(area);
+        for cell in buffer.content.iter_mut() {
+            cell.set_symbol("x");
+            cell.fg = Color::Red;
+            cell.bg = Color::Blue;
+            cell.modifier = Modifier::BOLD;
+        }
+        super::draw_logo_cells(&mut buffer, 0, 0, &super::SMALL_LOGO);
+        let fg = crate::colours::strong().unwrap_or(Color::Reset);
+        for (i, line) in super::SMALL_LOGO.iter().enumerate() {
+            for (j, ch) in line.chars().enumerate() {
+                let cell = buffer.cell((j as u16, i as u16)).unwrap();
+                assert_eq!(cell.symbol(), ch.to_string());
+                assert_eq!(cell.fg, fg, "row {i} col {j}");
+                assert_eq!(cell.bg, Color::Reset, "the text's background must not show through");
+                assert_eq!(cell.modifier, Modifier::empty(), "nor its bold or colour");
+            }
+        }
     }
 
     /// A question asked every time has Yes and No only: no Always button, `a` does nothing, and Enter on the second
