@@ -15,6 +15,16 @@ data class WhatsNewItem(val icon: String, val title: String, val text: String, v
 
 object WhatsNew {
     val releases: List<Pair<String, List<WhatsNewItem>>> = listOf(
+        "4.2.0" to listOf(
+            WhatsNewItem("branch", "Type codes in decisions",
+                "Decisions whose options carry a letter in brackets — Introverted (I), Sensing (S) — now put the " +
+                    "four-letter type code at the top of the answer, like ISFJ-O-C."),
+            WhatsNewItem("scissors", "A reply cut off says so",
+                "When a reply reaches the model's output limit it now says it was cut off instead of stopping " +
+                    "silently, so you know to ask for the rest."),
+            WhatsNewItem("download", "Save or copy the 3D room map",
+                "The top-down map of a room can now be downloaded, copied or shared from the 3D room screen."),
+        ),
         "3.16.0" to listOf(
             WhatsNewItem("check", "A security audit of your code",
                 "Several Blablador models that check each other look a folder over for vulnerabilities: hunters of " +

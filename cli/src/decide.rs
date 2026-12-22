@@ -176,6 +176,54 @@ fn bar(p: f64) -> String {
     format!("{}{}", "█".repeat(n), "░".repeat(20 - n))
 }
 
+/// The capital letter in brackets in a level or option text, e.g. `Introverted (I)` → `I`.
+fn code_letter(text: &str) -> Option<char> {
+    let open = text.find('(')?;
+    let rest = &text[open + 1..];
+    let close = rest.find(')')?;
+    let inside = &rest[..close];
+    let mut chars = inside.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_uppercase() => Some(c),
+        _ => None,
+    }
+}
+
+/// A code read from questions whose levels or options each carry one letter in brackets: the picked letter per question.
+fn typed_code(questions: &[Question], answers: &Value) -> Option<String> {
+    let mut code = String::new();
+    for (i, q) in questions.iter().enumerate() {
+        let a = &answers[Question::id(i)];
+        if a.is_null() {
+            return None;
+        }
+        let text = match &q.kind {
+            Kind::YesNo => continue,
+            Kind::Choice(options) => {
+                let key = a["choice"].as_str()?;
+                let index = (key.chars().next()? as u8).checked_sub(b'a')? as usize;
+                options.get(index)?.clone()
+            }
+            Kind::Score(levels) => {
+                let probs = a["probabilities"].as_object()?;
+                let top = probs.iter().max_by(|x, y| x.1.as_f64().unwrap_or(0.0).total_cmp(&y.1.as_f64().unwrap_or(0.0)))?.0;
+                let index: usize = top.parse().ok()?;
+                levels.get(index)?.clone()
+            }
+        };
+        code.push(code_letter(&text)?);
+    }
+    (code.len() >= 3).then_some(code)
+}
+
+/// `ISFJOC` → `ISFJ-O-C`: the first four letters, then the rest after a dash each.
+fn format_code(code: &str) -> String {
+    if code.len() <= 4 {
+        return code.to_string();
+    }
+    format!("{}{}", &code[..4], code[4..].chars().map(|c| format!("-{c}")).collect::<String>())
+}
+
 /// The answers as text, like the apps' `DecisionAnswer.summary`, with a bar per probability.
 pub fn summary(questions: &[Question], answers: &Value) -> String {
     let mut out = Vec::new();
@@ -219,7 +267,11 @@ pub fn summary(questions: &[Question], answers: &Value) -> String {
         }
         out.push(lines.join("\n"));
     }
-    out.join("\n\n")
+    let body = out.join("\n\n");
+    match typed_code(questions, answers) {
+        Some(code) => format!("Type code: {}\n\n{body}", format_code(&code)),
+        None => body,
+    }
 }
 
 #[cfg(test)]
@@ -263,5 +315,44 @@ mod tests {
         let text = summary(&qs, &answers);
         assert!(text.contains("No (80% sure)"));
         assert!(text.contains("→ ██████████████░░░░░░ 70% y"));
+    }
+
+    #[test]
+    fn a_short_code_does_not_lead_the_summary() {
+        let qs = vec![
+            Question { text: "Energy?".into(), kind: Kind::Score(vec!["Strongly Introverted (I)".into(), "Introverted (I)".into(), "Mildly Introverted (I)".into(), "Mildly Extraverted (E)".into(), "Extraverted (E)".into(), "Strongly Extraverted (E)".into()]) },
+            Question { text: "Warmth?".into(), kind: Kind::Choice(vec!["Cool (C): reserved".into(), "Heart (H): expressive".into()]) },
+        ];
+        let answers = json!({"q1": {"type": "score", "score": 0.9, "probabilities": {"0": 0.1, "1": 0.7, "2": 0.1, "3": 0.05, "4": 0.03, "5": 0.02}}, "q2": {"type": "choice", "choice": "a", "probabilities": {"a": 0.8, "b": 0.2}}});
+        // Two letters are below the minimum of three, so no code is shown.
+        assert_eq!(typed_code(&qs, &answers), None);
+        assert!(!summary(&qs, &answers).starts_with("Type code"));
+        // A yes/no question has no letter and is skipped; the two remaining letters stay below the minimum.
+        let mut with_yesno = qs.clone();
+        with_yesno.push(Question { text: "Extra?".into(), kind: Kind::YesNo });
+        let answers = json!({"q1": {"type": "score", "probabilities": {"1": 1.0}}, "q2": {"type": "choice", "choice": "a"}, "q3": {"type": "noul", "noul": 0.1}});
+        assert_eq!(typed_code(&with_yesno, &answers), None);
+    }
+
+    #[test]
+    fn the_code_six_letters_long_gets_dashes() {
+        let qs = vec![
+            Question { text: "Energy?".into(), kind: Kind::Score(vec!["Strongly Introverted (I)".into(), "Introverted (I)".into()]) },
+            Question { text: "Mind?".into(), kind: Kind::Score(vec!["Sensing (S)".into(), "Intuitive (N)".into()]) },
+            Question { text: "Nature?".into(), kind: Kind::Score(vec!["Thinking (T)".into(), "Feeling (F)".into()]) },
+            Question { text: "Tactics?".into(), kind: Kind::Score(vec!["Judging (J)".into(), "Prospecting (P)".into()]) },
+            Question { text: "Identity?".into(), kind: Kind::Choice(vec!["Assertive (A)".into(), "Overthinking (O)".into()]) },
+            Question { text: "Warmth?".into(), kind: Kind::Choice(vec!["Cool (C)".into(), "Heart (H)".into()]) },
+        ];
+        let answers = json!({
+            "q1": {"type": "score", "probabilities": {"0": 0.2, "1": 0.8}},
+            "q2": {"type": "score", "probabilities": {"0": 0.9, "1": 0.1}},
+            "q3": {"type": "score", "probabilities": {"0": 0.1, "1": 0.9}},
+            "q4": {"type": "score", "probabilities": {"0": 0.9, "1": 0.1}},
+            "q5": {"type": "choice", "choice": "b", "probabilities": {"a": 0.02, "b": 0.98}},
+            "q6": {"type": "choice", "choice": "a", "probabilities": {"a": 0.86, "b": 0.14}}
+        });
+        let text = summary(&qs, &answers);
+        assert!(text.starts_with("Type code: ISFJ-O-C\n\n"), "{text}");
     }
 }

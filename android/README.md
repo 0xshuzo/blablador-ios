@@ -82,7 +82,7 @@ still finish. Every job also appears in the chat history under the model's name.
 
 ### Decisions (Clef)
 **+ → Decide (Clef)** opens the decision screen. Tap the decision name and choose **New decision**, a saved one
-under **My decisions**, or one of 73 examples in 12 categories. Describe the situation (plain text or JSON), then
+under **My decisions**, or one of 74 examples in 12 categories. Describe the situation (plain text or JSON), then
 **Add question**: yes/no, a choice between options, or a score on levels from lowest to highest. Tap a question to edit
 it. **Save as my decision** keeps it on the phone. It calls `POST /v1/systemone` with `alias-clef` and shows each answer with
 probabilities.

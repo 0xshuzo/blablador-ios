@@ -137,7 +137,7 @@ struct DecisionAnswer: Decodable {
 extension DecisionAnswer {
     /// The answers as text, for the decision's chat in the history.
     static func summary(questions: [DecisionExample.Question], answers: [String: DecisionAnswer]) -> String {
-        questions.map { question in
+        let body = questions.map { question in
             guard let a = answers[question.id] else { return "**\(question.instructions)** — no answer" }
             let percent = { (p: Double) in "\(Int((p * 100).rounded()))%" }
             let text: String
@@ -154,6 +154,47 @@ extension DecisionAnswer {
             }
             return "**\(question.instructions)** — \(text)"
         }.joined(separator: "\n\n")
+        let code = TypeCode.formatted(TypeCode.read(questions: questions, answers: answers))
+        return code.map { "Type code: **\($0)**\n\n" + body } ?? body
+    }
+}
+
+/// A code read from questions whose levels or options each carry one capital letter in brackets, e.g. "Introverted (I)".
+enum TypeCode {
+    static func letter(in text: String) -> String? {
+        guard let open = text.firstIndex(of: "("), let close = text[text.index(after: open)...].firstIndex(of: ")") else { return nil }
+        let inside = text[text.index(after: open)..<close]
+        return inside.count == 1 && inside.first!.isUppercase && inside.first!.isASCII ? String(inside) : nil
+    }
+
+    static func read(questions: [DecisionExample.Question], answers: [String: DecisionAnswer]) -> String? {
+        var code = ""
+        for question in questions {
+            guard let answer = answers[question.id] else { return nil }
+            let text: String?
+            switch question.type {
+            case "score":
+                guard let levels = question.levels, !levels.isEmpty,
+                      let probs = answer.probabilities,
+                      let top = probs.max(by: { $0.value < $1.value })?.key,
+                      let index = Int(top), levels.indices.contains(index) else { return nil }
+                text = answer.legend?[top] ?? levels[index]
+            case "choice":
+                guard let choice = answer.choice else { return nil }
+                text = question.options?.first { $0.key == choice }?.text ?? choice
+            default:
+                continue
+            }
+            guard let text, let letter = letter(in: text) else { return nil }
+            code.append(letter)
+        }
+        return code.count >= 3 ? code : nil
+    }
+
+    /// ISFJ-O-C: the first four letters, then the rest after a dash each.
+    static func formatted(_ code: String?) -> String? {
+        guard let code, code.count > 4 else { return code }
+        return String(code.prefix(4)) + code.dropFirst(4).map { "-\($0)" }.joined()
     }
 }
 
@@ -198,6 +239,9 @@ struct DecisionView: View {
     @State private var name = ""
 
     private var isSaved: Bool { saved.contains { $0.name == decision.name } && decision.category == DecisionExample.myCategory }
+
+    /// The code read from answers, when every question's levels or options carry a code letter.
+    private var typeCode: String? { TypeCode.formatted(TypeCode.read(questions: decision.questions, answers: answers)) }
 
     private var canRun: Bool {
         !running && !decision.state.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -257,6 +301,19 @@ struct DecisionView: View {
                     Text("Questions")
                 } footer: {
                     Text("Tap a question to edit it. Yes/no gives the probability of yes; choice picks one option; score rates on your levels from lowest to highest.")
+                }
+
+                if let typeCode {
+                    Section {
+                        Text(typeCode)
+                            .scaledFont(.title, weight: .semibold)
+                            .foregroundStyle(Theme.gradient)
+                            .textSelection(.enabled)
+                    } header: {
+                        Text("Type code")
+                    } footer: {
+                        Text("Read from the letter in brackets on the winning level or option of each question.")
+                    }
                 }
 
                 Section {

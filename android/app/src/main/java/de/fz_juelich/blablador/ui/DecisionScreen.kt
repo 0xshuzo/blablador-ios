@@ -59,6 +59,7 @@ import de.fz_juelich.blablador.data.DecisionAnswer
 import de.fz_juelich.blablador.data.DecisionExample
 import de.fz_juelich.blablador.data.DecisionQuestion
 import de.fz_juelich.blablador.data.SavedDecisions
+import de.fz_juelich.blablador.data.TypeCode
 import de.fz_juelich.blablador.data.decide
 import de.fz_juelich.blablador.data.decisionSummary
 import kotlinx.coroutines.CancellationException
@@ -87,6 +88,7 @@ fun DecisionScreen(vm: ChatViewModel, onClose: () -> Unit) {
 
     val isSaved = decision.category == DecisionExample.MY_CATEGORY && saved.any { it.name == decision.name }
     val canRun = !running && decision.state.isNotBlank() && decision.questions.isNotEmpty() && decision.questions.all { it.isComplete }
+    val typeCode = TypeCode.formatted(TypeCode.read(decision.questions, answers))
 
     fun select(item: DecisionExample) {
         decision = item; answers = emptyMap(); error = null; choosing = false
@@ -167,6 +169,11 @@ fun DecisionScreen(vm: ChatViewModel, onClose: () -> Unit) {
                 TextButton(onClick = { adding = true }) {
                     Icon(Icons.Outlined.AddCircleOutline, null, Modifier.size(18.dp))
                     Text("Add question", Modifier.padding(start = 8.dp))
+                }
+            }
+            typeCode?.let { code ->
+                Section("Type code", footer = "Read from the letter in brackets on the winning level or option of each question.") {
+                    Text(code, style = MaterialTheme.typography.titleLarge.copy(brush = Brand.gradient), fontWeight = FontWeight.SemiBold)
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

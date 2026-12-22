@@ -132,8 +132,8 @@ data class DecisionAnswer(
 )
 
 /** The answers as text, for the decision's chat in the history. */
-fun decisionSummary(questions: List<DecisionQuestion>, answers: Map<String, DecisionAnswer>): String =
-    questions.joinToString("\n\n") { q ->
+fun decisionSummary(questions: List<DecisionQuestion>, answers: Map<String, DecisionAnswer>): String {
+    val body = questions.joinToString("\n\n") { q ->
         val a = answers[q.id] ?: return@joinToString "**${q.instructions}** — no answer"
         fun percent(p: Double) = "${Math.round(p * 100)}%"
         val text = when (a.type) {
@@ -146,3 +146,41 @@ fun decisionSummary(questions: List<DecisionQuestion>, answers: Map<String, Deci
         }
         "**${q.instructions}** — $text"
     }
+    val code = TypeCode.formatted(TypeCode.read(questions, answers))
+    return if (code != null) "Type code: **$code**\n\n$body" else body
+}
+
+/** A code read from questions whose levels or options each carry one capital letter in brackets, e.g. "Introverted (I)". */
+object TypeCode {
+    private val letterPattern = Regex("\\(([A-Z])\\)")
+
+    fun letter(text: String): String? = letterPattern.find(text)?.groupValues?.get(1)
+
+    fun read(questions: List<DecisionQuestion>, answers: Map<String, DecisionAnswer>): String? {
+        val code = StringBuilder()
+        for (q in questions) {
+            val a = answers[q.id] ?: return null
+            val text = when (q.type) {
+                "score" -> {
+                    val levels = q.levels.orEmpty()
+                    val top = a.probabilities?.maxByOrNull { it.value }?.key ?: return null
+                    val index = top.toIntOrNull() ?: return null
+                    levels.getOrNull(index) ?: return null
+                }
+                "choice" -> {
+                    val key = a.choice ?: return null
+                    q.options?.firstOrNull { it.key == key }?.text ?: key
+                }
+                else -> continue
+            }
+            code.append(letter(text) ?: return null)
+        }
+        return code.toString().takeIf { it.length >= 3 }
+    }
+
+    /** ISFJ-O-C: the first four letters, then the rest after a dash each. */
+    fun formatted(code: String?): String? {
+        if (code == null || code.length <= 4) return code
+        return code.take(4) + code.drop(4).map { "-$it" }.joinToString("")
+    }
+}

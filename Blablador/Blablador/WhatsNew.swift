@@ -12,6 +12,21 @@ struct WhatsNewItem: Identifiable, Hashable {
 
 enum WhatsNew {
     static let releases: [(version: String, items: [WhatsNewItem])] = [
+        ("4.2.0", [
+            WhatsNewItem(icon: "waveform", title: "Talk without covering the chat",
+                         text: "Voice mode is now a compact bar docked above the message box: the orb, what was heard or "
+                         + "is being spoken, mute and end. Tap the chevron to expand the caption and the voice and "
+                         + "language pickers. The conversation stays visible and you can keep typing while it answers."),
+            WhatsNewItem(icon: "square.and.arrow.down", title: "Save or copy plots and maps",
+                         text: "Right-click or long-press a plot or a generated picture for Save, Copy and Share, and "
+                         + "the top-down map of a 3D room can now be saved or copied too."),
+            WhatsNewItem(icon: "arrow.triangle.branch", title: "Type codes in decisions",
+                         text: "Decisions whose options carry a letter in brackets — Introverted (I), Sensing (S) — now "
+                         + "put the four-letter type code at the top of the answer, like ISFJ-O-C."),
+            WhatsNewItem(icon: "scissors", title: "A reply cut off says so",
+                         text: "When a reply reaches the model's output limit it now says it was cut off instead of "
+                         + "stopping silently, so you know to ask for the rest."),
+        ]),
         ("3.16.0", [
             WhatsNewItem(icon: "checkmark.shield", title: "A security audit of your code",
                          text: "Security audit… in the + panel asks for a folder and hands it to several Blablador "
