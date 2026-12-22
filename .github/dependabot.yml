@@ -24,10 +24,15 @@ updates:
     directory: /xbox
     schedule:
       interval: weekly
-    # egui-directx11 decides which egui and windows it takes.
+    # egui-directx11 decides which egui and windows it takes: 0.13 is built against egui 0.35 and
+    # windows-core 0.62, so bumping either alone does not compile. Bump them together by hand when
+    # egui-directx11 supports the newer versions.
     groups:
       window:
         patterns: ["egui*", "windows*"]
+    ignore:
+      - dependency-name: "egui*"
+      - dependency-name: "windows*"
   - package-ecosystem: gradle
     directory: /android
     schedule:

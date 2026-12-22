@@ -5,6 +5,14 @@ name: Desktop
 on:
   release:
     types: [published]
+  # Dependabot bumps a crate and its lockfile; the unit tests on Ubuntu are not enough to know that the app
+  # still builds for Windows, macOS and Linux. Build the same matrix on those PRs (the release job stays off).
+  pull_request:
+    paths:
+      - "desktop/**"
+      - "cli/**"
+      - "shared/**"
+      - ".github/workflows/desktop.yml"
   workflow_dispatch:
     inputs:
       tag:
@@ -17,6 +25,7 @@ permissions:
 
 jobs:
   build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]'
     strategy:
       # One platform failing must not cancel the others' builds.
       fail-fast: false
@@ -148,6 +157,7 @@ jobs:
           path: desktop/${{ steps.package.outputs.file }}
 
   cli:
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]'
     strategy:
       fail-fast: false
       matrix:
@@ -227,6 +237,7 @@ jobs:
             cli/${{ steps.package.outputs.bare }}
 
   windows-setup:
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]'
     # The installer Windows users download: the app and bla in one setup.exe (desktop/windows/blablador.iss), one
     # for x64 PCs (Blablador-windows-setup.exe, as before) and one for ARM64 ones (Blablador-windows-arm64-setup.exe).
     needs: [build, cli]
@@ -269,6 +280,7 @@ jobs:
           path: Blablador-*windows${{ matrix.suffix }}-setup.exe
 
   msix:
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]'
     # The Microsoft Store package: the app and bla for x64 and ARM64 in one Blablador-<version>-windows.msixupload,
     # submitted to the Store with the Xbox package by xbox.yml. The Store signs it. Without the identity Partner Center gave the app
     # (repository variables MSIX_NAME, MSIX_PUBLISHER, MSIX_PUBLISHER_NAME) nothing is built.
