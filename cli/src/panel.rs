@@ -2028,7 +2028,7 @@ mod tests {
         let stats = crate::stats::parse("{\"t\":1000,\"type\":\"request\",\"model\":\"a\",\"in\":1000000,\"out\":1000000,\"s\":\"s\"}\n");
         let overview = crate::picker::Panel::simple("S", overview_sections(&stats, None)).text();
         // A million in and a million out at the reference rates.
-        assert!(overview.contains("$60"), "the comparison is shown: {overview}");
+        assert!(overview.contains("$48"), "the comparison is shown: {overview}");
         assert!(overview.contains("not a bill"), "and framed as a comparison: {overview}");
         assert!(overview.contains("charges nothing"), "and says Blablador is free: {overview}");
         let models = crate::picker::Panel::simple("S", models_sections(&stats, None)).text();

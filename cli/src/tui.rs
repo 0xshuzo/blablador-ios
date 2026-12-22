@@ -4470,7 +4470,7 @@ mod tests {
         assert!(!fresh.contains('$'), "nothing spent, no price: {fresh}");
         let used = status(&info(150_000, 20_000));
         assert!(used.contains("↑ 150.0k ↓ 20.0k"), "sent and received: {used}");
-        assert!(used.contains("≈$2.50 at commercial rates"), "{used}");
+        assert!(used.contains("≈$2.00 at Fable/Mythos rates"), "{used}");
         assert!(!used.contains("~/code"), "no folder on the line: {used}");
         assert!(!used.contains("tok/s"), "the speed is under each answer, not here: {used}");
         // A long model name is cut down to its name.
@@ -4483,11 +4483,11 @@ mod tests {
         let width_of = |w: u16| status_line(&full, w).0.iter().map(|s| s.content.width()).sum::<usize>();
         let text_of = |w: u16| status_line(&full, w).0.iter().map(|s| s.content.to_string()).collect::<String>();
         let wide = text_of(200);
-        assert!(wide.contains("(shift+tab to cycle)") && wide.contains("commercial") && wide.contains("effort high"), "{wide}");
+        assert!(wide.contains("(shift+tab to cycle)") && wide.contains("Fable/Mythos") && wide.contains("effort high"), "{wide}");
         let eighty = text_of(80);
         assert!(width_of(80) <= 80, "{eighty}");
         assert!(eighty.contains("careful mode") && eighty.contains("DeepSeek V4.1 Flash 1214") && eighty.contains("↑ 9.7k ↓ 144"), "{eighty}");
-        assert!(!eighty.contains("shift+tab") && !eighty.contains("commercial"), "{eighty}");
+        assert!(!eighty.contains("shift+tab") && !eighty.contains("Fable/Mythos"), "{eighty}");
         assert!(width_of(30) <= 30 && text_of(30).ends_with('…'), "cut, and it says so: {}", text_of(30));
         // The hint that used to sit on the right is gone.
         assert!(!used.contains("wheel") && !used.contains("drag") && !used.contains("click"), "{used}");
