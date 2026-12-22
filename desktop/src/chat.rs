@@ -236,6 +236,7 @@ async fn write_reply(turn: &mut Turn, reply: &mut Message, events: &Events) -> R
         "You are Blablador, a helpful assistant from Forschungszentrum Jülich. Today is {}. Answer in the user's language and use Markdown.",
         chrono::Local::now().format("%A, %-d %B %Y")
     );
+    system += &format!("\n\n{}", blablador_engine::prompt::EVIDENCE_BOUNDARY);
     if !turn.settings.instructions.trim().is_empty() {
         system += &format!("\n\nThe user's instructions:\n{}", turn.settings.instructions.trim());
     }
