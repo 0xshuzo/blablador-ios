@@ -22,6 +22,7 @@
 | What runs locally or uses a separate service? | [Integrations](architecture/integrations.md) · [CLI plugins](../cli/docs/plugins.md) |
 | What should I build, test and document? | [Contributing](../CONTRIBUTING.md) · [Component guides](../AGENTS.md) |
 | How does a version reach users? | [Release process](development/releases.md) · [Project history](history.md) |
+| Review a pull or merge request with Blablador | [CI review](development/ci-review.md) |
 
 ## Where to put a change
 

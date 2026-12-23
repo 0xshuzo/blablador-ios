@@ -6,8 +6,9 @@
 #   scripts/sign-release.sh vX.Y.Z
 #
 # The key: ~/.config/blablador/release-ed25519.pem, or BLA_RELEASE_KEY. It never goes to CI or GitHub. Its public
-# half is pinned in cli/src/update.rs, docs/install.sh, .github/workflows/apt.yml and
-# .github/workflows/blablador-review.yml; a new key goes there a release before it signs.
+# half is pinned in cli/src/update.rs, docs/install.sh, .github/workflows/apt.yml,
+# .github/workflows/blablador-review.yml and the reusable files in HelmholtzAI-FZJ/blablador-review
+# (.github/workflows/blablador-review.yml and gitlab/blablador-review.yml); a new key goes there a release before it signs.
 #
 # What is signed is what this computer downloaded from the release just now: every file CI built must carry
 # GitHub's attestation that this repository's workflows made it, and the files uploaded by hand (the Mac app and the
@@ -44,6 +45,17 @@ pem=$("$ssl" base64 -A -in "$work/release.der")
 [ ${#pem} -eq 60 ] || exit 1
 for pin in docs/install.sh .github/workflows/apt.yml .github/workflows/blablador-review.yml; do
     grep -q "$pem" "$ROOT/$pin" || { echo "the key at $KEY is not the one pinned in $pin" >&2; exit 1; }
+done
+# The reusable workflow and GitLab template live in a second repository and pin the same key; fetch and check their
+# default branch too. Consumers pinned to an older commit SHA must re-pin to the updated commit as part of the rotation
+# (see docs/development/releases.md), so this only checks the upstream files.
+for pin in .github/workflows/blablador-review.yml gitlab/blablador-review.yml; do
+    out="$work/review-$(printf '%s' "$pin" | tr '/' '-')"
+    if ! gh api -H "Accept: application/vnd.github.raw" "repos/HelmholtzAI-FZJ/blablador-review/contents/$pin" > "$out"; then
+        echo "can't read HelmholtzAI-FZJ/blablador-review:$pin to check the pinned key" >&2
+        exit 1
+    fi
+    grep -q "$pem" "$out" || { echo "the key at $KEY is not the one pinned in HelmholtzAI-FZJ/blablador-review:$pin" >&2; exit 1; }
 done
 mkdir "$work/files"
 gh release download "$TAG" -R "$REPO" -D "$work/files"
