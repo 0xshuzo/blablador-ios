@@ -484,10 +484,8 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         // instead of failing before the user can answer.
         let interactive = stdin_terminal || (o.json && std::env::var_os("BLA_AUDIT_ASK_EXTRAS").is_some());
         if files.is_empty() && interactive {
-            // Wait until the picker/prompt answers, the user skips (`# done`), the audit is cancelled, or a crashed
-            // consumer times out (120 s) instead of hanging a script forever.
-            let deadline = Instant::now() + Duration::from_secs(120);
-            while files.is_empty() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+            // Wait until the picker/prompt answers, the user skips (`# done`), or the audit is cancelled.
+            while files.is_empty() && !cancel.load(Ordering::Relaxed) {
                 refresh_extra(&state);
                 files = with_extras(&state, &target_files);
                 if !files.is_empty() || extras_done(&dir) {
@@ -962,6 +960,12 @@ fn save_tracks(t: &BTreeMap<String, Track>) {
 
 /// The source files, relative with `/`: git's list when it is a repository (so .gitignore holds), else a walk.
 fn list_files(root: &Path) -> Vec<(String, u64)> {
+    list_files_matching(root, false)
+}
+
+/// Like `list_files`, optionally including extra config formats (ini/conf/cfg/properties) for an explicitly included
+/// folder inside the target, while still applying the target's gitignore filtering.
+fn list_files_matching(root: &Path, extra_config: bool) -> Vec<(String, u64)> {
     let mut names: Vec<String> = Vec::new();
     let git = Command::new("git").args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).current_dir(root).stderr(Stdio::null()).output();
     match git {
@@ -972,7 +976,7 @@ fn list_files(root: &Path) -> Vec<(String, u64)> {
     }
     names
         .into_iter()
-        .filter(|n| rules::is_code(n) && !n.split('/').any(|part| rules::SKIP_DIRS.contains(&part)))
+        .filter(|n| (rules::is_code(n) || (extra_config && is_extra_config(n))) && !n.split('/').any(|part| rules::SKIP_DIRS.contains(&part)))
         .filter_map(|n| {
             let meta = std::fs::symlink_metadata(root.join(&n)).ok()?;
             (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FILE).then(|| (n, meta.len()))
@@ -1121,7 +1125,7 @@ fn extra_files(target: &Path, extra: &[PathBuf], existing: &[(String, u64)]) -> 
             if target_canon.starts_with(&canon) {
                 continue;
             }
-            let listed = if canon.starts_with(&target_canon) { list_files(&canon) } else { list_extra_dir(&canon) };
+            let listed = if canon.starts_with(&target_canon) { list_files_matching(&canon, true) } else { list_extra_dir(&canon) };
             for (rel, size) in listed {
                 let full = canon.join(&rel);
                 if known.insert(file_key(target, &full.to_string_lossy())) {
@@ -1374,23 +1378,12 @@ impl engine::Exec for Audit<'_> {
         let allow_file = {
             let s = self.runner.state.lock().unwrap();
             let target_c = s.target.canonicalize().unwrap_or_else(|_| s.target.clone());
-            let abs = |f: &str| {
-                let p = Path::new(f);
-                if p.is_absolute() {
-                    display_path(p)
-                } else {
-                    display_path(&target_c.join(p))
-                }
-            };
+            // Only files from explicitly included extras bypass the secret-named check; target files keep normal checks.
             let mut allowed: Vec<String> = if s.units.is_empty() {
-                // The map runs before units exist: use the files it was given.
-                let mut files = list_files(&target_c);
-                files.extend(extra_files(&target_c, &s.extra, &files));
-                files.iter().map(|(f, _)| abs(f)).collect()
+                extra_files(&target_c, &s.extra, &[]).into_iter().map(|(f, _)| f).collect()
             } else {
-                s.units.iter().flat_map(|u| u.files.iter()).map(|f| abs(f)).collect()
+                s.units.iter().flat_map(|u| u.files.iter()).filter(|f| Path::new(f).is_absolute()).cloned().collect()
             };
-            // Explicitly named files stay readable even when they are already listed relative to the target.
             for p in &s.extra {
                 if p.is_file() {
                     allowed.push(display_path(p));
