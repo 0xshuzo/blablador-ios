@@ -415,7 +415,9 @@ fn main() {
         disabled: &disabled,
         // A hook could never tell a fresh start from a conversation picked up again: this was always "startup".
         source: if resumed.is_some() { "resume" } else { "startup" },
-        audit_roots: std::env::var_os("BLA_AUDIT_ROOTS").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default(),
+        audit_roots: std::env::var_os("BLA_AUDIT_ROOTS")
+            .map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect())
+            .unwrap_or_default(),
     });
     let host = Host::new(plugins);
     let style = Style::stderr();

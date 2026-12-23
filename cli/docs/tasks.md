@@ -103,9 +103,10 @@ The [in-app Python runtime](../../docs/architecture/integrations.md#documents-an
 
 `bla audit` reviews a codebase for vulnerabilities with several Blablador models at once (2 jobs on each, or `perModel` when you set it), and they check each
 other: a finding only counts when two models of other families confirm it from the code (or a judge decides
-when they split). It only reads; it never changes a file or runs the project. In a terminal, `bla audit PATH` is
-`/audit PATH` typed in a new chat: the audit runs as a job of that chat, and stops when the chat ends. With
-`--json`, `--resume ID`, `--roster` or `--help`, or with no terminal, `bla audit` runs on its own, as the apps use it.
+when they split). It only reads; it never changes a file or runs the project. In a terminal, `bla audit PATH` runs on
+its own (and asks for extra folders without stopping the models); `/audit PATH` typed in a chat runs as a job of
+that chat, and stops when the chat ends. With `--json`, `--resume ID`, `--roster` or `--help`, or with no terminal,
+`bla audit` also runs on its own, as the apps use it.
 
 ```sh
 bla audit                          # this folder

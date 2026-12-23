@@ -319,6 +319,15 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     if let Some((id, target)) = running() {
         return Err(format!("Another audit is running ({id}, of {target}), started by another bla; let it finish, or stop it there, then start this one."));
     }
+    // Old extras (paths and any # done marker) are folded into the state and the file moved aside before the new
+    // run advertises it: no truncation of a file another process may still be appending to, and a resume asks again.
+    let old_extras = read_extra_file(&state.dir(), &state.target);
+    for p in old_extras {
+        if !state.extra.contains(&p) {
+            state.extra.push(p);
+        }
+    }
+    let _ = std::fs::rename(state.dir().join("extras"), state.dir().join("extras.prev"));
     state.save();
     let lock_file = state.dir().join("running");
     let _ = std::fs::write(&lock_file, std::process::id().to_string());
@@ -344,7 +353,6 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             eprintln!("\nStopping after the jobs that are running; Ctrl-C again quits at once.");
         });
     }
-    clear_extras_done(&state.dir());
     let extras_file = state.dir().join("extras");
     if !o.json {
         tell(&state, &format!("Extra folders or files? Add --include PATH, or paths in {} while it runs.", extras_file.display()));
@@ -448,13 +456,14 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             }
         }
         if files.is_empty() {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(());
+            if !cancel.load(Ordering::Relaxed) {
+                return Err("No source files to audit here.".into());
             }
-            return Err("No source files to audit here.".into());
+            // Cancelled while waiting: fall through to the common stopped tail below.
+        } else {
+            run.map(&files);
+            advance(&state, 2);
         }
-        run.map(&files);
-        advance(&state, 2);
     }
     let start_watcher = |state: &Arc<Mutex<State>>, stop: &Arc<AtomicBool>| {
         let state = state.clone();
@@ -957,18 +966,6 @@ fn startup_extra(o: &Options, cwd: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     Ok(out)
-}
-
-/// Removes old `# done` markers at the start of a run (paths stay), so a resumed audit asks again.
-fn clear_extras_done(dir: &Path) {
-    let file = dir.join("extras");
-    let Ok(text) = std::fs::read_to_string(&file) else { return };
-    let kept: Vec<&str> = text.lines().filter(|l| l.trim() != "# done").collect();
-    let mut out = kept.join("\n");
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    let _ = std::fs::write(&file, out);
 }
 
 /// Whether the frontend finished asking for extra folders/files (wrote `# done` to the extras file).
@@ -1688,8 +1685,10 @@ fn ask(
     for p in CHILD_OFF {
         cmd.args(["--no-plugin", p]);
     }
-    if let Ok(list) = std::env::join_paths(roots) {
-        cmd.env("BLA_AUDIT_ROOTS", list);
+    if !roots.is_empty() {
+        if let Ok(list) = std::env::join_paths(roots) {
+            cmd.env("BLA_AUDIT_ROOTS", list);
+        }
     }
     cmd.args(["--", prompt]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;
@@ -1975,18 +1974,6 @@ mod tests {
         assert!(!names.iter().any(|n| n.ends_with("logo.png")), "a folder adds code/config files only: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("src/a.rs")), "the target is not added twice: {names:?}");
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// An old `# done` marker is cleared at the start of a run while paths already written stay.
-    #[test]
-    fn old_done_markers_are_cleared_on_resume() {
-        let dir = std::env::temp_dir().join(format!("bla-audit-done-{}", util::random_hex(6)));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("extras"), "/one\n# done\n/two\n").unwrap();
-        clear_extras_done(&dir);
-        assert_eq!(std::fs::read_to_string(dir.join("extras")).unwrap(), "/one\n/two\n");
-        assert!(!extras_done(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Relative entries in `extras` resolve against the audited target, not the folder the resume happens to run in.

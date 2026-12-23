@@ -185,7 +185,7 @@ impl Permissions {
 
     /// Secret-named files under these roots (the audited target and extra folders/files) may be read by the audit child.
     pub fn with_audit_roots(mut self, roots: Vec<std::path::PathBuf>) -> Permissions {
-        self.audit_roots = roots;
+        self.audit_roots = roots.into_iter().filter(|p| !p.as_os_str().is_empty()).collect();
         self
     }
 
