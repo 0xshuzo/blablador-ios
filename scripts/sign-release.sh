@@ -46,12 +46,15 @@ pem=$("$ssl" base64 -A -in "$work/release.der")
 for pin in docs/install.sh .github/workflows/apt.yml .github/workflows/blablador-review.yml; do
     grep -q "$pem" "$ROOT/$pin" || { echo "the key at $KEY is not the one pinned in $pin" >&2; exit 1; }
 done
-# The reusable workflow and GitLab template live in a second repository and pin the same key; fetch and check them too
-# so a rotation cannot pass here while consumers' review workflows reject every new release.
+# The reusable workflow and GitLab template live in a second repository and pin the same key; fetch and check their
+# default branch too. Consumers pinned to an older commit SHA must re-pin to the updated commit as part of the rotation
+# (see docs/development/releases.md), so this only checks the upstream files.
 for pin in .github/workflows/blablador-review.yml gitlab/blablador-review.yml; do
-    out="$work/review-$(basename "$pin")"
-    gh api -H "Accept: application/vnd.github.raw" "repos/HelmholtzAI-FZJ/blablador-review/contents/$pin" > "$out" 2>/dev/null ||
-        { echo "can't read HelmholtzAI-FZJ/blablador-review:$pin to check the pinned key" >&2; exit 1; }
+    out="$work/review-$(printf '%s' "$pin" | tr '/' '-')"
+    if ! gh api -H "Accept: application/vnd.github.raw" "repos/HelmholtzAI-FZJ/blablador-review/contents/$pin" > "$out"; then
+        echo "can't read HelmholtzAI-FZJ/blablador-review:$pin to check the pinned key" >&2
+        exit 1
+    fi
     grep -q "$pem" "$out" || { echo "the key at $KEY is not the one pinned in HelmholtzAI-FZJ/blablador-review:$pin" >&2; exit 1; }
 done
 mkdir "$work/files"
