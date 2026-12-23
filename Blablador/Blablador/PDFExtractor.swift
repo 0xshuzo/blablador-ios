@@ -61,7 +61,9 @@ enum PDFExtractor {
             guard let document = PDFDocument(url: url) else { throw ExtractionError.unreadable }
             var pages: [String] = []
             var ocrCount = 0
-            for index in 0..<document.pageCount {
+            var totalCharacters = 0
+            let maxCharacters = 1_000_000
+            for index in 0..<min(document.pageCount, 500) {
                 try Task.checkCancellation()
                 guard let page = document.page(at: index) else { continue }
                 var text = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -72,7 +74,14 @@ enum PDFExtractor {
                         ocrCount += 1
                     }
                 }
-                if !text.isEmpty { pages.append("[Page \(index + 1)]\n\(text)") }
+                if !text.isEmpty {
+                    let room = maxCharacters - totalCharacters
+                    if room <= 0 { pages.append("[The rest of the document was cut: too much text.]"); break }
+                    let piece = text.count > room ? String(text.prefix(room)) : text
+                    totalCharacters += piece.count
+                    pages.append("[Page \(index + 1)]\n\(piece)")
+                    if piece.count < text.count { pages.append("[The rest of the document was cut: too much text.]"); break }
+                }
             }
             guard !pages.isEmpty else { throw ExtractionError.empty }
             return DocumentAttachment(
@@ -135,10 +144,11 @@ enum PDFExtractor {
         let row = try! NSRegularExpression(pattern: #"<tr[^>]*>([\s\S]*?)</tr>"#, options: .caseInsensitive)
         let cell = try! NSRegularExpression(pattern: #"<t([hd])[^>]*>([\s\S]*?)</t[hd]>"#, options: .caseInsensitive)
         func clean(_ html: String) -> String {
-            html.replacingOccurrences(of: #"<br\s*/?>"#, with: "<br>", options: [.regularExpression, .caseInsensitive])
-                .replacingOccurrences(of: #"<(?!br>)[^>]+>"#, with: "", options: .regularExpression)
-                .replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&lt;", with: "<")
+            // Decode entities first, then strip tags: decoding after stripping could turn &lt;script&gt; into markup text.
+            html.replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&lt;", with: "<")
                 .replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&nbsp;", with: " ")
+                .replacingOccurrences(of: #"<br\s*/?>"#, with: "<br>", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: #"<(?!br>)[^>]+>"#, with: "", options: [.regularExpression])
                 .replacingOccurrences(of: "|", with: "\\|")
                 .components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ")
                 .trimmingCharacters(in: .whitespaces)
@@ -163,8 +173,10 @@ enum PDFExtractor {
     /// Renders a page to a bitmap at roughly 200 dpi, which Vision reads well.
     private static func render(_ page: PDFPage) -> CGImage? {
         let bounds = page.bounds(for: .mediaBox)
-        let scale = min(200.0 / 72.0, 4096 / max(bounds.width, bounds.height, 1))
-        let width = Int(bounds.width * scale), height = Int(bounds.height * scale)
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else { return nil }
+        let scale = min(200.0 / 72.0, 4096 / max(bounds.width, bounds.height))
+        guard scale.isFinite, scale > 0 else { return nil }
+        let width = Int((bounds.width * scale).rounded()), height = Int((bounds.height * scale).rounded())
         guard width > 0, height > 0,
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpaceCreateDeviceRGB(),

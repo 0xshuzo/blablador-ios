@@ -572,11 +572,20 @@ struct BlabladorAPI {
     static let reasoningFields = ["reasoning_content", "reasoning"]
 
     /// Endpoints that refused reasoning in messages during this session; their later requests leave it out.
+    private static let reasoningRejectedLock = NSLock()
     nonisolated(unsafe) static var reasoningRejectedEndpoints: Set<String> = []
 
     static var reasoningRejected: Bool {
-        get { reasoningRejectedEndpoints.contains(endpoint) }
-        set { if newValue { reasoningRejectedEndpoints.insert(endpoint) } else { reasoningRejectedEndpoints.remove(endpoint) } }
+        get {
+            reasoningRejectedLock.lock()
+            defer { reasoningRejectedLock.unlock() }
+            return reasoningRejectedEndpoints.contains(endpoint)
+        }
+        set {
+            reasoningRejectedLock.lock()
+            defer { reasoningRejectedLock.unlock() }
+            if newValue { reasoningRejectedEndpoints.insert(endpoint) } else { reasoningRejectedEndpoints.remove(endpoint) }
+        }
     }
 
     static func hasReasoning(_ messages: [[String: Any]]) -> Bool {

@@ -350,10 +350,30 @@ enum SystemActions {
             try process.run()
             let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
-            let output = out.fileHandleForReading.readDataToEndOfFile()
-            let errors = err.fileHandleForReading.readDataToEndOfFile()
+            // Drain both pipes concurrently and keep at most 512 KB of each, so a talkative program cannot grow
+            // memory without bound or deadlock on a full pipe.
+            let lock = NSLock()
+            var outData = Data(), errData = Data()
+            let group = DispatchGroup()
+            let cap = 512 * 1024
+            group.enter()
+            DispatchQueue.global().async {
+                while let chunk = try? out.fileHandleForReading.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                    lock.lock(); if outData.count < cap { outData.append(chunk.prefix(cap - outData.count)) }; lock.unlock()
+                }
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global().async {
+                while let chunk = try? err.fileHandleForReading.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                    lock.lock(); if errData.count < cap { errData.append(chunk.prefix(cap - errData.count)) }; lock.unlock()
+                }
+                group.leave()
+            }
             process.waitUntilExit()
+            _ = group.wait(timeout: .now() + 1)
             deadline.cancel()
+            lock.lock(); let output = outData, errors = errData; lock.unlock()
             let text = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if process.terminationReason == .uncaughtSignal { throw ActionError.message("Stopped after \(Int(timeout)) seconds.") }
             if process.terminationStatus != 0 {
