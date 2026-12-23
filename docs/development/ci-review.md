@@ -1,6 +1,6 @@
 # Blablador code review in your repository
 
-Blablador can review pull requests (GitHub) and merge requests (GitLab) with `bla`. No Claude or Anthropic service is used: the reviewer is Blablador's own model through `bla`, running with read-only tools. The reusable workflow and GitLab CI template live in [HelmholtzAI-FZJ/blablador-review](https://github.com/HelmholtzAI-FZJ/blablador-review); this repository's own pull requests use the copy in [.github/workflows/blablador-review.yml](../../.github/workflows/blablador-review.yml).
+Blablador can review pull requests (GitHub) and merge requests (GitLab) with `bla`: the reviewer is Blablador's own model through `bla`, running with read-only tools. The reusable workflow and GitLab CI template live in [HelmholtzAI-FZJ/blablador-review](https://github.com/HelmholtzAI-FZJ/blablador-review); this repository's own pull requests use the copy in [.github/workflows/blablador-review.yml](../../.github/workflows/blablador-review.yml).
 
 You need a Blablador API key (`BLABLADOR_API_KEY`). See [API access](https://surak.github.io/blablador-ios/model-shims.html) or ask for a key at the JSC token service.
 
