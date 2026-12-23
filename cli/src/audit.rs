@@ -176,7 +176,7 @@ struct State {
     #[serde(default)]
     attempted_units: Option<usize>,
     /// Unresolved paths from the extras file, retried on later polls without re-walking folders.
-    #[serde(skip)]
+    #[serde(default)]
     pending_extra: Vec<String>,
 }
 
@@ -324,15 +324,23 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     }
     // Old extras (paths and any # done marker) are folded into the state and the file moved aside before the new
     // run advertises it: no truncation of a file another process may still be appending to, and a resume asks again.
+    let mut old_file_read = false;
     if let Ok((old_extras, old_unresolved)) = read_extra_file(&state.dir(), &state.target) {
+        old_file_read = true;
         for p in old_extras {
             if !state.extra.contains(&p) {
                 state.extra.push(p);
             }
         }
-        state.pending_extra = old_unresolved;
+        for line in old_unresolved {
+            if !state.pending_extra.contains(&line) {
+                state.pending_extra.push(line);
+            }
+        }
     }
-    let _ = std::fs::rename(state.dir().join("extras"), state.dir().join("extras.prev"));
+    if old_file_read {
+        let _ = std::fs::rename(state.dir().join("extras"), state.dir().join("extras.prev"));
+    }
     state.save();
     let lock_file = state.dir().join("running");
     let _ = std::fs::write(&lock_file, std::process::id().to_string());
@@ -1087,11 +1095,13 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
         return false;
     }
     let mut extra_changed = false;
+    let mut file_changed = false;
     if !same {
         match read_extra_file(&dir, &target) {
             Ok((from_file, unresolved)) => {
                 s.extra_sig = Some(sig);
                 s.pending_extra = unresolved;
+                file_changed = true;
                 for p in from_file {
                     if !s.extra.contains(&p) {
                         s.extra.push(p);
@@ -1105,9 +1115,11 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
         }
     }
     let pending = std::mem::take(&mut s.pending_extra);
+    let mut pending_resolved = false;
     for line in pending {
         match extra_path(&line, &target) {
             Ok(p) => {
+                pending_resolved = true;
                 if !s.extra.contains(&p) {
                     s.extra.push(p);
                     extra_changed = true;
@@ -1115,6 +1127,12 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
             }
             Err(_) => s.pending_extra.push(line),
         }
+    }
+    if !extra_changed && !pending_resolved {
+        if file_changed {
+            s.save();
+        }
+        return false;
     }
     if s.units.is_empty() {
         if extra_changed {
@@ -1291,21 +1309,24 @@ impl engine::Exec for Audit<'_> {
         let live_file = working.join(format!("{name}.json"));
         let head = serde_json::json!({"key": job.key, "label": job.label, "model": model});
         let prompt = self.prompts.get(&job.key).map(String::as_str).unwrap_or_default();
-        // Compact root list: explicitly selected extra paths (files or folders), never the target or its ancestors.
-        let roots: Vec<PathBuf> = {
+        // Only the exact extra files included in the audit may be read as secret-named files; a file list avoids env
+        // size limits and never grants a whole selected folder (which could hide ~/.ssh or .aws/credentials).
+        let allow_file = {
             let s = self.runner.state.lock().unwrap();
-            let target = s.target.canonicalize().unwrap_or_else(|_| s.target.clone());
-            let mut roots: Vec<PathBuf> = s
-                .extra
+            let mut allowed: Vec<String> = s
+                .units
                 .iter()
-                .filter_map(|p| p.canonicalize().ok())
-                .filter(|p| !target.starts_with(p))
+                .flat_map(|u| u.files.iter())
+                .filter(|f| Path::new(f).is_absolute())
+                .cloned()
                 .collect();
-            roots.sort();
-            roots.dedup();
-            roots
+            allowed.sort();
+            allowed.dedup();
+            let path = s.dir().join("allowed-extras");
+            let _ = std::fs::write(&path, allowed.join("\n"));
+            path
         };
-        let result = ask(model, prompt, &self.target, &roots, &log, None, &self.runner.cancel, stop, Some((live_file.clone(), head)));
+        let result = ask(model, prompt, &self.target, &allow_file, &log, None, &self.runner.cancel, stop, Some((live_file.clone(), head)));
         let _ = std::fs::remove_file(&live_file);
         if let Some(n) = self.running.lock().unwrap().get_mut(&job.key) {
             *n -= 1;
@@ -1731,7 +1752,7 @@ fn ask(
     model: &str,
     prompt: &str,
     cwd: &Path,
-    roots: &[PathBuf],
+    allow_file: &Path,
     log: &Path,
     limit: Option<Duration>,
     cancel: &AtomicBool,
@@ -1744,10 +1765,8 @@ fn ask(
     for p in CHILD_OFF {
         cmd.args(["--no-plugin", p]);
     }
-    if !roots.is_empty() {
-        if let Ok(list) = std::env::join_paths(roots) {
-            cmd.env("BLA_AUDIT_ROOTS", list);
-        }
+    if allow_file.is_file() {
+        cmd.env("BLA_AUDIT_ALLOW_FILE", allow_file);
     }
     cmd.args(["--", prompt]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;
