@@ -353,6 +353,17 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         emit(serde_json::json!({"type": "ask_extras", "id": state.id, "target": state.target, "audit_dir": state.dir()}));
     }
     eprintln!("Audit {} of {}", state.id, state.target.display());
+    let target_c = state.target.canonicalize().unwrap_or_else(|_| state.target.clone());
+    let skipped: Vec<String> = state
+        .extra
+        .iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .filter(|p| p.is_dir() && target_c.starts_with(p))
+        .map(|p| p.display().to_string())
+        .collect();
+    if !skipped.is_empty() {
+        tell(&state, &format!("Skipping extra folder(s) that contain the audited target: {}", skipped.join(", ")));
+    }
     say(&format!("core: {}", state.roster.core.join(", ")));
     if !state.roster.extra.is_empty() {
         say(&format!("extra hunters: {}", state.roster.extra.join(", ")));
@@ -469,7 +480,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         let mut files = with_extras(&state, &target_files);
         // If the target has no code yet, the picker/prompt may be the only source: wait a little for an extra path
         // instead of failing before the user can answer.
-        let interactive = o.json || stdin_terminal;
+        let interactive = stdin_terminal || (o.json && std::env::var_os("BLA_AUDIT_ASK_EXTRAS").is_some());
         if files.is_empty() && interactive {
             // Wait until the picker/prompt answers, the user skips (`# done`), the audit is cancelled, or a crashed
             // consumer times out (120 s) instead of hanging a script forever.
@@ -1098,12 +1109,13 @@ fn extra_files(target: &Path, extra: &[PathBuf], existing: &[(String, u64)]) -> 
     for extra in extra {
         let Ok(canon) = extra.canonicalize() else { continue };
         if canon.is_dir() {
-            // A folder equal to, containing or inside the target would re-expose the target's ignored secrets (e.g.
-            // .env) because extra folders are walked without gitignore filtering. Explicitly named files are allowed.
-            if target_canon.starts_with(&canon) || canon.starts_with(&target_canon) {
+            // A folder containing the target is skipped; a folder inside the target is walked with the target's
+            // gitignore filtering so its ignored secrets (.env) are not exposed, while tracked config is still audited.
+            if target_canon.starts_with(&canon) {
                 continue;
             }
-            for (rel, size) in list_extra_dir(&canon) {
+            let listed = if canon.starts_with(&target_canon) { list_files(&canon) } else { list_extra_dir(&canon) };
+            for (rel, size) in listed {
                 let full = canon.join(&rel);
                 if known.insert(file_key(target, &full.to_string_lossy())) {
                     out.push((display_path(&full), size));

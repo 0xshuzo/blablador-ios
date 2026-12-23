@@ -278,6 +278,7 @@ impl Audit {
         if !api.endpoint.is_empty() {
             cmd.env("BLABLADOR_ENDPOINT", &api.endpoint);
         }
+        cmd.env("BLA_AUDIT_ASK_EXTRAS", "1");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
