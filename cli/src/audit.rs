@@ -175,6 +175,9 @@ struct State {
     /// Units a hunting pass has considered (snapshot size), so new units trigger a hunt while failed ones don't loop.
     #[serde(default)]
     attempted_units: Option<usize>,
+    /// Unresolved paths from the extras file, retried on later polls without re-walking folders.
+    #[serde(skip)]
+    pending_extra: Vec<String>,
 }
 
 /// Where audits keep their folders: a work folder each, `BLA_HOME/work/audit/<id>/`.
@@ -321,11 +324,13 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     }
     // Old extras (paths and any # done marker) are folded into the state and the file moved aside before the new
     // run advertises it: no truncation of a file another process may still be appending to, and a resume asks again.
-    let (old_extras, _) = read_extra_file(&state.dir(), &state.target);
-    for p in old_extras {
-        if !state.extra.contains(&p) {
-            state.extra.push(p);
+    if let Ok((old_extras, old_unresolved)) = read_extra_file(&state.dir(), &state.target) {
+        for p in old_extras {
+            if !state.extra.contains(&p) {
+                state.extra.push(p);
+            }
         }
+        state.pending_extra = old_unresolved;
     }
     let _ = std::fs::rename(state.dir().join("extras"), state.dir().join("extras.prev"));
     state.save();
@@ -458,10 +463,13 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             // Wait until the picker/prompt answers, the user skips (`# done`), the audit is cancelled, or a crashed
             // consumer times out (120 s) instead of hanging a script forever.
             let deadline = Instant::now() + Duration::from_secs(120);
-            while files.is_empty() && !cancel.load(Ordering::Relaxed) && !extras_done(&dir) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(200));
+            while files.is_empty() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
                 refresh_extra(&state);
                 files = with_extras(&state, &target_files);
+                if !files.is_empty() || extras_done(&dir) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
         if files.is_empty() {
@@ -992,17 +1000,21 @@ fn append_extra(file: &Path, line: &str) -> std::io::Result<()> {
 
 /// Paths written into the audit's `extras` file, one per line (relative ones resolve against the audited target, so
 /// a resume from another folder finds the same files).
-fn read_extra_file(dir: &Path, target: &Path) -> (Vec<PathBuf>, bool) {
-    let Ok(text) = std::fs::read_to_string(dir.join("extras")) else { return (Vec::new(), true) };
+fn read_extra_file(dir: &Path, target: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<String>)> {
+    let text = match std::fs::read_to_string(dir.join("extras")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) => return Err(e),
+    };
     let mut paths = Vec::new();
-    let mut all_ok = true;
+    let mut unresolved = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         match extra_path(line, target) {
             Ok(path) => paths.push(path),
-            Err(_) => all_ok = false,
+            Err(_) => unresolved.push(line.to_string()),
         }
     }
-    (paths, all_ok)
+    Ok((paths, unresolved))
 }
 
 /// A file's identity on disk, for avoiding duplicates between the target and extra folders.
@@ -1069,19 +1081,39 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
             (m.len(), modified)
         })
         .unwrap_or((0, 0));
-    let (from_file, all_ok) = read_extra_file(&dir, &target);
     let mut s = state.lock().unwrap();
-    if s.extra_sig == Some(sig) && all_ok {
+    let same = s.extra_sig == Some(sig);
+    if same && s.pending_extra.is_empty() {
         return false;
     }
-    if all_ok {
-        s.extra_sig = Some(sig);
-    }
     let mut extra_changed = false;
-    for p in from_file {
-        if !s.extra.contains(&p) {
-            s.extra.push(p);
-            extra_changed = true;
+    if !same {
+        match read_extra_file(&dir, &target) {
+            Ok((from_file, unresolved)) => {
+                s.extra_sig = Some(sig);
+                s.pending_extra = unresolved;
+                for p in from_file {
+                    if !s.extra.contains(&p) {
+                        s.extra.push(p);
+                        extra_changed = true;
+                    }
+                }
+            }
+            Err(_) => {
+                // Invalid UTF-8 or permissions: don't cache, so a later poll can read it once fixed.
+            }
+        }
+    }
+    let pending = std::mem::take(&mut s.pending_extra);
+    for line in pending {
+        match extra_path(&line, &target) {
+            Ok(p) => {
+                if !s.extra.contains(&p) {
+                    s.extra.push(p);
+                    extra_changed = true;
+                }
+            }
+            Err(_) => s.pending_extra.push(line),
         }
     }
     if s.units.is_empty() {
@@ -1259,16 +1291,15 @@ impl engine::Exec for Audit<'_> {
         let live_file = working.join(format!("{name}.json"));
         let head = serde_json::json!({"key": job.key, "label": job.label, "model": model});
         let prompt = self.prompts.get(&job.key).map(String::as_str).unwrap_or_default();
-        // Only the extra files actually selected for audit get the secret-read exception, not whole trees and never the
-        // target (unless a file inside it was explicitly included, which shows up as an absolute extra unit file).
+        // Compact root list: explicitly selected extra paths (files or folders), never the target or its ancestors.
         let roots: Vec<PathBuf> = {
             let s = self.runner.state.lock().unwrap();
+            let target = s.target.canonicalize().unwrap_or_else(|_| s.target.clone());
             let mut roots: Vec<PathBuf> = s
-                .units
+                .extra
                 .iter()
-                .flat_map(|u| u.files.iter())
-                .filter(|f| Path::new(f).is_absolute())
-                .map(PathBuf::from)
+                .filter_map(|p| p.canonicalize().ok())
+                .filter(|p| !target.starts_with(p))
                 .collect();
             roots.sort();
             roots.dedup();
@@ -1430,16 +1461,14 @@ impl Runner {
         }
         let skipped = jobs.len().saturating_sub(s.budget.saturating_sub(s.hunted.len()));
         jobs.truncate(s.budget.saturating_sub(s.hunted.len()));
-        tell(
-            &s,
-            &format!(
-                "Audit 2/5: {} hunting jobs over {} units{}",
-                jobs.len(),
-                s.units.len(),
-                if skipped > 0 { format!(" ({skipped} over the budget left out)") } else { String::new() }
-            ),
-        );
-        let ran = !jobs.is_empty();
+        if jobs.is_empty() {
+            if skipped > 0 {
+                tell(&s, &format!("Audit 2/5: 0 hunting jobs over {} units ({skipped} over the budget left out)", s.units.len()));
+            }
+            return false;
+        }
+        tell(&s, &format!("Audit 2/5: {} hunting jobs over {} units{}", jobs.len(), s.units.len(), if skipped > 0 { format!(" ({skipped} over the budget left out)") } else { String::new() }));
+        let ran = true;
         let all_known: Vec<String> = s.units.iter().flat_map(|u| u.files.iter().cloned()).collect();
         let unit_files: Vec<Vec<String>> = s.units.iter().map(|u| u.files.clone()).collect();
         self.run(jobs, |job, done| {
@@ -1610,7 +1639,7 @@ fn lenses_for(u: &Unit, focus: &[String]) -> Vec<&'static str> {
     let ext = |e: &[&str]| u.files.iter().any(|f| e.iter().any(|x| f.to_ascii_lowercase().ends_with(x)));
     let manifests = u.files.iter().any(|f| {
         let l = f.to_ascii_lowercase();
-        l.starts_with(".github/")
+        l.starts_with(".github/") || l.contains("/.github/")
             || l.ends_with("cargo.toml")
             || l.ends_with("package.json")
             || l.ends_with(".gradle")
@@ -1645,7 +1674,7 @@ fn manifests(root: &Path, files: &[(String, u64)]) -> String {
     let mut out = String::new();
     let wanted = |f: &str| {
         let name = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
-        f.matches('/').count() <= 2
+        (f.matches('/').count() <= 2 || Path::new(f).is_absolute())
             && (name.starts_with("readme")
                 || [
                     "cargo.toml",
@@ -2018,7 +2047,39 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("extras"), "config\n").unwrap();
         let target = target.canonicalize().unwrap();
-        assert_eq!(read_extra_file(&dir, &target).0, vec![target.join("config").canonicalize().unwrap()]);
+        assert_eq!(read_extra_file(&dir, &target).unwrap().0, vec![target.join("config").canonicalize().unwrap()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An extras path that does not exist yet is retried even when the extras file itself has not changed.
+    #[test]
+    fn an_unresolved_extra_path_is_retried_when_it_appears() {
+        let root = std::env::temp_dir().join(format!("bla-audit-pending-{}", util::random_hex(6)));
+        let target = root.join("project");
+        let config = root.join("later-config");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.rs"), "fn a() {}").unwrap();
+        let target = target.canonicalize().unwrap();
+        let id = format!("20990101-000001-{}", util::random_hex(4));
+        let state = Arc::new(Mutex::new(State {
+            id: id.clone(),
+            target: target.clone(),
+            units: rules::units(&list_files(&target), UNIT_BYTES),
+            ..Default::default()
+        }));
+        let dir = state.lock().unwrap().dir();
+        state.lock().unwrap().save();
+        std::fs::write(dir.join("extras"), format!("{}\n", config.display())).unwrap();
+        assert!(!refresh_extra(&state), "the missing path adds nothing yet");
+        assert!(!state.lock().unwrap().pending_extra.is_empty());
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("settings.yaml"), "x: 1\n").unwrap();
+        assert!(refresh_extra(&state), "the same extras file is retried once the path exists");
+        let s = state.lock().unwrap();
+        let want = config.canonicalize().unwrap().join("settings.yaml").to_string_lossy().replace('\\', "/");
+        assert!(s.units.iter().flat_map(|u| &u.files).any(|f| f == &want), "{:?}", s.units);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
     }
 
