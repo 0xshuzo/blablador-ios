@@ -172,10 +172,12 @@ struct State {
     /// Signature of the `extras` file last read, so the watcher doesn't list extra folders every half second.
     #[serde(skip)]
     extra_sig: Option<(u64, u128)>,
-    /// Number of units hunting has accounted for (answered or attempted), so new extras trigger a new hunt while failed
-    /// jobs stay for a manual resume.
+    /// Units whose hunting jobs have all been answered; None on states saved before extra folders existed.
     #[serde(default)]
-    hunted_units: usize,
+    hunted_units: Option<usize>,
+    /// Units a hunting pass has considered (snapshot size), so new units trigger a hunt while failed ones don't loop.
+    #[serde(default)]
+    attempted_units: Option<usize>,
 }
 
 /// Where audits keep their folders: a work folder each, `BLA_HOME/work/audit/<id>/`.
@@ -344,9 +346,6 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             eprintln!("\nStopping after the jobs that are running; Ctrl-C again quits at once.");
         });
     }
-    if all_files(&state).is_empty() {
-        return Err("No source files to audit here.".into());
-    }
     let extras_file = state.dir().join("extras");
     if !o.json {
         tell(&state, &format!("Extra folders or files? Add --include PATH, or paths in {} while it runs.", extras_file.display()));
@@ -381,6 +380,13 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         });
     }
     let state = Arc::new(Mutex::new(state));
+    {
+        let mut s = state.lock().unwrap();
+        if s.hunted_units.is_none() {
+            s.hunted_units = Some(completed_units(&s));
+            s.attempted_units = Some(s.units.len());
+        }
+    }
     // Jobs left half-done by an earlier, interrupted run are not running now.
     let dir = state.lock().unwrap().dir();
     let _ = std::fs::remove_dir_all(dir.join("working"));
@@ -409,7 +415,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     if (3..5).contains(&phase(&state)) && !cancel.load(Ordering::Relaxed) {
         refresh_extra(&state);
         let mut s = state.lock().unwrap();
-        if s.units.len() > s.hunted_units {
+        if s.hunted_units.unwrap_or(0) < s.units.len() {
             s.phase = 2;
             s.planned = false;
             s.save();
@@ -428,7 +434,21 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     // are picked up before the map and while hunting; models keep reading the target while the question is open.
     if phase(&state) == 1 && !cancel.load(Ordering::Relaxed) {
         refresh_extra(&state);
-        let files = all_files(&state.lock().unwrap());
+        let mut files = all_files(&state.lock().unwrap());
+        // If the target has no code yet, the picker/prompt may be the only source: wait a little for an extra path
+        // instead of failing before the user can answer.
+        let interactive = o.json || std::io::stdin().is_terminal();
+        if files.is_empty() && interactive {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while files.is_empty() && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                refresh_extra(&state);
+                files = all_files(&state.lock().unwrap());
+            }
+        }
+        if files.is_empty() {
+            return Err("No source files to audit here.".into());
+        }
         run.map(&files);
         advance(&state, 2);
     }
@@ -461,7 +481,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             if !cancel.load(Ordering::Relaxed) {
                 {
                     let mut s = state.lock().unwrap();
-                    s.hunted_units = s.units.len();
+                    s.hunted_units = Some(completed_units(&s));
                     s.save();
                 }
                 advance(&state, 3);
@@ -487,7 +507,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             refresh_extra(&state);
             let new_units = {
                 let s = state.lock().unwrap();
-                s.units.len() > s.hunted_units
+                s.units.len() > s.attempted_units.unwrap_or(0)
             };
             if !cancel.load(Ordering::Relaxed) && new_units {
                 let mut s = state.lock().unwrap();
@@ -998,6 +1018,25 @@ fn all_files(state: &State) -> Vec<(String, u64)> {
     files
 }
 
+/// Units whose every hunting job got an answer. Failed or budget-skipped jobs leave their unit out, so a resume can
+/// pick them up without the phase-4 loop retrying failed jobs forever.
+fn completed_units(s: &State) -> usize {
+    let hunters = s.roster.all();
+    if hunters.is_empty() {
+        return s.units.len();
+    }
+    s.units
+        .iter()
+        .enumerate()
+        .filter(|(ui, u)| {
+            lenses_for(u, &s.focus).into_iter().enumerate().all(|(li, lens)| {
+                let copies = if u.priority >= 4 && li < 2 { 2 } else { 1 };
+                (0..copies).all(|c| s.hunted.contains(&format!("hunt-{ui}-{lens}-{c}")))
+            })
+        })
+        .count()
+}
+
 /// Reads new paths from the audit's `extras` file, adds their files as new units (priority 3, not in the map), saves
 /// the state and tells the chats what was added. Safe to call from the watcher thread.
 fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
@@ -1306,6 +1345,9 @@ impl Runner {
 
     fn hunt(&self) -> bool {
         let s = self.state.lock().unwrap().clone();
+        // Units considered by this pass; a unit appended by the watcher afterwards is not counted, so the next pass
+        // picks it up.
+        self.state.lock().unwrap().attempted_units = Some(s.units.len());
         let hunters = s.roster.all();
         let mut jobs = Vec::new();
         let mut turn = 0usize;

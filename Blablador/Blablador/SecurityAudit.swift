@@ -237,6 +237,7 @@ final class SecurityAudit: ObservableObject {
         phase = nil; progress = ""; result = nil; stopped = false; error = nil
         buffer = Data(); sawJSON = false; refusal = ""
         extrasAsked = false
+        extrasPanelOpen = false
         guard let bla = Self.executable else { error = Self.cannotAudit; show(finished: true); return }
 
         let process = Process()
@@ -300,7 +301,6 @@ final class SecurityAudit: ObservableObject {
         case let .start(id, _): auditID = id
         case let .askExtras(_, dir):
             if !extrasAsked, !dir.isEmpty {
-                extrasAsked = true
                 askExtraFolders(URL(fileURLWithPath: dir))
             }
         case let .event(text): events.append(text); show()
@@ -326,6 +326,7 @@ final class SecurityAudit: ObservableObject {
     /// which the running audit polls.
     private func askExtraFolders(_ dir: URL) {
         guard !extrasPanelOpen else { return }
+        extrasAsked = true
         extrasPanelOpen = true
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -349,9 +350,10 @@ final class SecurityAudit: ObservableObject {
                 }
                 let data = Data(added.utf8)
                 let written = data.withUnsafeBytes { write(fd, $0.baseAddress, data.count) }
+                let savedErrno = errno
                 close(fd)
                 if written != data.count {
-                    self?.events.append("Couldn't add extra folders to the audit: \(String(cString: strerror(errno)))")
+                    self?.events.append("Couldn't add extra folders to the audit: \(String(cString: strerror(savedErrno)))")
                     self?.show()
                 }
             }
