@@ -111,7 +111,35 @@ fn audit_args(args: &str, cwd: &std::path::Path) -> String {
             return quote(&path.to_string_lossy());
         }
     }
-    whole.split_whitespace().map(quote).collect::<Vec<_>>().join(" ")
+    // Shell-like words: quoted paths (`"/path with spaces"`, `'~/My Project'`) stay one argument.
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote_char: Option<char> = None;
+    let mut started = false;
+    for c in whole.chars() {
+        match quote_char {
+            Some(q) if c == q => quote_char = None,
+            Some(_) => cur.push(c),
+            None if c == '\'' || c == '"' => {
+                quote_char = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(cur);
+    }
+    words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -125,6 +153,8 @@ mod tests {
         assert_eq!(super::audit_args(&dir.to_string_lossy(), &cwd), format!("'{}'", dir.display()));
         assert_eq!(super::audit_args("src; rm -rf x", &cwd), "'src;' 'rm' '-rf' 'x'");
         assert_eq!(super::audit_args("--resume 20261217-x", &cwd), "'--resume' '20261217-x'");
+        assert_eq!(super::audit_args(r#"--include "/path with spaces/cfg""#, &cwd), "'--include' '/path with spaces/cfg'");
+        assert_eq!(super::audit_args("--include '~/My Project'", &cwd), "'--include' '~/My Project'");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

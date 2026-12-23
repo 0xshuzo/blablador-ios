@@ -569,6 +569,20 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             if !cancel.load(Ordering::Relaxed) && !state.lock().unwrap().planned {
                 run.plan();
             }
+            refresh_extra(&state);
+            new_units = {
+                let s = state.lock().unwrap();
+                s.units.len() > s.attempted_units.unwrap_or(0)
+            };
+            if !cancel.load(Ordering::Relaxed) && new_units {
+                let mut s = state.lock().unwrap();
+                s.phase = 2;
+                s.planned = false;
+                s.save();
+                watch_stop.store(false, Ordering::Relaxed);
+                watcher = Some(start_watcher(&state, &watch_stop));
+                continue;
+            }
             if !cancel.load(Ordering::Relaxed) {
                 advance(&state, 5);
             }
@@ -1347,6 +1361,12 @@ impl engine::Exec for Audit<'_> {
                 .filter(|f| Path::new(f).is_absolute())
                 .cloned()
                 .collect();
+            // Explicitly named files stay readable even when they are already listed relative to the target.
+            for p in &s.extra {
+                if p.is_file() {
+                    allowed.push(display_path(p));
+                }
+            }
             allowed.sort();
             allowed.dedup();
             // Per-attempt file: concurrent jobs never rewrite a file another child is reading.
@@ -2082,6 +2102,8 @@ mod tests {
         assert!(!names.iter().any(|n| n.ends_with("src/a.rs")), "the target is not added twice: {names:?}");
         // An extra folder inside the target is skipped so its gitignored files are not exposed; an explicitly named
         // file inside the target is still audited.
+        std::fs::create_dir_all(target.join("config")).unwrap();
+        std::fs::write(target.join("config/ignored.env"), "SECRET=1\n").unwrap();
         std::fs::write(target.join(".env"), "SECRET=1\n").unwrap();
         let inside = extra_files(&target, &[target.join("config")], &existing);
         assert!(inside.is_empty(), "extras inside the target are skipped: {inside:?}");
