@@ -6,9 +6,9 @@
 #   scripts/sign-release.sh vX.Y.Z
 #
 # The key: ~/.config/blablador/release-ed25519.pem, or BLA_RELEASE_KEY. It never goes to CI or GitHub. Its public
-# half is pinned in cli/src/update.rs, docs/install.sh, .github/workflows/apt.yml and
-# .github/workflows/blablador-review.yml; a new key goes there a release before it signs. The reusable workflow and
-# GitLab template in HelmholtzAI-FZJ/blablador-review pin it too and are updated by hand (not checked here).
+# half is pinned in cli/src/update.rs, docs/install.sh, .github/workflows/apt.yml,
+# .github/workflows/blablador-review.yml and the reusable files in HelmholtzAI-FZJ/blablador-review
+# (.github/workflows/blablador-review.yml and gitlab/blablador-review.yml); a new key goes there a release before it signs.
 #
 # What is signed is what this computer downloaded from the release just now: every file CI built must carry
 # GitHub's attestation that this repository's workflows made it, and the files uploaded by hand (the Mac app and the
@@ -45,6 +45,14 @@ pem=$("$ssl" base64 -A -in "$work/release.der")
 [ ${#pem} -eq 60 ] || exit 1
 for pin in docs/install.sh .github/workflows/apt.yml .github/workflows/blablador-review.yml; do
     grep -q "$pem" "$ROOT/$pin" || { echo "the key at $KEY is not the one pinned in $pin" >&2; exit 1; }
+done
+# The reusable workflow and GitLab template live in a second repository and pin the same key; fetch and check them too
+# so a rotation cannot pass here while consumers' review workflows reject every new release.
+for pin in .github/workflows/blablador-review.yml gitlab/blablador-review.yml; do
+    out="$work/review-$(basename "$pin")"
+    gh api -H "Accept: application/vnd.github.raw" "repos/HelmholtzAI-FZJ/blablador-review/contents/$pin" > "$out" 2>/dev/null ||
+        { echo "can't read HelmholtzAI-FZJ/blablador-review:$pin to check the pinned key" >&2; exit 1; }
+    grep -q "$pem" "$out" || { echo "the key at $KEY is not the one pinned in HelmholtzAI-FZJ/blablador-review:$pin" >&2; exit 1; }
 done
 mkdir "$work/files"
 gh release download "$TAG" -R "$REPO" -D "$work/files"

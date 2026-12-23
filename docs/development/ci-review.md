@@ -35,7 +35,7 @@ jobs:
 
 Set `BLABLADOR_API_KEY` as a repository (or organization) secret. The called workflow runs automatically on non-draft pull requests from the same repository, and again when an OWNER, MEMBER or COLLABORATOR comments `/blablador-review` on a pull request. It installs a pinned, signed `bla` release from the repository given in `bla_repository`, reviews the pull request head with `model` (default `deepseek-v4.1-flash-at-hzdr`), and posts the review as a pull request comment. `model`, `bla_version` and `bla_repository` are optional `workflow_call` inputs with defaults (`deepseek-v4.1-flash-at-hzdr`, `v4.2.0`, `surak/blablador-ios`). Its read-only sandbox allows only `read`, `grep` and `glob`; shell, writes, network tools and reads outside the checkout are denied.
 
-Pin the `uses:` reference **in your workflow** to a commit SHA or release tag instead of `main`. This is a security requirement, not just change control: the called workflow receives `BLABLADOR_API_KEY`, so a change or force-push to the branch it references would run arbitrary code with that secret in every consuming repository. The workflow is also what this repository uses for its own pull requests, where the ruleset requires the `blablador-review` check.
+Pin the `uses:` reference **in your workflow** to a full commit SHA instead of `main` (or to a tag only if it is protected or immutable; ordinary tags can be moved). This is a security requirement, not just change control: the called workflow receives `BLABLADOR_API_KEY`, so a change or force-push to the ref it names would run arbitrary code with that secret in every consuming repository. The workflow is also what this repository uses for its own pull requests, where the ruleset requires the `blablador-review` check.
 
 ## GitLab
 
@@ -46,7 +46,7 @@ include:
   - remote: https://raw.githubusercontent.com/HelmholtzAI-FZJ/blablador-review/4f2cac6138dcba3567f58dae019dbac900841ce7/gitlab/blablador-review.yml
 ```
 
-Pin the raw URL to a commit SHA or release tag too. The template runs in your pipeline with `BLABLADOR_API_KEY` and `GITLAB_REVIEW_TOKEN` available, so pointing at mutable `main` lets any change to the upstream repository run code with those credentials in every consuming repository.
+Pin the raw URL to a full commit SHA too (or to an immutable/protected tag; ordinary tags can be moved). The template runs in your pipeline with `BLABLADOR_API_KEY` and `GITLAB_REVIEW_TOKEN` available, so pointing at mutable `main` or a movable tag lets any change to the upstream repository run code with those credentials in every consuming repository.
 
 Add these masked CI/CD variables (protected off so merge-request pipelines receive them):
 
@@ -67,4 +67,4 @@ blablador-review:
 
 Both integrations copy the pull request/merge request head as raw blobs, drop instruction files (`AGENTS.md`, `CLAUDE.md`, `.claude`, `.bla`, `.agents`, `.mcp.json`), symlinks and ignore/attribute files, and give `bla` only `read`, `grep` and `glob` tools inside the copy. This repository's own workflow also leaves out its vendored preview libraries. The diff and description are passed as untrusted data. The reviewer never receives the GitLab token; in GitHub it runs without the repository token.
 
-The review is a comment, not a required check in other repositories. In this repository, the `main` ruleset requires the `blablador-review` check. The release key that signs `SHA256SUMS.txt` is pinned in this repository's workflow, `docs/install.sh`, `cli/src/update.rs` and `.github/workflows/apt.yml`, and in the reusable templates in [HelmholtzAI-FZJ/blablador-review](https://github.com/HelmholtzAI-FZJ/blablador-review). `scripts/sign-release.sh` only checks the local pins; rotating the key is a manual step that must also update the two files in the external repository (see [Releases](releases.md)).
+The review is a comment, not a required check in other repositories. In this repository, the `main` ruleset requires the `blablador-review` check. The release key that signs `SHA256SUMS.txt` is pinned in this repository's workflow, `docs/install.sh`, `cli/src/update.rs` and `.github/workflows/apt.yml`, and in the reusable templates in [HelmholtzAI-FZJ/blablador-review](https://github.com/HelmholtzAI-FZJ/blablador-review). `scripts/sign-release.sh` checks those local pins and also fetches and checks the two external files (`.github/workflows/blablador-review.yml` and `gitlab/blablador-review.yml`); update all of them when rotating the key (see [Releases](releases.md)).
