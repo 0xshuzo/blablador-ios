@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(super::audit_args("--resume 20261217-x", &cwd), "'--resume' '20261217-x'");
         assert_eq!(super::audit_args(r#"--include "/path with spaces/cfg""#, &cwd), "'--include' '/path with spaces/cfg'");
         assert_eq!(super::audit_args("--include '~/My Project'", &cwd), "'--include' '~/My Project'");
-        assert_eq!(super::audit_args("--include /Users/O'Brien/cfg", &cwd), "'--include' '/Users/O'Brien/cfg'");
+        assert_eq!(super::audit_args("--include /Users/O'Brien/cfg", &cwd), "'--include' '/Users/O'\\''Brien/cfg'");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
