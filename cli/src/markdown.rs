@@ -32,8 +32,15 @@ struct Md {
     rows: Vec<Row>,
     pre: Vec<Pre>,
     runs: Runs,
+    /// One per run in `runs`: the URL the run is part of, for clickable links.
+    run_links: Vec<Option<String>>,
     styles: Vec<Style>,
-    links: Vec<String>,
+    /// Open non-table links/images: destination and whether it may be clicked (only http/https).
+    links: Vec<(String, bool)>,
+    /// One per open link/image: whether it pushed onto `links` (a table link or an image inside a link does not).
+    link_owned: Vec<bool>,
+    /// One per open link/image: destination shown after the label (empty in tables).
+    link_display: Vec<String>,
     lists: Vec<Option<u64>>,
     heading: Option<HeadingLevel>,
     code: Option<(String, String)>,
@@ -48,8 +55,11 @@ pub(super) fn markdown(text: &str, width: usize, first: &str, first_style: Style
         rows: Vec::new(),
         pre: vec![Pre { first: vec![(first.into(), first_style)], rest: vec![(" ".repeat(first.width()), Style::default())], used: false }],
         runs: Vec::new(),
+        run_links: Vec::new(),
         styles: vec![Style::default()],
         links: Vec::new(),
+        link_owned: Vec::new(),
+        link_display: Vec::new(),
         lists: Vec::new(),
         heading: None,
         code: None,
@@ -62,7 +72,7 @@ pub(super) fn markdown(text: &str, width: usize, first: &str, first_style: Style
     }
     md.flush();
     if md.rows.is_empty() {
-        md.rows.push(Row { line: Line::from(Span::styled(first.to_string(), first_style)), plain: first.into() });
+        md.rows.push(Row::new(Line::from(Span::styled(first.to_string(), first_style)), first.into()));
     }
     md.rows
 }
@@ -84,7 +94,22 @@ impl Md {
             }
             return;
         }
+        let link = self.links.last().and_then(|(url, clickable)| clickable.then(|| url.clone()));
+        self.push_text(t, style, link);
+    }
+
+    /// Adds a text run with an explicit link (None: plain text even inside an enclosing link or image).
+    fn push_text(&mut self, t: &str, style: Style, link: Option<String>) {
+        // pulldown-cmark splits plain text at potential emphasis delimiters (underscores, asterisks), so adjacent
+        // chunks with the same style are joined again: a bare URL with `_` in it must reach the wrapper as one word.
+        if let (Some((last, last_style)), Some(last_link)) = (self.runs.last_mut(), self.run_links.last()) {
+            if *last_style == style && *last_link == link {
+                last.push_str(t);
+                return;
+            }
+        }
         self.runs.push((t.into(), style));
+        self.run_links.push(link);
     }
 
     /// The prefix pieces for the next row; the first row of a nesting level shows its marker once.
@@ -135,19 +160,22 @@ impl Md {
     fn flush(&mut self) {
         if self.runs.iter().all(|(t, _)| t.trim().is_empty()) {
             self.runs.clear();
+            self.run_links.clear();
             return;
         }
         self.block();
         let runs = std::mem::take(&mut self.runs);
+        let run_links = std::mem::take(&mut self.run_links);
         let first = self.prefix(true);
         let rest = self.rest();
         let mut w = Wrap::spans(self.width, &first, &rest);
-        for (t, s) in runs {
+        for (index, (t, s)) in runs.into_iter().enumerate() {
+            let link = run_links.get(index).and_then(|l| l.as_deref());
             for (i, part) in t.split('\n').enumerate() {
                 if i > 0 {
                     w.newline();
                 }
-                w.text(part, s);
+                w.text_linked(part, s, link);
             }
         }
         self.rows.extend(w.finish());
@@ -216,10 +244,12 @@ impl Md {
                         let s = bold.fg(Color::Black).bg(ACCENT);
                         self.styles.push(s);
                         self.runs.push((" ".into(), s));
+                        self.run_links.push(None);
                     }
                     l => {
                         let s = bold.fg(ACCENT);
                         self.runs.push((format!("{} ", "#".repeat(l as usize)), s));
+                        self.run_links.push(None);
                         self.styles.push(if l == HeadingLevel::H2 { s } else { bold });
                     }
                 }
@@ -285,9 +315,55 @@ impl Md {
             Tag::Emphasis => self.push_style(|s| s.add_modifier(Modifier::ITALIC)),
             Tag::Strong => self.push_style(|s| s.add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
-            Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                self.links.push(dest_url.to_string());
-                self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+            Tag::Link { dest_url, .. } => {
+                if self.table.is_some() {
+                    // Table cells carry no clickable ranges, so don't make their labels look clickable.
+                    self.push_style(|s| s);
+                    self.link_owned.push(false);
+                    self.link_display.push(String::new());
+                } else {
+                    let clickable = super::is_web_url(&dest_url);
+                    self.links.push((dest_url.to_string(), clickable));
+                    self.link_owned.push(true);
+                    self.link_display.push(dest_url.to_string());
+                    if clickable {
+                        self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+                    } else {
+                        // A non-web link inside another link must not inherit the enclosing link's colour/underline,
+                        // while a heading's own foreground stays.
+                        self.push_style(|s| {
+                            let mut clean = s;
+                            if clean.fg == Some(LINK) {
+                                clean.fg = None;
+                            }
+                            clean.add_modifier.remove(Modifier::UNDERLINED);
+                            clean
+                        });
+                    }
+                }
+            }
+            Tag::Image { dest_url, .. } => {
+                if self.table.is_some() {
+                    self.push_style(|s| s);
+                    self.link_owned.push(false);
+                    self.link_display.push(String::new());
+                } else if self.links.last().is_some() {
+                    // Inside a link the alt text belongs to the enclosing link, so it opens the page rather than the
+                    // image's own address; the image address is still shown as text.
+                    self.push_style(|s| s);
+                    self.link_owned.push(false);
+                    self.link_display.push(dest_url.to_string());
+                } else {
+                    let clickable = super::is_web_url(&dest_url);
+                    self.links.push((dest_url.to_string(), clickable));
+                    self.link_owned.push(true);
+                    self.link_display.push(dest_url.to_string());
+                    if clickable {
+                        self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+                    } else {
+                        self.push_style(|s| s);
+                    }
+                }
             }
             _ => {}
         }
@@ -300,6 +376,7 @@ impl Md {
                 if level == HeadingLevel::H1 {
                     let s = self.style();
                     self.runs.push((" ".into(), s));
+                    self.run_links.push(None);
                 }
                 self.styles.pop();
                 self.heading = None;
@@ -340,7 +417,11 @@ impl Md {
             }
             TagEnd::Link | TagEnd::Image => {
                 self.styles.pop();
-                let url = self.links.pop().unwrap_or_default();
+                let owned = self.link_owned.pop().unwrap_or(false);
+                if owned {
+                    self.links.pop();
+                }
+                let url = self.link_display.pop().unwrap_or_default();
                 let shown: String = match self.table.as_ref() {
                     Some(t) => t.rows.last().and_then(|r| r.last()).map(|c| c.iter().map(|(t, _)| t.as_str()).collect()).unwrap_or_default(),
                     None => self.runs.iter().map(|(t, _)| t.as_str()).collect(),
@@ -348,7 +429,7 @@ impl Md {
                 let bare = url.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("mailto:");
                 // In a table the address would crowd out the content; the link's text is enough there.
                 if !url.is_empty() && !shown.ends_with(bare) && self.table.is_none() {
-                    self.text(&format!(" ({url})"), DIM);
+                    self.push_text(&format!(" ({url})"), DIM, None);
                 }
             }
             _ => {}
@@ -569,7 +650,7 @@ impl RowBuf {
     }
 
     fn row(self) -> Row {
-        Row { line: Line::from(self.spans), plain: self.plain }
+        Row::new(Line::from(self.spans), self.plain)
     }
 }
 

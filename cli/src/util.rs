@@ -361,12 +361,18 @@ fn which(name: &str) -> Vec<PathBuf> {
 
 /// Opens `url` in the user's browser. Best effort, and never fatal: a machine with no browser, a headless server or
 /// a locked-down session must still be able to paste a key, so the caller prints the address either way.
-/// Windows goes through ShellExecute via `start`, which needs `cmd /C` to exist as a built-in.
+/// Windows uses rundll32's FileProtocolHandler directly, so no shell parses URL characters.
 pub fn open_url(url: &str) -> bool {
+    // Only web pages: a file: or custom-scheme address from untrusted text must not launch a local handler.
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return false;
+    }
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])
     } else if cfg!(windows) {
-        ("cmd", &["/C", "start", ""])
+        // No cmd.exe: it would parse & and other URL characters as commands. rundll32 opens the URL directly.
+        ("rundll32.exe", &["url.dll,FileProtocolHandler"])
     } else {
         ("xdg-open", &[])
     };
