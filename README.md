@@ -48,6 +48,6 @@ and any included context. See [what leaves the device](docs/architecture/storage
 ## Contribute
 
 [Build and test](CONTRIBUTING.md) · [System diagrams](docs/architecture/README.md) ·
-[Agent instructions](CLAUDE.md) · [Release history](docs/history.md) · [MIT license](LICENSE)
+[Agent instructions](AGENTS.md) · [Release history](docs/history.md) · [MIT license](LICENSE)
 
 Copyright (c) 2025 Helmholtz-Zentrum Jülich

@@ -74,4 +74,4 @@ cargo build --release
 
 Alternatively, `cargo install --path cli` from the repository root installs a local build.
 See [which bla runs](../docs/architecture/agent-engine.md#which-bla-runs) for GUI integration,
-[the component guide](CLAUDE.md) for contributors and [the test matrix](../CONTRIBUTING.md) for CI.
+[the component guide](AGENTS.md) for contributors and [the test matrix](../CONTRIBUTING.md) for CI.

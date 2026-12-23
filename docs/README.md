@@ -20,7 +20,7 @@
 | Which client owns this behavior? | [System map](architecture/README.md) · [Command dispatch](architecture/agent-engine.md) |
 | How does a reply become a saved conversation? | [Turn lifecycle](architecture/conversations.md) · [Credentials and storage](architecture/storage.md) |
 | What runs locally or uses a separate service? | [Integrations](architecture/integrations.md) · [CLI plugins](../cli/docs/plugins.md) |
-| What should I build, test and document? | [Contributing](../CONTRIBUTING.md) · [Component guides](../CLAUDE.md) |
+| What should I build, test and document? | [Contributing](../CONTRIBUTING.md) · [Component guides](../AGENTS.md) |
 | How does a version reach users? | [Release process](development/releases.md) · [Project history](history.md) |
 
 ## Where to put a change

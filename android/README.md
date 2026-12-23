@@ -112,4 +112,4 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties
 
 Start at [MainActivity](app/src/main/java/de/fz_juelich/blablador/MainActivity.kt) and [ChatViewModel](app/src/main/java/de/fz_juelich/blablador/ChatViewModel.kt). The [ui package](app/src/main/java/de/fz_juelich/blablador/ui) contains Compose screens and the [data package](app/src/main/java/de/fz_juelich/blablador/data) contains API, storage and tool implementations.
 
-See the [Android guide](CLAUDE.md) for change-specific checks and the [shared guide](../shared/CLAUDE.md) for generated decision examples and built-in skills.
+See the [Android guide](AGENTS.md) for change-specific checks and the [shared guide](../shared/AGENTS.md) for generated decision examples and built-in skills.
