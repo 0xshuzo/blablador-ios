@@ -2254,7 +2254,16 @@ final class ChatStore: ObservableObject {
                 let started = Date()
                 var traced = TraceCall(tool: call.name, arguments: call.arguments)
                 updateMessage(replyID) { $0.trace?.calls.append(traced) }
-                let (output, state) = await execute(call.name, arguments, replyID: replyID, chatID: chatID, workspace: workspace, mcp: mcp, outsideContent: &outsideContent, known: known)
+                // The model may name a tool that was not offered for this chat (disabled, ephemeral, or absent): it is
+                // not run, whatever the model says.
+                let offered = Set(tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
+                let (output, state): (String, AgentStep.State)
+                if offered.contains(call.name) {
+                    (output, state) = await execute(call.name, arguments, replyID: replyID, chatID: chatID, workspace: workspace, mcp: mcp, outsideContent: &outsideContent, known: known)
+                } else {
+                    output = "The tool \(call.name) is not available in this chat, so it was not run."
+                    state = .denied
+                }
                 known.result(tool: call.name, arguments: call.arguments, output: output)
                 traced.result = String(output.prefix(4_000))
                 traced.seconds = Date().timeIntervalSince(started)
@@ -2487,6 +2496,9 @@ final class ChatStore: ObservableObject {
             return ("Google Drive tools work on the Mac only.", .failed)
 #endif
         } else if SystemActions.names.contains(name) {
+            guard SystemActions.enabled else {
+                return ("The user turned off timers, alarms, Shortcuts and AppleScript in Settings, so \(name) was not run.", .denied)
+            }
             // What a shortcut or script returns can be anything on the Mac (mail, messages, web pages).
             if name == "run_shortcut" || name == "run_applescript" || name == "identify_song" { outsideContent = true }
             updateMessage(replyID) {

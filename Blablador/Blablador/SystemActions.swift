@@ -75,6 +75,8 @@ enum SystemActions {
     /// Title and detail for the approval card.
     static func approval(_ name: String, _ arguments: [String: Any]) -> (title: String, detail: String)? {
         switch name {
+        case "list_shortcuts":
+            return ("Let Blablador list your Shortcuts?", "The names of your Shortcuts on this Mac.")
         case "run_shortcut":
             return ("Run the shortcut “\(arguments["name"] as? String ?? "")”?", arguments["input"] as? String ?? "")
         case "run_applescript":
