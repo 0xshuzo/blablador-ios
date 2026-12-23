@@ -431,6 +431,8 @@ struct Hits {
     input: Rect,
     buttons: Vec<(Rect, Approval)>,
     suggestions: Vec<(Rect, usize)>,
+    /// Rows of the @file/path completion popup drawn over the transcript.
+    completions: Vec<Rect>,
     /// Each option of an open question, with the index it stands for.
     choices: Vec<(Rect, usize)>,
     /// The open picker's box, and each of its rows with the index of the choice it shows.
@@ -1809,22 +1811,60 @@ impl Wrap {
 
     fn word(&mut self, word: &str, style: Style) {
         // A bare URL in ordinary text is clickable, and keeps its whole address even when wrapping splits the word
-        // across rows: the link range on each row carries the full URL.
+        // across rows: the link range on each row carries the full URL. The whole token is wrapped as one unit so
+        // punctuation attached to the URL never strands on a line of its own.
         if self.current_link.is_none() {
             if let Some((prefix, url, suffix)) = bare_url_parts(word) {
-                if !prefix.is_empty() {
-                    self.word_plain(prefix, style);
-                }
-                let previous = self.current_link.replace(url.to_string());
-                self.word_plain(url, style);
-                self.current_link = previous;
-                if !suffix.is_empty() {
-                    self.word_plain(suffix, style);
-                }
+                let segments: Vec<(&str, Option<&str>)> = vec![(prefix, None), (url, Some(url)), (suffix, None)];
+                self.word_segments(word, &segments, style);
                 return;
             }
         }
         self.word_plain(word, style);
+    }
+
+    fn word_segments(&mut self, word: &str, segments: &[(&str, Option<&str>)], style: Style) {
+        let w = word.width();
+        let space = word.chars().all(char::is_whitespace);
+        if space && self.col == self.indent && !self.rows.is_empty() {
+            return;
+        }
+        let rest = self.rest.iter().map(|(t, _)| t.width()).sum::<usize>();
+        if self.col + w <= self.width {
+            self.draw_segments(segments, style);
+        } else if space {
+            self.newline();
+        } else if w <= self.width.saturating_sub(self.indent.max(rest)) && self.col > self.indent {
+            self.newline();
+            self.draw_segments(segments, style);
+        } else {
+            for (part, link) in segments {
+                if part.is_empty() {
+                    continue;
+                }
+                self.current_link = link.map(str::to_string);
+                for c in part.chars() {
+                    let cw = c.width().unwrap_or(0);
+                    if self.col + cw > self.width {
+                        self.newline();
+                    }
+                    let mut b = [0; 4];
+                    self.put(c.encode_utf8(&mut b), style);
+                }
+            }
+            self.current_link = None;
+        }
+    }
+
+    fn draw_segments(&mut self, segments: &[(&str, Option<&str>)], style: Style) {
+        for (part, link) in segments {
+            if part.is_empty() {
+                continue;
+            }
+            self.current_link = link.map(str::to_string);
+            self.put(part, style);
+        }
+        self.current_link = None;
     }
 
     fn word_plain(&mut self, word: &str, style: Style) {
@@ -2813,6 +2853,7 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
                 Span::styled(format!("  {} ", choice.meta), if n == s.suggestion { style } else { dim }),
             ]);
             frame.render_widget(Paragraph::new(line).style(style), row);
+            hits.completions.push(row);
         }
     }
     // / suggestions, over the conversation just above the input.
@@ -4150,13 +4191,14 @@ fn bar_to(s: &mut State, y: u16) {
 }
 
 /// The URL of a link in the transcript under a screen cell, if any.
-fn transcript_link(s: &mut State, x: u16, y: u16) -> Option<String> {
+fn transcript_link(s: &State, x: u16, y: u16) -> Option<String> {
     let t = s.hits.transcript;
     if !inside(t, x, y) || x < t.x + 1 || s.hits.logo.is_some_and(|r| inside(r, x, y)) {
         return None;
     }
-    // A completion popup covers the bottom transcript rows; a click there belongs to the popup, not a hidden link.
-    if !s.completion_choices().is_empty() || !s.suggestions().is_empty() {
+    // A completion or / suggestion popup covers only the rows it draws; clicks there belong to the popup, not a
+    // hidden link, while links above it stay clickable.
+    if s.hits.suggestions.iter().any(|(r, _)| inside(*r, x, y)) || s.hits.completions.iter().any(|r| inside(*r, x, y)) {
         return None;
     }
     let screen_row = y.saturating_sub(t.y) as usize;
@@ -4703,15 +4745,16 @@ mod tests {
         s.hits.transcript = Rect { x: 0, y: 5, width: 80, height: 10 };
         s.hits.visible.push((0, index));
         // Drawn at transcript.x + 1, so column 0 of the row is screen column 1.
-        assert_eq!(transcript_link(&mut s, 1 + col as u16, 5).as_deref(), Some("https://example.org/page"));
-        assert!(transcript_link(&mut s, col as u16, 5).is_none(), "the left margin is not the link");
-        assert!(transcript_link(&mut s, 1 + col as u16, 6).is_none(), "another row has no link there");
+        assert_eq!(transcript_link(&s, 1 + col as u16, 5).as_deref(), Some("https://example.org/page"));
+        assert!(transcript_link(&s, col as u16, 5).is_none(), "the left margin is not the link");
+        assert!(transcript_link(&s, 1 + col as u16, 6).is_none(), "another row has no link there");
         s.hits.logo = Some(Rect { x: 0, y: 5, width: 80, height: 1 });
-        assert!(transcript_link(&mut s, 1 + col as u16, 5).is_none(), "a link under the logo is not clickable");
+        assert!(transcript_link(&s, 1 + col as u16, 5).is_none(), "a link under the logo is not clickable");
         s.hits.logo = None;
-        s.commands = vec![("status".into(), "show status".into())];
-        s.input = "/".chars().collect();
-        assert!(transcript_link(&mut s, 1 + col as u16, 5).is_none(), "a completion popup suppresses transcript link clicks");
+        s.hits.completions = vec![Rect { x: 0, y: 5, width: 80, height: 1 }];
+        assert!(transcript_link(&s, 1 + col as u16, 5).is_none(), "a completion row suppresses the link under it");
+        s.hits.completions = vec![Rect { x: 0, y: 6, width: 80, height: 1 }];
+        assert!(transcript_link(&s, 1 + col as u16, 5).is_some(), "links above the popup stay clickable");
     }
 
     #[test]
@@ -4806,6 +4849,24 @@ mod tests {
         assert_ne!(span.style.fg, Some(LINK));
         assert!(!span.style.add_modifier.contains(Modifier::UNDERLINED));
         assert!(row.link_at(row.plain.find("inner").map(|at| row.plain[..at].width()).unwrap()).is_none());
+        // A non-web link in a heading keeps the heading's colour.
+        let heading = markdown("## [file](file:///x)", 100, "● ", Style::default());
+        let row = heading.iter().find(|r| r.plain.contains("file")).expect("the heading renders");
+        let span = row.line.spans.iter().find(|s| s.content.contains("file")).expect("the label span");
+        assert_eq!(span.style.fg, Some(ACCENT));
+    }
+
+    #[test]
+    fn a_url_with_punctuation_wraps_as_one_token() {
+        let rows = render(&Item::new(Kind::Answer, "See (https://example.org/a/very/long/path) now"), 30, 0);
+        let lines: Vec<&str> = rows.iter().map(|r| r.plain.trim()).filter(|l| !l.is_empty()).collect();
+        assert!(lines.iter().all(|l| *l != "(" && *l != ")" && *l != ")."), "punctuation never strands: {lines:?}");
+        let url = "https://example.org/a/very/long/path";
+        for row in rows.iter().filter(|r| r.plain.contains("example.org")) {
+            for link in &row.links {
+                assert_eq!(link.url, url);
+            }
+        }
     }
 
     #[test]

@@ -324,10 +324,13 @@ impl Md {
                     if clickable {
                         self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
                     } else {
-                        // A non-web link inside another link must not inherit the enclosing link's colour/underline.
+                        // A non-web link inside another link must not inherit the enclosing link's colour/underline,
+                        // while a heading's own foreground stays.
                         self.push_style(|s| {
                             let mut clean = s;
-                            clean.fg = None;
+                            if clean.fg == Some(LINK) {
+                                clean.fg = None;
+                            }
                             clean.add_modifier.remove(Modifier::UNDERLINED);
                             clean
                         });
