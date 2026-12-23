@@ -187,16 +187,13 @@ const CODE_EXT: &[&str] = &[
     "rs", "swift", "kt", "kts", "java", "c", "h", "cc", "cpp", "hpp", "m", "mm", "go", "py", "rb", "php", "js", "mjs",
     "cjs", "ts", "tsx", "jsx", "cs", "scala", "sh", "bash", "zsh", "ps1", "sql", "lua", "pl", "ex", "exs", "dart",
     "vue", "svelte", "html", "xml", "plist", "entitlements", "yml", "yaml", "toml", "json", "gradle", "tf", "dockerfile",
-    "env", "ini", "conf", "cfg", "properties",
+    "vue", "svelte", "html", "xml", "plist", "entitlements", "yml", "yaml", "toml", "json", "gradle", "tf", "dockerfile",
 ];
 
 pub fn is_code(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    if name == "dockerfile" || name == "makefile" || name.starts_with(".env") {
-        return true;
-    }
-    if name.ends_with(".lock") || name == "package-lock.json" {
-        return false;
+    if name == "dockerfile" || name == "makefile" || name.ends_with(".lock") || name == "package-lock.json" {
+        return name == "dockerfile" || name == "makefile";
     }
     name.rsplit_once('.').is_some_and(|(_, ext)| CODE_EXT.contains(&ext))
 }
@@ -255,7 +252,13 @@ pub fn prioritise(units: &mut [Unit], map: &Value) {
             let path = p["path"].as_str().unwrap_or_default().trim_end_matches('/');
             let path = path.strip_prefix("./").unwrap_or(path);
             let level = p["priority"].as_u64().unwrap_or(3) as u32;
-            if !path.is_empty() && u.files.iter().any(|f| f == path || f.starts_with(&format!("{path}/")) || u.name.starts_with(path)) {
+            let matches = |candidate: &str| {
+                !candidate.is_empty()
+                    && u.files.iter().any(|f| f == candidate || f.starts_with(&format!("{candidate}/")) || u.name.starts_with(candidate))
+            };
+            // Absolute extra paths match as written; a leading slash on a target-relative map priority (`/src`) still
+            // matches `src/a.rs` as it did before extra folders existed.
+            if matches(path) || (path.starts_with('/') && matches(path.trim_start_matches('/'))) {
                 u.priority = u.priority.max(level);
             }
         }
@@ -1004,7 +1007,10 @@ mod tests {
         let mut extra = vec![Unit { name: "/extra/config".into(), files: vec!["/extra/config/app.yaml".into()], bytes: 10, priority: 0 }];
         prioritise(&mut extra, &serde_json::json!({"priorities": [{"path": "/extra/config", "priority": 5}]}));
         assert_eq!(extra[0].priority, 5, "absolute extra paths keep their leading slash");
-        assert!(is_code(".env") && is_code("config/app.ini") && is_code(".env.local") && !is_code("logo.png"));
+        let mut rel = vec![Unit { name: "src".into(), files: vec!["src/a.rs".into()], bytes: 10, priority: 0 }];
+        prioritise(&mut rel, &serde_json::json!({"priorities": [{"path": "/src", "priority": 5}]}));
+        assert_eq!(rel[0].priority, 5, "leading-slash priorities still match target-relative files");
+        assert!(!is_code(".env") && !is_code("config/app.ini") && is_code("config/app.yaml"));
         assert_eq!(u[0].name, "src (2)");
     }
 

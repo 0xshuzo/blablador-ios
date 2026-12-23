@@ -684,7 +684,7 @@ impl App {
             let result = (|| -> std::io::Result<()> {
                 std::fs::create_dir_all(&dir)?;
                 let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("extras"))?;
-                writeln!(file, "# done")
+                file.write_all(b"# done\n")
             })();
             if let Err(e) = result {
                 events.send(Event::Error(format!("Couldn't finish the extra folders prompt: {e}")));
@@ -711,11 +711,14 @@ impl App {
                     std::fs::create_dir_all(&dir)?;
                     // Append only: the audit (or a terminal answer) may be writing to the same file.
                     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("extras"))?;
+                    let mut text = String::new();
                     for path in picked {
                         let path = path.canonicalize().unwrap_or(path);
-                        writeln!(file, "{}", path.display())?;
+                        text.push_str(&path.to_string_lossy());
+                        text.push('\n');
                     }
-                    Ok(())
+                    // One write for all lines, so concurrent writers cannot merge a path with # done.
+                    file.write_all(text.as_bytes())
                 })();
                 if let Err(e) = result {
                     events.send(Event::Error(format!("Couldn't add extra folders or files to the audit: {e}")));

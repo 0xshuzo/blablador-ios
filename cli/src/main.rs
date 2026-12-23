@@ -116,8 +116,6 @@ struct Args {
     disabled: Vec<String>,
     json: bool,
     acp: bool,
-    /// The read-only child an audit runs; lets it read secret-named files it was asked to audit.
-    audit_child: bool,
     list_models: bool,
     telegram: bool,
     telegram_allow: Vec<i64>,
@@ -162,7 +160,6 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--no-tools" => a.no_tools = true,
             "--no-plugin" => a.disabled.push(value(&mut it, &arg)?),
             "--json" => a.json = true,
-            "--audit-child" => a.audit_child = true,
             "-l" | "--models" => a.list_models = true,
             "--telegram" => a.telegram = true,
             "--telegram-allow" => {
@@ -418,7 +415,7 @@ fn main() {
         disabled: &disabled,
         // A hook could never tell a fresh start from a conversation picked up again: this was always "startup".
         source: if resumed.is_some() { "resume" } else { "startup" },
-        audit_child: args.audit_child,
+        audit_roots: std::env::var_os("BLA_AUDIT_ROOTS").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default(),
     });
     let host = Host::new(plugins);
     let style = Style::stderr();

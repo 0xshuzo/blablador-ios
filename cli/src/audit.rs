@@ -272,7 +272,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         source: "startup",
         mode: Mode::Careful,
         disabled: &only,
-        audit_child: false,
+        audit_roots: Vec::new(),
     });
     let host = Host::new(loaded);
     let provider = host.provider(&settings.provider).ok_or("No model provider: the openai plugin is off.")?;
@@ -967,7 +967,8 @@ fn extras_done(dir: &Path) -> bool {
 fn append_extra(file: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
-    writeln!(f, "{line}")
+    let text = format!("{line}\n");
+    f.write_all(text.as_bytes())
 }
 
 /// Paths written into the audit's `extras` file, one per line (relative ones resolve against the audited target, so
@@ -1081,6 +1082,13 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
     true
 }
 
+/// Config files an explicitly included extra folder should audit in addition to code: dotenv, ini/conf/cfg/properties.
+/// Kept out of `rules::is_code` so the main target does not start sending `.env` values to models by default.
+fn is_extra_config(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.starts_with(".env") || matches!(name.rsplit_once('.').map(|(_, e)| e), Some("env" | "ini" | "conf" | "cfg" | "properties"))
+}
+
 /// Files in an explicitly included folder, walked without gitignore filtering so a separate config repository keeps its
 /// `.env` and other ignored configuration files.
 fn list_extra_dir(root: &Path) -> Vec<(String, u64)> {
@@ -1088,7 +1096,7 @@ fn list_extra_dir(root: &Path) -> Vec<(String, u64)> {
     walk(root, root, &mut names, 0);
     names
         .into_iter()
-        .filter(|n| rules::is_code(n) && !n.split('/').any(|part| rules::SKIP_DIRS.contains(&part)))
+        .filter(|n| (rules::is_code(n) || is_extra_config(n)) && !n.split('/').any(|part| rules::SKIP_DIRS.contains(&part)))
         .filter_map(|n| {
             let meta = std::fs::symlink_metadata(root.join(&n)).ok()?;
             (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FILE).then(|| (n, meta.len()))
@@ -1224,7 +1232,13 @@ impl engine::Exec for Audit<'_> {
         let live_file = working.join(format!("{name}.json"));
         let head = serde_json::json!({"key": job.key, "label": job.label, "model": model});
         let prompt = self.prompts.get(&job.key).map(String::as_str).unwrap_or_default();
-        let result = ask(model, prompt, &self.target, &log, None, &self.runner.cancel, stop, Some((live_file.clone(), head)));
+        let roots = {
+            let s = self.runner.state.lock().unwrap();
+            let mut roots = vec![self.target.clone()];
+            roots.extend(s.extra.iter().cloned());
+            roots
+        };
+        let result = ask(model, prompt, &self.target, &roots, &log, None, &self.runner.cancel, stop, Some((live_file.clone(), head)));
         let _ = std::fs::remove_file(&live_file);
         if let Some(n) = self.running.lock().unwrap().get_mut(&job.key) {
             *n -= 1;
@@ -1652,6 +1666,7 @@ fn ask(
     model: &str,
     prompt: &str,
     cwd: &Path,
+    roots: &[PathBuf],
     log: &Path,
     limit: Option<Duration>,
     cancel: &AtomicBool,
@@ -1660,9 +1675,12 @@ fn ask(
 ) -> Result<(String, u64, u64), String> {
     let me = util::own_exe().ok_or("Can't find bla's own program (moved or deleted by an upgrade?).")?;
     let mut cmd = Command::new(me);
-    cmd.args(["--json", "--quiet", "--mode", "careful", "--audit-child", "-m", model]);
+    cmd.args(["--json", "--quiet", "--mode", "careful", "-m", model]);
     for p in CHILD_OFF {
         cmd.args(["--no-plugin", p]);
+    }
+    if let Ok(list) = std::env::join_paths(roots) {
+        cmd.env("BLA_AUDIT_ROOTS", list);
     }
     cmd.args(["--", prompt]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;

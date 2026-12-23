@@ -87,8 +87,8 @@ pub struct Options<'a> {
     /// How the session began: startup, resume, clear or compact. Reported to the SessionStart hook.
     pub source: &'a str,
     pub disabled: &'a [String],
-    /// An audit child may read secret-named files (it was asked to audit them) but still has no write tools approved.
-    pub audit_child: bool,
+    /// Audit child roots: secret-named files inside the audited target/extra paths may be read.
+    pub audit_roots: Vec<std::path::PathBuf>,
 }
 
 /// Builds the plugins in order. Problems with optional plugins become warnings rather than errors.
@@ -119,13 +119,10 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     let mut permissions = None;
     if on("permissions") {
         let p = &s.permissions;
-        let mut allow = p.allow.clone();
-        if o.audit_child {
-            allow.extend(["read".to_string(), "grep".to_string(), "glob".to_string()]);
-        }
         let perms = Arc::new(
-            permissions::Permissions::new(o.mode, &allow, &p.ask, &p.deny, s.project_trusted)
-                .with_foreign_instructions(!s.project_trusted && on("context") && context::project_has_instructions(o.cwd)),
+            permissions::Permissions::new(o.mode, &p.allow, &p.ask, &p.deny, s.project_trusted)
+                .with_foreign_instructions(!s.project_trusted && on("context") && context::project_has_instructions(o.cwd))
+                .with_audit_roots(o.audit_roots.clone()),
         );
         permissions = Some(perms.clone());
         plugins.push(perms);
@@ -259,7 +256,7 @@ mod tests {
             mode: super::permissions::Mode::Default,
             source: "startup",
             disabled: &disabled,
-            audit_child: false,
+            audit_roots: Vec::new(),
         });
         let host = crate::plugin::Host::new(plugins);
         let names: Vec<String> = host.schemas().iter().map(|t| t["function"]["name"].as_str().unwrap_or_default().to_string()).collect();

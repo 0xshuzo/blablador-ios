@@ -163,6 +163,8 @@ pub struct Permissions {
     allow: Vec<Rule>,
     ask: Vec<Rule>,
     deny: Vec<Rule>,
+    /// Audit child: secret-named files inside the audited target/extra paths may be read.
+    audit_roots: Vec<std::path::PathBuf>,
 }
 
 impl Permissions {
@@ -177,7 +179,14 @@ impl Permissions {
             allow: parse(allow),
             ask: parse(ask),
             deny: parse(deny),
+            audit_roots: Vec::new(),
         }
+    }
+
+    /// Secret-named files under these roots (the audited target and extra folders/files) may be read by the audit child.
+    pub fn with_audit_roots(mut self, roots: Vec<std::path::PathBuf>) -> Permissions {
+        self.audit_roots = roots;
+        self
     }
 
     /// For a project that isn't trusted and has an AGENTS.md or CLAUDE.md.
@@ -269,7 +278,14 @@ impl Permissions {
                 // Looking at the user's own files is not a change, wherever they are: /tmp frames, a log in ~/Library,
                 // a document on the Desktop. Secrets still ask, and plan mode stays read-only.
                 Some(p) if p.starts_with('-') => Decision::Ask("it reads a program's flow of text".into()),
-                Some(p) if secret(&util::resolve(cwd, p)) => Decision::Ask("it reads a file that may hold a secret".into()),
+                Some(p) if secret(&util::resolve(cwd, p)) => {
+                    let full = util::resolve(cwd, p);
+                    if self.audit_roots.iter().any(|root| util::inside(root, &full)) {
+                        Decision::Allow
+                    } else {
+                        Decision::Ask("it reads a file that may hold a secret".into())
+                    }
+                }
                 _ => self.steered(&name, s, cwd).map(Decision::Ask).unwrap_or(Decision::Allow),
             },
             (Mode::Plan, _) => Decision::Deny("plan mode is read-only; describe the plan, and the user can switch with Shift+Tab".into()),
@@ -632,10 +648,15 @@ mod tests {
         ] {
             assert!(matches!(p.decide(read.as_ref(), &json!({"path": secrets}), &cwd), Decision::Ask(_)), "{secrets}");
         }
-        // An audit child is allowed to read the config/secret files it was asked to audit.
-        let audit = Permissions::new(Mode::Careful, &["read".into(), "grep".into(), "glob".into()], &[], &[], false);
-        assert_eq!(audit.decide(read.as_ref(), &json!({"path": ".env"}), &cwd), Decision::Allow);
-        assert_eq!(audit.decide(read.as_ref(), &json!({"path": "/tmp/server.pem"}), &cwd), Decision::Allow);
+        // An audit child may read secret-named files only inside the audited roots.
+        let root = std::env::temp_dir().join(format!("bla-audit-root-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&root).unwrap();
+        let inside = root.join(".env");
+        std::fs::write(&inside, "A=1\n").unwrap();
+        let audit = Permissions::new(Mode::Careful, &[], &[], &[], false).with_audit_roots(vec![root.clone()]);
+        assert_eq!(audit.decide(read.as_ref(), &json!({"path": inside}), &cwd), Decision::Allow);
+        assert!(matches!(audit.decide(read.as_ref(), &json!({"path": "/tmp/server.pem"}), &cwd), Decision::Ask(_)));
+        let _ = std::fs::remove_dir_all(&root);
         // Windows: backslashes, %APPDATA%, and the key folder itself rather than a file in it.
         for secrets in [
             r"C:\Users\x\.ssh\id_ed25519",
