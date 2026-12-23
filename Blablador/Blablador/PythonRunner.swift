@@ -92,7 +92,7 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
                 switch outcome {
                 case let .success(result):
                     AppLog.python.info("run \(id) finished in \(seconds, privacy: .public) s: \(result.output.count) characters out, \(result.images.count) figures, files \(result.files.map(\.name).joined(separator: ", "), privacy: .public)")
-                    if let error = result.error { AppLog.python.error("run \(id) raised: \(error.suffix(800), privacy: .public)") }
+                    if let error = result.error { AppLog.python.error("run \(id) raised: \(error.suffix(800), privacy: .private)") }
                 case let .failure(error):
                     AppLog.python.error("run \(id) ended after \(seconds, privacy: .public) s: \(error.localizedDescription, privacy: .public)")
                 }

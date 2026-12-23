@@ -5,12 +5,15 @@ import UIKit
 
 enum BlabladorAPIError: LocalizedError {
     case missingAPIKey
+    case badEndpoint(String)
     case http(status: Int, body: String)
 
     var errorDescription: String? {
         switch self {
         case .missingAPIKey:
             return "No API key set. Add your Blablador API key in Settings."
+        case let .badEndpoint(why):
+            return why
         case let .http(status, body):
             return "Server returned \(status). \(body)"
         }
@@ -96,7 +99,13 @@ struct BlabladorAPI {
 
     private func request(path: String) throws -> URLRequest {
         guard !apiKey.isEmpty else { throw BlabladorAPIError.missingAPIKey }
-        var request = URLRequest(url: Self.baseURL.appendingPathComponent(path))
+        let url = Self.baseURL
+        let host = url.host?.lowercased() ?? ""
+        let local = ["localhost", "127.0.0.1", "::1"].contains(host)
+        guard url.scheme?.lowercased() == "https" || (url.scheme?.lowercased() == "http" && local) else {
+            throw BlabladorAPIError.badEndpoint("The API endpoint must use https (http is only allowed for localhost).")
+        }
+        var request = URLRequest(url: url.appendingPathComponent(path))
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -155,6 +164,10 @@ struct BlabladorAPI {
         if let (data, response) = try? await URLSession.shared.data(for: tokenRequest),
            (response as? HTTPURLResponse)?.statusCode == 200, let name = Self.tokenUserName(data) {
             return name
+        }
+        // A token-generator key ("blablador-…") is not a Codebase token: never send it to Codebase.
+        if apiKey.hasPrefix("blablador-") {
+            throw BlabladorAPIError.http(status: 0, body: "The token generator didn't answer with a name.")
         }
         var request = URLRequest(url: URL(string: "https://codebase.helmholtz.cloud/api/v4/user")!)
         request.setValue(apiKey, forHTTPHeaderField: "PRIVATE-TOKEN")

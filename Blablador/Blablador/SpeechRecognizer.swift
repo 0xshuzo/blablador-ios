@@ -187,11 +187,12 @@ final class SpeechSynthesizer: NSObject, ObservableObject, AVSpeechSynthesizerDe
             while rest.count > limit {
                 let window = rest.prefix(limit)
                 let cut = window.lastIndex(where: { ",;:".contains($0) }).map { rest.index(after: $0) }
-                    ?? window.lastIndex(of: " ")
+                    ?? window.lastIndex(of: " ").map { rest.index(after: $0) }
                     ?? window.endIndex
+                let safe = cut > rest.startIndex ? cut : window.endIndex
                 flush()
-                current = String(rest[..<cut]); flush()
-                rest = rest[cut...]
+                current = String(rest[..<safe]); flush()
+                rest = rest[safe...]
             }
             if current.count + rest.count > limit { flush() }
             current += rest

@@ -42,7 +42,7 @@ final class ToolPermissions: ObservableObject {
         Kind(id: "shortcuts", name: "Run Shortcuts (Mac)", icon: "square.stack.3d.up", detail: "Run your Shortcuts: Focus, Home, music, messages…", defaultRule: .ask),
         Kind(id: "applescript", name: "Run AppleScript (Mac)", icon: "applescript", detail: "Control apps and settings on this Mac", defaultRule: .ask),
         Kind(id: "schedule", name: "Schedule tasks", icon: ToolIcon.schedule, detail: "Create tasks that run at set times", defaultRule: .ask),
-        Kind(id: "driveRead", name: "Read Google Drive (Mac)", icon: "externaldrive.connected.to.line.below", detail: "Search and read files in the Drive folder", defaultRule: .allow),
+        Kind(id: "driveRead", name: "Read Google Drive (Mac)", icon: "externaldrive.connected.to.line.below", detail: "Search and read files in the Drive folder", defaultRule: .ask),
         Kind(id: "driveSave", name: "Save to Google Drive (Mac)", icon: "externaldrive.badge.plus", detail: "Write new files into the Drive folder", defaultRule: .ask),
         Kind(id: "files", name: "Edit files (agent)", icon: "doc.badge.gearshape", detail: "Write and edit files in the agent's folder", defaultRule: .allow),
         Kind(id: "outsideRead", name: "Read outside the folder (agent)", icon: "folder.badge.questionmark", detail: "List, read and search files elsewhere on this Mac", defaultRule: .ask),
