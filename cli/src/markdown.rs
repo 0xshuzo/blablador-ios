@@ -36,6 +36,8 @@ struct Md {
     run_links: Vec<Option<String>>,
     styles: Vec<Style>,
     links: Vec<String>,
+    /// One per open link/image: whether it pushed onto `links` (a table link or an image inside a link does not).
+    link_owned: Vec<bool>,
     lists: Vec<Option<u64>>,
     heading: Option<HeadingLevel>,
     code: Option<(String, String)>,
@@ -53,6 +55,7 @@ pub(super) fn markdown(text: &str, width: usize, first: &str, first_style: Style
         run_links: Vec::new(),
         styles: vec![Style::default()],
         links: Vec::new(),
+        link_owned: Vec::new(),
         lists: Vec::new(),
         heading: None,
         code: None,
@@ -294,12 +297,26 @@ impl Md {
             Tag::Emphasis => self.push_style(|s| s.add_modifier(Modifier::ITALIC)),
             Tag::Strong => self.push_style(|s| s.add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
-            Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+            Tag::Link { dest_url, .. } => {
                 if self.table.is_some() {
                     // Table cells carry no clickable ranges, so don't make their labels look clickable.
                     self.push_style(|s| s);
+                    self.link_owned.push(false);
                 } else {
                     self.links.push(dest_url.to_string());
+                    self.link_owned.push(true);
+                    self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+                }
+            }
+            Tag::Image { dest_url, .. } => {
+                if self.table.is_some() || self.links.last().is_some() {
+                    // In a table there are no link ranges; inside a link the alt text belongs to the enclosing link,
+                    // so it opens the page rather than the image's own address.
+                    self.push_style(|s| s);
+                    self.link_owned.push(false);
+                } else {
+                    self.links.push(dest_url.to_string());
+                    self.link_owned.push(true);
                     self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
                 }
             }
@@ -355,7 +372,8 @@ impl Md {
             }
             TagEnd::Link | TagEnd::Image => {
                 self.styles.pop();
-                let url = if self.table.is_some() { String::new() } else { self.links.pop().unwrap_or_default() };
+                let owned = self.link_owned.pop().unwrap_or(false);
+                let url = if owned { self.links.pop().unwrap_or_default() } else { String::new() };
                 let shown: String = match self.table.as_ref() {
                     Some(t) => t.rows.last().and_then(|r| r.last()).map(|c| c.iter().map(|(t, _)| t.as_str()).collect()).unwrap_or_default(),
                     None => self.runs.iter().map(|(t, _)| t.as_str()).collect(),

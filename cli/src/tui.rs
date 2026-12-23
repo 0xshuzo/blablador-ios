@@ -2721,6 +2721,7 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         let shown = (inner.height.saturating_sub(c.options.len() as u16 + 1)).max(1) as usize;
         let max_scroll = lines.len().saturating_sub(shown);
         let scroll = s.choice_scroll.min(max_scroll);
+        s.choice_scroll = scroll;
         let title = if max_scroll > 0 {
             format!(" Which? ({}-{} of {}, PgUp/PgDn) ", scroll + 1, scroll + shown, lines.len())
         } else {
@@ -4085,7 +4086,12 @@ fn block_inner(r: Rect) -> Rect {
 /// as two columns).
 fn wrap_question(text: &str, width: usize) -> Vec<String> {
     let mut w = Wrap::new(width.max(10), ("", Style::default()), ("", Style::default()));
-    w.text(&clean(text), Style::default());
+    for (i, line) in clean(text).split('\n').enumerate() {
+        if i > 0 {
+            w.newline();
+        }
+        w.text(line, Style::default());
+    }
     let rows = w.finish();
     if rows.is_empty() { vec![String::new()] } else { rows.into_iter().map(|r| r.plain).collect() }
 }
@@ -4686,6 +4692,31 @@ mod tests {
         let last = screen(&mut s, &mut terminal);
         assert!(last.contains("FINAL_MARKER"), "scrolled to the end of the question:\n{last}");
         assert!(last.contains("Yes, publish") && last.contains("No, keep local"), "options stay visible while scrolling:\n{last}");
+        let at_end = s.choice_scroll;
+        assert!(at_end < usize::MAX, "the draw stores the clamped scroll position");
+        let (lines, _rx) = channel();
+        let cancel = AtomicBool::new(false);
+        key(&mut s, KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), &lines, &cancel);
+        assert!(s.choice_scroll < at_end, "PageUp moves back from the end at once, not through an oversized count");
+    }
+
+    #[test]
+    fn a_multiline_question_keeps_its_lines() {
+        let lines = wrap_question("First line\nSecond line", 40);
+        assert!(lines.len() >= 2 && lines[0].contains("First line") && lines[1].contains("Second line"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_linked_image_opens_the_enclosing_page() {
+        let rows = markdown("[![alt](https://img.example/i.png)](https://page.example/p)", 80, "● ", Style::default());
+        let label = rows.iter().find(|r| r.plain.contains("alt")).expect("alt text is rendered");
+        let at = label.plain.find("alt").unwrap();
+        assert_eq!(label.link_at(label.plain[..at].width()), Some("https://page.example/p"));
+        assert!(rows.iter().flat_map(|r| &r.links).all(|l| l.url == "https://page.example/p"), "the image address is not a click target");
+        let alone = markdown("![alt](https://img.example/i.png)", 80, "● ", Style::default());
+        let label = alone.iter().find(|r| r.plain.contains("alt")).unwrap();
+        let at = label.plain.find("alt").unwrap();
+        assert_eq!(label.link_at(label.plain[..at].width()), Some("https://img.example/i.png"));
     }
 
     #[test]
