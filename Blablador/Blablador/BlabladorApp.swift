@@ -10,6 +10,13 @@ enum Launcher {
 #if os(macOS)
         let arguments = CommandLine.arguments.dropFirst()
         if arguments.first == "--cli" {
+            // The stored API key and custom instructions belong to the app. Only the app's own team-signed programs may
+            // ask it to open them; a shell runs the installed `bla` script, which passes the key in the environment.
+            let hasKey = ProcessInfo.processInfo.environment["BLABLADOR_API_KEY"] != nil
+            if !CommandCaller.isOurs(), !hasKey {
+                FileHandle.standardError.write(Data("Blablador --cli: set BLABLADOR_API_KEY or run the installed bla command.\n".utf8))
+                exit(77)
+            }
             Task { @MainActor in await BlaCommand.run(Array(arguments.dropFirst())) }
             dispatchMain()
         }
@@ -32,36 +39,6 @@ enum Launcher {
     }
 }
 
-#if os(macOS)
-/// Who started the app with a command.
-enum CommandCaller {
-    /// Whether the program that started this one is signed by the same Apple developer team as the app. Checked by
-    /// its process id, which stays its own while it waits for this one; once it has gone, the parent is launchd.
-    static func isOurs() -> Bool {
-        let parent = getppid()
-        guard parent > 1, let team = team() else { return false }
-        var code: SecCode?
-        var requirement: SecRequirement?
-        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: parent] as CFDictionary, [], &code) == errSecSuccess, let code,
-              SecRequirementCreateWithString("anchor apple generic and certificate leaf[subject.OU] = \"\(team)\"" as CFString, [], &requirement) == errSecSuccess,
-              let requirement else { return false }
-        return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
-    }
-
-    /// The app's own developer team; an app signed without one can't tell its programs from others.
-    private static func team() -> String? {
-        var me: SecCode?
-        var staticMe: SecStaticCode?
-        var info: CFDictionary?
-        guard SecCodeCopySelf([], &me) == errSecSuccess, let me,
-              SecCodeCopyStaticCode(me, [], &staticMe) == errSecSuccess, let staticMe,
-              SecCodeCopySigningInformation(staticMe, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-              let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
-              !team.isEmpty, team.allSatisfy({ $0.isLetter || $0.isNumber }) else { return nil }
-        return team
-    }
-}
-#endif
 
 struct BlabladorApp: App {
 #if os(macOS)
