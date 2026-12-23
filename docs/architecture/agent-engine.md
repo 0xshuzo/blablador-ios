@@ -119,7 +119,8 @@ sequenceDiagram
 - **Audits.** [SecurityAudit.swift](../../Blablador/Blablador/SecurityAudit.swift) and
   [desktop audit.rs](../../desktop/src/audit.rs) consume the distinct `bla audit … --json` protocol.
   [The runner](../../cli/src/audit.rs) owns job state under `~/.bla/work/audit/<id>/` (older audits stay in
-  `~/.bla/audits/`, read by bla and both apps). It hands its model jobs to
+  `~/.bla/audits/`, read by bla and both apps), includes extra folders/files from `--include`, `BLA_AUDIT_INCLUDE`
+  or the audit's `extras` file while it runs, and hands its model jobs to
   the [job engine](../../cli/src/engine.rs), which places them on models, fails over, races stragglers and
   waits out rate limits using the shared [pace](../../cli/src/pace.rs) file. The apps launch, stop
   (by interrupting their own child) and resume their own runs; another bla's audit is not followed or stopped. Progress, temporary `working` entries and completed `output` lines feed the

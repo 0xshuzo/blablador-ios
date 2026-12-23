@@ -127,6 +127,10 @@ pub struct App {
     editing: Option<Uuid>,
     /// The chat and message the running audit writes its answer into, and the version last written.
     audit_answer: Option<(Uuid, Uuid, u64)>,
+    /// Audit folder waiting for the user to choose extra folders/files while the audit runs.
+    audit_extras_prompt: Option<PathBuf>,
+    /// Number of async pickers currently open for the audit extras window (buttons are disabled while > 0).
+    audit_extras_picking: Arc<std::sync::atomic::AtomicUsize>,
     /// "Delete all chats" is waiting for its confirmation.
     confirm_delete_all: bool,
     /// "Forget everything" is waiting for its confirmation.
@@ -233,6 +237,8 @@ impl App {
             pending_command: None,
             editing: None,
             audit_answer: None,
+            audit_extras_prompt: None,
+            audit_extras_picking: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             audit: Default::default(),
             proof: Default::default(),
             proof_question: None,
@@ -629,6 +635,110 @@ impl App {
         if ended {
             self.save_chats();
         }
+    }
+
+    /// A small non-blocking window while an audit runs: pick extra folders and/or files to include. The pickers run
+    /// on the async runtime, so the UI keeps painting and the audit keeps reading while the user chooses.
+    fn audit_extras_window(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.audit_extras_prompt.clone() else { return };
+        let (mut folders, mut files, mut done) = (false, false, false);
+        let picking = self.audit_extras_picking.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        egui::Window::new("Extra folders or files to audit")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Add configuration or other files outside the project. The audit keeps running while you choose.");
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!picking, egui::Button::new("Folders…")).clicked() {
+                        folders = true;
+                    }
+                    if ui.add_enabled(!picking, egui::Button::new("Files…")).clicked() {
+                        files = true;
+                    }
+                    if ui.add_enabled(!picking, egui::Button::new("Done")).clicked() {
+                        done = true;
+                    }
+                    if ui.add_enabled(!picking, egui::Button::new("Skip")).clicked() {
+                        done = true;
+                    }
+                });
+            });
+        if folders {
+            self.pick_audit_extras(&dir, true);
+        }
+        if files {
+            self.pick_audit_extras(&dir, false);
+        }
+        if done {
+            self.mark_audit_extras_done(&dir);
+            self.audit_extras_prompt = None;
+        }
+    }
+
+    /// Tells the running audit that the extras window is finished (so an empty target stops waiting for a pick).
+    fn mark_audit_extras_done(&self, dir: &std::path::Path) {
+        let dir = dir.to_path_buf();
+        let events = self.events.clone();
+        let audit = self.audit.clone();
+        let generation = self.audit.generation();
+        self.runtime.spawn(async move {
+            use std::io::Write;
+            if !audit.running() || audit.generation() != generation {
+                events.context.request_repaint();
+                return;
+            }
+            let result = (|| -> std::io::Result<()> {
+                std::fs::create_dir_all(&dir)?;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("extras"))?;
+                file.write_all(b"# done\n")
+            })();
+            if let Err(e) = result {
+                events.send(Event::Error(format!("Couldn't finish the extra folders prompt: {e}")));
+            }
+            events.context.request_repaint();
+        });
+    }
+
+    fn pick_audit_extras(&self, dir: &std::path::Path, folders: bool) {
+        let dir = dir.to_path_buf();
+        let events = self.events.clone();
+        let picking = self.audit_extras_picking.clone();
+        let audit = self.audit.clone();
+        let generation = self.audit.generation();
+        picking.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.runtime.spawn(async move {
+            use std::io::Write;
+            let dialog = rfd::AsyncFileDialog::new().set_title(if folders { "Extra folders to audit (optional)" } else { "Extra files to audit (optional)" });
+            let picked: Vec<std::path::PathBuf> = if folders {
+                dialog.pick_folders().await.map(|h| h.into_iter().map(|f| f.path().to_path_buf()).collect()).unwrap_or_default()
+            } else {
+                dialog.pick_files().await.map(|h| h.into_iter().map(|f| f.path().to_path_buf()).collect()).unwrap_or_default()
+            };
+            // The audit may have finished while the dialog was open: don't write into a finished audit's extras file.
+            if !picked.is_empty() && audit.running() && audit.generation() == generation {
+                let result = (|| -> std::io::Result<()> {
+                    std::fs::create_dir_all(&dir)?;
+                    // Append only: the audit (or a terminal answer) may be writing to the same file.
+                    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("extras"))?;
+                    let mut text = String::new();
+                    for path in picked {
+                        let path = path.canonicalize().unwrap_or(path);
+                        text.push_str(&path.to_string_lossy());
+                        text.push('\n');
+                    }
+                    // One write for all lines, so concurrent writers cannot merge a path with # done.
+                    file.write_all(text.as_bytes())
+                })();
+                if let Err(e) = result {
+                    events.send(Event::Error(format!("Couldn't add extra folders or files to the audit: {e}")));
+                }
+            }
+            // Release the buttons only after the paths were written, so Done cannot race ahead of the selection.
+            if audit.generation() == generation {
+                picking.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            events.context.request_repaint();
+        });
     }
 
     /// The request and an answer to fill, in the open chat (a new one when there is none).
@@ -2931,6 +3041,14 @@ impl eframe::App for App {
             self.record(question, answer);
         }
         self.follow_audit();
+        if let Some(dir) = self.audit.take_extras_prompt() {
+            self.audit_extras_prompt = Some(dir);
+            self.audit_extras_picking.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !self.audit.running() {
+            self.audit_extras_prompt = None;
+        }
+        self.audit_extras_window(ctx);
         self.follow_proof();
         // An answered card reaches bla on the next frame, even if nothing else moves.
         if self.proof_question.is_some() {

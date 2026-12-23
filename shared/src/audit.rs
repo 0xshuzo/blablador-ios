@@ -248,9 +248,16 @@ pub fn prioritise(units: &mut [Unit], map: &Value) {
     let list = map["priorities"].as_array().cloned().unwrap_or_default();
     for u in units.iter_mut() {
         for p in &list {
-            let path = p["path"].as_str().unwrap_or_default().trim_matches('/');
+            let path = p["path"].as_str().unwrap_or_default().trim_end_matches('/');
+            let path = path.strip_prefix("./").unwrap_or(path);
             let level = p["priority"].as_u64().unwrap_or(3) as u32;
-            if !path.is_empty() && u.files.iter().any(|f| f == path || f.starts_with(&format!("{path}/")) || u.name.starts_with(path)) {
+            let matches = |candidate: &str| {
+                !candidate.is_empty()
+                    && u.files.iter().any(|f| f == candidate || f.starts_with(&format!("{candidate}/")) || u.name.starts_with(candidate))
+            };
+            // Absolute extra paths match as written; a leading slash on a target-relative map priority (`/src`) still
+            // matches `src/a.rs` as it did before extra folders existed.
+            if matches(path) || (path.starts_with('/') && matches(path.trim_start_matches('/'))) {
                 u.priority = u.priority.max(level);
             }
         }
@@ -408,9 +415,33 @@ fn s(v: &Value, key: &str) -> String {
     }
 }
 
+/// Resolves a reported path to one of the known files: exact match first, then the first file with that suffix,
+/// preferring the hunted unit's files before all known files. An empty known list accepts the path as written.
+fn resolve_known_file(file: &str, preferred_files: &[String], known_files: &[String]) -> Option<String> {
+    if preferred_files.is_empty() && known_files.is_empty() {
+        return Some(file.to_string());
+    }
+    let suffix = format!("/{file}");
+    if let Some(found) = preferred_files.iter().find(|k| *k == file) {
+        return Some(found.clone());
+    }
+    if let Some(found) = preferred_files.iter().find(|k| k.ends_with(&suffix)) {
+        return Some(found.clone());
+    }
+    if let Some(found) = known_files.iter().find(|k| *k == file) {
+        return Some(found.clone());
+    }
+    known_files.iter().find(|k| k.ends_with(&suffix)).cloned()
+}
+
 /// A hunter's findings. A finding without a file, a line and evidence is dropped: it is a guess, and checking guesses
 /// is where audits spend their money.
 pub fn parse_findings(answer: &str, finder: &str, lens: &str, known_files: &[String]) -> Vec<Finding> {
+    parse_findings_in(answer, finder, lens, &[], known_files)
+}
+
+/// Like `parse_findings`, with the hunted unit's files listed first for suffix resolution.
+pub fn parse_findings_in(answer: &str, finder: &str, lens: &str, preferred_files: &[String], known_files: &[String]) -> Vec<Finding> {
     let Some(v) = extract_json(answer) else { return Vec::new() };
     let list = v["findings"].as_array().cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
     list.iter()
@@ -421,10 +452,7 @@ pub fn parse_findings(answer: &str, finder: &str, lens: &str, known_files: &[Str
             if file.is_empty() || line == 0 || evidence.len() < 8 {
                 return None;
             }
-            if !known_files.is_empty() && !known_files.iter().any(|k| k == &file || k.ends_with(&format!("/{file}"))) {
-                return None;
-            }
-            let file = known_files.iter().find(|k| *k == &file || k.ends_with(&format!("/{file}"))).cloned().unwrap_or(file);
+            let file = resolve_known_file(&file, preferred_files, known_files)?;
             Some(Finding {
                 id: String::new(),
                 title: s(f, "title"),
@@ -981,6 +1009,13 @@ mod tests {
         assert_eq!(u[1].files, ["src/a.rs", "src/b.rs"]);
         let mut u = u;
         prioritise(&mut u, &serde_json::json!({"priorities": [{"path": "src/c.rs", "priority": 5}]}));
+        let mut extra = vec![Unit { name: "/extra/config".into(), files: vec!["/extra/config/app.yaml".into()], bytes: 10, priority: 0 }];
+        prioritise(&mut extra, &serde_json::json!({"priorities": [{"path": "/extra/config", "priority": 5}]}));
+        assert_eq!(extra[0].priority, 5, "absolute extra paths keep their leading slash");
+        let mut rel = vec![Unit { name: "src".into(), files: vec!["src/a.rs".into()], bytes: 10, priority: 0 }];
+        prioritise(&mut rel, &serde_json::json!({"priorities": [{"path": "/src", "priority": 5}]}));
+        assert_eq!(rel[0].priority, 5, "leading-slash priorities still match target-relative files");
+        assert!(!is_code(".env") && !is_code("config/app.ini") && is_code("config/app.yaml"));
         assert_eq!(u[0].name, "src (2)");
     }
 
@@ -1004,6 +1039,19 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].file, "src/a.rs");
         assert_eq!(f[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn a_reported_suffix_prefers_the_target_file_over_an_extra_folder() {
+        let known = vec!["config/app.yaml".to_string(), "/extra/config/app.yaml".to_string()];
+        let answer = r#"[{"title":"Secret","severity":"high","file":"app.yaml","line":1,"evidence":"password = 'x'"}]"#;
+        let found = parse_findings_in(answer, "m1", "secrets", &["/extra/config/app.yaml".to_string()], &known);
+        assert_eq!(found[0].file, "/extra/config/app.yaml", "the hunted unit's suffix match wins over a target file");
+        let found = parse_findings_in(answer, "m1", "secrets", &["config/app.yaml".to_string()], &known);
+        assert_eq!(found[0].file, "config/app.yaml", "and the unit's own target file wins");
+        let answer = r#"[{"title":"Secret","severity":"high","file":"/extra/config/app.yaml","line":1,"evidence":"password = 'x'"}]"#;
+        let found = parse_findings(answer, "m1", "secrets", &known);
+        assert_eq!(found[0].file, "/extra/config/app.yaml", "an exact extra path is kept");
     }
 
     #[test]

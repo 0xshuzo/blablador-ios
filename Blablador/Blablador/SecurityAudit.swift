@@ -1,10 +1,13 @@
 #if os(macOS)
 import AppKit
+import Darwin
 import SwiftUI
 
 /// One JSON line of `bla audit <DIR> --json`.
 enum AuditLine: Equatable {
     case start(id: String, dir: String)
+    /// The audit asks for extra folders/files to include; the app shows a folder picker while the audit runs.
+    case askExtras(id: String, dir: String)
     case event(String)
     /// A model's full answer to one job: kept out of the reply, in its thinking trace.
     case output(label: String, model: String, text: String)
@@ -26,6 +29,7 @@ enum AuditLine: Equatable {
         func int(_ key: String) -> Int { (object[key] as? NSNumber)?.intValue ?? 0 }
         switch type {
         case "start": return .start(id: id, dir: object["dir"] as? String ?? "")
+        case "ask_extras": return .askExtras(id: id, dir: object["audit_dir"] as? String ?? "")
         case "event": return .event(text)
         case "output": return .output(label: object["label"] as? String ?? "", model: object["model"] as? String ?? "", text: text)
         case "working":
@@ -192,6 +196,11 @@ final class SecurityAudit: ObservableObject {
 
     private var process: Process?
     private var buffer = Data()
+    /// The audit's extra-folder question is asked once per run, and only one picker is open at a time.
+    private var extrasAsked = false
+    private var extrasPanelOpen = false
+    private var extrasPanel: NSOpenPanel?
+    private var launchGeneration = 0
     private var sawJSON = false
     /// What bla last wrote to stderr: when it refuses without a JSON line (another audit is running, no key), that is
     /// what to show, not a guess that this bla cannot audit.
@@ -229,6 +238,11 @@ final class SecurityAudit: ObservableObject {
         working = [:]
         phase = nil; progress = ""; result = nil; stopped = false; error = nil
         buffer = Data(); sawJSON = false; refusal = ""
+        extrasAsked = false
+        extrasPanelOpen = false
+        extrasPanel?.cancel(nil)
+        extrasPanel = nil
+        launchGeneration += 1
         guard let bla = Self.executable else { error = Self.cannotAudit; show(finished: true); return }
 
         let process = Process()
@@ -239,6 +253,7 @@ final class SecurityAudit: ObservableObject {
         var environment = ProcessInfo.processInfo.environment
         if !store.apiKey.isEmpty { environment["BLABLADOR_API_KEY"] = store.apiKey }
         environment["BLABLADOR_ENDPOINT"] = BlabladorAPI.endpoint
+        environment["BLA_AUDIT_ASK_EXTRAS"] = "1"
         process.environment = environment
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
@@ -290,6 +305,10 @@ final class SecurityAudit: ObservableObject {
         sawJSON = true
         switch line {
         case let .start(id, _): auditID = id
+        case let .askExtras(id, dir):
+            if !extrasAsked, !dir.isEmpty {
+                askExtraFolders(URL(fileURLWithPath: dir), id: id, generation: launchGeneration)
+            }
         case let .event(text): events.append(text); show()
         case let .output(label, model, text): outputs.append((label, model, text)); show()
         case let .working(key, label, model, text): working[key] = (label, model, text); show()
@@ -308,6 +327,50 @@ final class SecurityAudit: ObservableObject {
         }
     }
 
+    /// Asks for extra folders or files to include in the audit, without stopping it: the panel is non-blocking and
+    /// the models keep reading the target while it is open. The chosen paths are appended to the audit's `extras` file,
+    /// which the running audit polls.
+    private func askExtraFolders(_ dir: URL, id: String, generation: Int) {
+        guard !extrasPanelOpen else { return }
+        extrasAsked = true
+        extrasPanelOpen = true
+        let panel = NSOpenPanel()
+        extrasPanel = panel
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add to audit"
+        panel.message = "Choose extra folders or files to audit (optional). The audit keeps running while you choose."
+        panel.begin { [weak self] response in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.extrasPanelOpen = false
+                if self.extrasPanel === panel { self.extrasPanel = nil }
+                // The audit may have finished or a new one started while the panel was open.
+                guard self.launchGeneration == generation, self.running, self.auditID == id else { return }
+                let chosen = response == .OK ? panel.urls.map { $0.resolvingSymlinksInPath().path } : []
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let file = dir.appendingPathComponent("extras")
+                let added = (chosen + ["# done"]).joined(separator: "\n") + "\n"
+                // O_APPEND: the audit (or a terminal answer) may be writing to the same file concurrently.
+                let fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+                guard fd >= 0 else {
+                    self.events.append("Couldn't add extra folders to the audit: \(String(cString: strerror(errno)))")
+                    self.show()
+                    return
+                }
+                let data = Data(added.utf8)
+                let written = data.withUnsafeBytes { write(fd, $0.baseAddress, data.count) }
+                let savedErrno = errno
+                close(fd)
+                if written != data.count {
+                    self.events.append("Couldn't add extra folders to the audit: \(String(cString: strerror(savedErrno)))")
+                    self.show()
+                }
+            }
+        }
+    }
+
     /// Keeps the last line bla wrote to stderr.
     private func heard(_ text: String) {
         if let line = text.split(whereSeparator: \.isNewline).last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
@@ -318,6 +381,9 @@ final class SecurityAudit: ObservableObject {
     private func finished(status: Int32) {
         if !buffer.isEmpty { handle(String(decoding: buffer, as: UTF8.self)); buffer = Data() }
         running = false
+        extrasPanel?.cancel(nil)
+        extrasPanel = nil
+        extrasPanelOpen = false
         process = nil
         // bla said why it would not run: that, rather than a guess that this bla cannot audit.
         if status != 0, !sawJSON, error == nil { error = refusal.isEmpty ? Self.cannotAudit : refusal }

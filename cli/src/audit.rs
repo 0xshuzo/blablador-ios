@@ -21,8 +21,8 @@ use crate::plugins::{self, permissions::Mode};
 use crate::{engine, secret, util};
 use blablador_models::audit::{self as rules, Finding, Roster, Status, Track, Unit, Verdict};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +52,7 @@ finding must be confirmed from the code by two models that did not report it. No
 project's code is never run.
 
 Options:
+      --include PATH    also audit this folder or file (repeatable; may be outside PATH)
       --models A,B,…    the core models (hunt, verify, judge) instead of the curated ones
       --all             every other served chat model hunts too
       --focus L,…       only these lenses: injection, access, secrets, files, memory, supply
@@ -62,7 +63,11 @@ Options:
       --resume ID       carry on an interrupted audit
       --roster          show the models, which are served, and how each has done
   -t, --thinking        show what each model answered (hidden by default)
-      --json            JSON lines on stdout for the apps: start, event, progress, done, error";
+      --json            JSON lines on stdout for the apps: start, event, progress, done, error
+
+Extra folders or files (configuration kept outside the audited folder, for example) can be given with
+--include, in BLA_AUDIT_INCLUDE (a path list), or added while the audit runs by writing one path per line
+to extras in the audit folder (the apps ask for them with a folder picker; a terminal run asks too).";
 
 const UNIT_BYTES: u64 = 60_000;
 const MAX_FILE: u64 = 400_000;
@@ -79,6 +84,7 @@ const CHILD_OFF: &[&str] = &["skills", "memory", "checkpoints", "blablador", "mc
 #[derive(Default)]
 struct Options {
     target: Option<String>,
+    include: Vec<String>,
     models: Vec<String>,
     all: bool,
     focus: Vec<String>,
@@ -100,6 +106,8 @@ fn parse(argv: &[String]) -> Result<Options, String> {
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{a} needs a value"));
         match a.as_str() {
+            "--include" => o.include.push(value()?),
+            _ if a.starts_with("--include=") => o.include.push(a["--include=".len()..].to_string()),
             "--models" | "-m" => o.models = list(&value()?),
             "--all" => o.all = true,
             "--focus" => {
@@ -158,6 +166,21 @@ struct State {
     fix_plan: String,
     #[serde(default)]
     planned: bool,
+    /// Extra folders or files outside the target, selected at start or while the audit runs.
+    #[serde(default)]
+    extra: Vec<PathBuf>,
+    /// Signature of the `extras` file last read, so the watcher doesn't list extra folders every half second.
+    #[serde(skip)]
+    extra_sig: Option<(u64, u128)>,
+    /// Units a hunting pass has considered (snapshot size), so new units trigger a hunt while failed ones don't loop.
+    #[serde(default)]
+    attempted_units: Option<usize>,
+    /// Unresolved paths from the extras file, retried on later polls without re-walking folders.
+    #[serde(default)]
+    pending_extra: Vec<String>,
+    /// Number of `extra` paths already turned into units, so resume materialises new ones once.
+    #[serde(default)]
+    extra_materialized: usize,
 }
 
 /// Where audits keep their folders: a work folder each, `BLA_HOME/work/audit/<id>/`.
@@ -255,6 +278,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         source: "startup",
         mode: Mode::Careful,
         disabled: &only,
+        audit_roots: Vec::new(),
     });
     let host = Host::new(loaded);
     let provider = host.provider(&settings.provider).ok_or("No model provider: the openai plugin is off.")?;
@@ -266,7 +290,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    let state = if let Some(id) = &o.resume {
+    let mut state = if let Some(id) = &o.resume {
         let mut s = State::load(id)?;
         // Models set aside last time may be back: everyone gets another chance.
         s.unavailable.clear();
@@ -291,19 +315,57 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             ..Default::default()
         }
     };
+    for p in startup_extra(&o, cwd)? {
+        if !state.extra.contains(&p) {
+            state.extra.push(p);
+        }
+    }
     // One at a time, on this machine: two would share the same models and each take twice as long. Another bla's audit
     // is that bla's: it is not shown here, nor stopped from here. It is said, and this one does not start.
     if let Some((id, target)) = running() {
         return Err(format!("Another audit is running ({id}, of {target}), started by another bla; let it finish, or stop it there, then start this one."));
+    }
+    // Old extras (paths and any # done marker) are folded into the state and the file moved aside before the new
+    // run advertises it: no truncation of a file another process may still be appending to, and a resume asks again.
+    let mut old_file_read = false;
+    if let Ok((old_extras, old_unresolved)) = read_extra_file(&state.dir(), &state.target) {
+        old_file_read = true;
+        for p in old_extras {
+            if !state.extra.contains(&p) {
+                state.extra.push(p);
+            }
+        }
+        for line in old_unresolved {
+            if !state.pending_extra.contains(&line) {
+                state.pending_extra.push(line);
+            }
+        }
+    }
+    if old_file_read {
+        let prev = state.dir().join("extras.prev");
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(state.dir().join("extras"), prev);
     }
     state.save();
     let lock_file = state.dir().join("running");
     let _ = std::fs::write(&lock_file, std::process::id().to_string());
     let _lock = Lock(lock_file);
     if o.json {
-        emit(serde_json::json!({"type": "start", "id": state.id, "dir": state.target, "core": state.roster.core, "extra": state.roster.extra}));
+        emit(serde_json::json!({"type": "start", "id": state.id, "dir": state.target, "audit_dir": state.dir(), "core": state.roster.core, "extra": state.roster.extra}));
+        emit(serde_json::json!({"type": "ask_extras", "id": state.id, "target": state.target, "audit_dir": state.dir()}));
     }
     eprintln!("Audit {} of {}", state.id, state.target.display());
+    let target_c = state.target.canonicalize().unwrap_or_else(|_| state.target.clone());
+    let skipped: Vec<String> = state
+        .extra
+        .iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .filter(|p| p.is_dir() && target_c.starts_with(p))
+        .map(|p| p.display().to_string())
+        .collect();
+    if !skipped.is_empty() {
+        tell(&state, &format!("Skipping extra folder(s) that contain the audited target: {}", skipped.join(", ")));
+    }
     say(&format!("core: {}", state.roster.core.join(", ")));
     if !state.roster.extra.is_empty() {
         say(&format!("extra hunters: {}", state.roster.extra.join(", ")));
@@ -320,12 +382,47 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             eprintln!("\nStopping after the jobs that are running; Ctrl-C again quits at once.");
         });
     }
-    let files = list_files(&state.target);
-    if files.is_empty() {
-        return Err("No source files to audit here.".into());
+    let extras_file = state.dir().join("extras");
+    if !o.json {
+        tell(&state, &format!("Extra folders or files? Add --include PATH, or paths in {} while it runs.", extras_file.display()));
     }
-    let known: Vec<String> = files.iter().map(|(f, _)| f.clone()).collect();
+    // Checked once before the reader thread takes Stdin's lock, so the audit never waits on the terminal's input lock.
+    let stdin_terminal = !o.json && std::io::stdin().is_terminal();
+    // A terminal run can ask for extra folders without holding up the models: a reader thread appends what is typed
+    // to the audit's extras file, which the audit polls.
+    if stdin_terminal {
+        let file = extras_file.clone();
+        eprintln!("Extra folders or files to audit? Type a path and press Enter (empty to skip). The audit is running meanwhile.");
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            for line in stdin.lock().lines().map_while(Result::ok) {
+                let line = line.trim();
+                if line.is_empty() {
+                    break;
+                }
+                let path = match extra_path(line, &cwd) {
+                    Ok(path) => path,
+                    Err(why) => {
+                        eprintln!("Not added: {why}");
+                        continue;
+                    }
+                };
+                match append_extra(&file, &path.to_string_lossy()) {
+                    Ok(()) => eprintln!("Added to the audit: {} (another path, or Enter to continue)", path.display()),
+                    Err(e) => eprintln!("Couldn't add {} to the audit: {e}", path.display()),
+                }
+            }
+            let _ = append_extra(&file, "# done");
+        });
+    }
     let state = Arc::new(Mutex::new(state));
+    {
+        let mut s = state.lock().unwrap();
+        if s.attempted_units.is_none() {
+            s.attempted_units = Some(s.units.len());
+        }
+    }
     // Jobs left half-done by an earlier, interrupted run are not running now.
     let dir = state.lock().unwrap().dir();
     let _ = std::fs::remove_dir_all(dir.join("working"));
@@ -349,6 +446,18 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     let workers = if o.jobs > 0 { o.jobs } else { (state.lock().unwrap().roster.all().len() + 1) * per_model };
     let run = Runner { state: state.clone(), cancel: cancel.clone(), workers, per_model };
 
+    // Resuming an audit past hunting with new extra folders/files (or orphaned units): add them as units and go back
+    // to hunting only the unhunted ones, then verify and judge as usual.
+    if (3..5).contains(&phase(&state)) && !cancel.load(Ordering::Relaxed) {
+        refresh_extra(&state);
+        let mut s = state.lock().unwrap();
+        if s.units.len() > s.attempted_units.unwrap_or(0) {
+            s.phase = 2;
+            s.planned = false;
+            s.save();
+        }
+    }
+
     if phase(&state) == 0 {
         if o.scanners {
             let target = state.lock().unwrap().target.clone();
@@ -357,30 +466,143 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         }
         advance(&state, 1);
     }
+    // Extra folders selected after start (the apps' picker, a terminal answer, or a script writing the extras file)
+    // are picked up before the map and while hunting; models keep reading the target while the question is open.
     if phase(&state) == 1 && !cancel.load(Ordering::Relaxed) {
-        run.map(&files);
-        advance(&state, 2);
-    }
-    if phase(&state) == 2 && !cancel.load(Ordering::Relaxed) {
-        run.hunt(&known);
-        if !cancel.load(Ordering::Relaxed) {
-            advance(&state, 3);
+        refresh_extra(&state);
+        // The target is listed once; an empty target waits for extras without respawning git/walk every 200 ms.
+        let target = state.lock().unwrap().target.clone();
+        let target_files = list_files(&target);
+        let with_extras = |state: &Arc<Mutex<State>>, target_files: &[(String, u64)]| {
+            let s = state.lock().unwrap();
+            let mut files = target_files.to_vec();
+            files.extend(extra_files(&s.target, &s.extra, &files));
+            files
+        };
+        let mut files = with_extras(&state, &target_files);
+        // If the target has no code yet, the picker/prompt may be the only source: wait a little for an extra path
+        // instead of failing before the user can answer.
+        let interactive = stdin_terminal || (o.json && std::env::var_os("BLA_AUDIT_ASK_EXTRAS").is_some());
+        if files.is_empty() && interactive {
+            // Wait until the picker/prompt answers, the user skips (`# done`), or the audit is cancelled.
+            while files.is_empty() && !cancel.load(Ordering::Relaxed) {
+                refresh_extra(&state);
+                files = with_extras(&state, &target_files);
+                if !files.is_empty() || extras_done(&dir) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        if files.is_empty() {
+            if !cancel.load(Ordering::Relaxed) {
+                return Err("No source files to audit here.".into());
+            }
+            // Cancelled while waiting: fall through to the common stopped tail below.
+        } else {
+            run.map(&files);
+            advance(&state, 2);
         }
     }
-    if phase(&state) == 3 && !cancel.load(Ordering::Relaxed) {
-        run.verify();
-        if !cancel.load(Ordering::Relaxed) {
-            advance(&state, 4);
+    let start_watcher = |state: &Arc<Mutex<State>>, stop: &Arc<AtomicBool>| {
+        let state = state.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                refresh_extra(&state);
+            }
+        })
+    };
+    let watch_stop = Arc::new(AtomicBool::new(false));
+    let mut watcher = ((2..5).contains(&phase(&state)) && !cancel.load(Ordering::Relaxed)).then(|| start_watcher(&state, &watch_stop));
+    loop {
+        if phase(&state) == 2 && !cancel.load(Ordering::Relaxed) {
+            loop {
+                refresh_extra(&state);
+                let before = state.lock().unwrap().hunted.len();
+                let ran = run.hunt();
+                let after = state.lock().unwrap().hunted.len();
+                if cancel.load(Ordering::Relaxed) || !ran || after == before {
+                    break;
+                }
+            }
+            if !cancel.load(Ordering::Relaxed) {
+                state.lock().unwrap().save();
+                advance(&state, 3);
+            }
         }
+        if phase(&state) == 3 && !cancel.load(Ordering::Relaxed) {
+            run.verify();
+            if !cancel.load(Ordering::Relaxed) {
+                advance(&state, 4);
+            }
+        }
+        if phase(&state) == 4 && !cancel.load(Ordering::Relaxed) {
+            // Check for late extras before paying for judge/plan: stop the watcher, poll once, and if new units arrived
+            // go back to hunting without wasting a plan call.
+            let mut new_units = {
+                watch_stop.store(true, Ordering::Relaxed);
+                if let Some(w) = watcher.take() {
+                    let _ = w.join();
+                }
+                refresh_extra(&state);
+                let s = state.lock().unwrap();
+                s.units.len() > s.attempted_units.unwrap_or(0)
+            };
+            if new_units {
+                let mut s = state.lock().unwrap();
+                s.phase = 2;
+                s.planned = false;
+                s.save();
+                watch_stop.store(false, Ordering::Relaxed);
+                watcher = Some(start_watcher(&state, &watch_stop));
+                continue;
+            }
+            run.judge();
+            refresh_extra(&state);
+            new_units = {
+                let s = state.lock().unwrap();
+                s.units.len() > s.attempted_units.unwrap_or(0)
+            };
+            if !cancel.load(Ordering::Relaxed) && new_units {
+                let mut s = state.lock().unwrap();
+                s.phase = 2;
+                s.planned = false;
+                s.save();
+                watch_stop.store(false, Ordering::Relaxed);
+                watcher = Some(start_watcher(&state, &watch_stop));
+                continue;
+            }
+            if !cancel.load(Ordering::Relaxed) && !state.lock().unwrap().planned {
+                run.plan();
+            }
+            refresh_extra(&state);
+            new_units = {
+                let s = state.lock().unwrap();
+                s.units.len() > s.attempted_units.unwrap_or(0)
+            };
+            if !cancel.load(Ordering::Relaxed) && new_units {
+                let mut s = state.lock().unwrap();
+                s.phase = 2;
+                s.planned = false;
+                s.save();
+                watch_stop.store(false, Ordering::Relaxed);
+                watcher = Some(start_watcher(&state, &watch_stop));
+                continue;
+            }
+            if !cancel.load(Ordering::Relaxed) {
+                advance(&state, 5);
+            }
+        }
+        break;
     }
-    if phase(&state) == 4 && !cancel.load(Ordering::Relaxed) {
-        run.judge();
-        if !cancel.load(Ordering::Relaxed) && !state.lock().unwrap().planned {
-            run.plan();
-        }
-        if !cancel.load(Ordering::Relaxed) {
-            advance(&state, 5);
-        }
+    watch_stop.store(true, Ordering::Relaxed);
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
     }
     let s = state.lock().unwrap().clone();
     if s.phase < 5 {
@@ -738,6 +960,12 @@ fn save_tracks(t: &BTreeMap<String, Track>) {
 
 /// The source files, relative with `/`: git's list when it is a repository (so .gitignore holds), else a walk.
 fn list_files(root: &Path) -> Vec<(String, u64)> {
+    list_files_matching(root, false)
+}
+
+/// Like `list_files`, optionally including extra config formats (ini/conf/cfg/properties) for an explicitly included
+/// folder inside the target, while still applying the target's gitignore filtering.
+fn list_files_matching(root: &Path, extra_config: bool) -> Vec<(String, u64)> {
     let mut names: Vec<String> = Vec::new();
     let git = Command::new("git").args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).current_dir(root).stderr(Stdio::null()).output();
     match git {
@@ -748,7 +976,7 @@ fn list_files(root: &Path) -> Vec<(String, u64)> {
     }
     names
         .into_iter()
-        .filter(|n| rules::is_code(n) && !n.split('/').any(|part| rules::SKIP_DIRS.contains(&part)))
+        .filter(|n| (rules::is_code(n) || (extra_config && is_extra_config(n))) && !n.split('/').any(|part| rules::SKIP_DIRS.contains(&part)))
         .filter_map(|n| {
             let meta = std::fs::symlink_metadata(root.join(&n)).ok()?;
             (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FILE).then(|| (n, meta.len()))
@@ -774,6 +1002,247 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
             }
         }
     }
+}
+
+/// A folder or file given to --include / BLA_AUDIT_INCLUDE: resolved and required to exist.
+fn extra_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("--include wants a folder or file".into());
+    }
+    let path = util::resolve(cwd, raw);
+    let path = path.canonicalize().map_err(|_| format!("No folder or file {}", path.display()))?;
+    if !path.is_dir() && !path.is_file() {
+        return Err(format!("{} is neither a folder nor a file.", path.display()));
+    }
+    Ok(path)
+}
+
+/// Extra folders/files from the command line and BLA_AUDIT_INCLUDE, deduplicated.
+fn startup_extra(o: &Options, cwd: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    for raw in &o.include {
+        push(extra_path(raw, cwd)?);
+    }
+    if let Some(list) = std::env::var_os("BLA_AUDIT_INCLUDE") {
+        for raw in std::env::split_paths(&list) {
+            let raw = raw.to_string_lossy();
+            if raw.trim().is_empty() {
+                continue;
+            }
+            push(extra_path(&raw, cwd)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the frontend finished asking for extra folders/files (wrote `# done` to the extras file).
+fn extras_done(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("extras")).ok().is_some_and(|t| t.lines().any(|l| l.trim() == "# done"))
+}
+
+/// Appends one line to the audit's `extras` file with O_APPEND-style append mode.
+fn append_extra(file: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    let text = format!("{line}\n");
+    f.write_all(text.as_bytes())
+}
+
+/// Paths written into the audit's `extras` file, one per line (relative ones resolve against the audited target, so
+/// a resume from another folder finds the same files).
+fn read_extra_file(dir: &Path, target: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<String>)> {
+    let text = match std::fs::read_to_string(dir.join("extras")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) => return Err(e),
+    };
+    let mut paths = Vec::new();
+    let mut unresolved = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        match extra_path(line, target) {
+            Ok(path) => paths.push(path),
+            Err(_) => unresolved.push(line.to_string()),
+        }
+    }
+    Ok((paths, unresolved))
+}
+
+/// A file's identity on disk, for avoiding duplicates between the target and extra folders.
+fn file_key(target: &Path, file: &str) -> PathBuf {
+    let p = Path::new(file);
+    let path = if p.is_absolute() { p.to_path_buf() } else { target.join(p) };
+    path.canonicalize().unwrap_or(path)
+}
+
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Config files an explicitly included extra folder should audit in addition to code: dotenv, ini/conf/cfg/properties.
+/// Kept out of `rules::is_code` so the main target does not start sending `.env` values to models by default.
+fn is_extra_config(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    // Dotenv files are excluded from folder scans by default: they hold production secrets. Name one explicitly with
+    // --include to audit it.
+    if name.starts_with(".env") || name.ends_with(".env") || matches!(name.rsplit_once('.').map(|(_, e)| e), Some("env")) {
+        return false;
+    }
+    matches!(name.rsplit_once('.').map(|(_, e)| e), Some("ini" | "conf" | "cfg" | "properties"))
+}
+
+/// Files in an explicitly included folder, walked without gitignore filtering so a separate config repository keeps its
+/// `.env` and other ignored configuration files.
+fn list_extra_dir(root: &Path) -> Vec<(String, u64)> {
+    let mut names = Vec::new();
+    walk(root, root, &mut names, 0);
+    names
+        .into_iter()
+        .filter(|n| (rules::is_code(n) || is_extra_config(n)) && !n.split('/').any(|part| rules::SKIP_DIRS.contains(&part)))
+        .filter_map(|n| {
+            let meta = std::fs::symlink_metadata(root.join(&n)).ok()?;
+            (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FILE).then(|| (n, meta.len()))
+        })
+        .collect()
+}
+
+/// Files from extra folders (code/config files) and explicitly named extra files (any extension), excluding files
+/// already in `existing`.
+fn extra_files(target: &Path, extra: &[PathBuf], existing: &[(String, u64)]) -> Vec<(String, u64)> {
+    let mut known: HashSet<PathBuf> = existing.iter().map(|(f, _)| file_key(target, f)).collect();
+    let mut out = Vec::new();
+    let target_canon = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+    for extra in extra {
+        let Ok(canon) = extra.canonicalize() else { continue };
+        if canon.is_dir() {
+            // A folder containing the target is skipped; a folder inside the target is walked with the target's
+            // gitignore filtering so its ignored secrets (.env) are not exposed, while tracked config is still audited.
+            if target_canon.starts_with(&canon) {
+                continue;
+            }
+            let listed = if canon.starts_with(&target_canon) { list_files_matching(&canon, true) } else { list_extra_dir(&canon) };
+            for (rel, size) in listed {
+                let full = canon.join(&rel);
+                if known.insert(file_key(target, &full.to_string_lossy())) {
+                    out.push((display_path(&full), size));
+                }
+            }
+        } else if canon.is_file() {
+            let Ok(meta) = std::fs::metadata(&canon) else { continue };
+            if meta.len() == 0 || meta.len() > MAX_FILE {
+                continue;
+            }
+            if known.insert(file_key(target, &canon.to_string_lossy())) {
+                out.push((display_path(&canon), meta.len()));
+            }
+        }
+    }
+    out
+}
+
+/// Reads new paths from the audit's `extras` file, adds their files as new units (priority 3, not in the map), saves
+/// the state and tells the chats what was added. Safe to call from the watcher thread.
+fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
+    let (dir, target) = {
+        let s = state.lock().unwrap();
+        (s.dir(), s.target.clone())
+    };
+    let sig = std::fs::metadata(dir.join("extras"))
+        .ok()
+        .map(|m| {
+            let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            (m.len(), modified)
+        })
+        .unwrap_or((0, 0));
+    let mut s = state.lock().unwrap();
+    let same = s.extra_sig == Some(sig);
+    if same && s.pending_extra.is_empty() && s.extra.len() == s.extra_materialized {
+        return false;
+    }
+    let mut extra_changed = false;
+    let mut file_changed = false;
+    if !same {
+        match read_extra_file(&dir, &target) {
+            Ok((from_file, unresolved)) => {
+                s.extra_sig = Some(sig);
+                file_changed = true;
+                let mut merged = unresolved;
+                for line in std::mem::take(&mut s.pending_extra) {
+                    if !merged.contains(&line) {
+                        merged.push(line);
+                    }
+                }
+                s.pending_extra = merged;
+                for p in from_file {
+                    if !s.extra.contains(&p) {
+                        s.extra.push(p);
+                        extra_changed = true;
+                    }
+                }
+            }
+            Err(_) => {
+                // Invalid UTF-8 or permissions: don't cache, so a later poll can read it once fixed.
+            }
+        }
+    }
+    let pending = std::mem::take(&mut s.pending_extra);
+    let mut pending_resolved = false;
+    for line in pending {
+        match extra_path(&line, &target) {
+            Ok(p) => {
+                pending_resolved = true;
+                if !s.extra.contains(&p) {
+                    s.extra.push(p);
+                    extra_changed = true;
+                }
+            }
+            Err(_) => s.pending_extra.push(line),
+        }
+    }
+    if s.units.is_empty() {
+        if extra_changed || file_changed {
+            s.save();
+        }
+        return false;
+    }
+    let materialise = extra_changed || pending_resolved || s.extra.len() != s.extra_materialized;
+    if !materialise {
+        if file_changed {
+            s.save();
+        }
+        return false;
+    }
+    let existing: Vec<(String, u64)> = s.units.iter().flat_map(|u| u.files.iter().map(|f| (f.clone(), 0u64))).collect();
+    let extra = s.extra.clone();
+    let target = s.target.clone();
+    // The filesystem walk happens outside the state lock so job callbacks are never blocked by a large folder.
+    drop(s);
+    let new_files = extra_files(&target, &extra, &existing);
+    let mut s = state.lock().unwrap();
+    // Another refresh may have added the same files while the lock was released.
+    let current: std::collections::HashSet<String> = s.units.iter().flat_map(|u| u.files.iter().cloned()).collect();
+    let new_files: Vec<(String, u64)> = new_files.into_iter().filter(|(f, _)| !current.contains(f)).collect();
+    s.extra_materialized = s.extra.len();
+    if new_files.is_empty() {
+        s.save();
+        return false;
+    }
+    let mut units = rules::units(&new_files, UNIT_BYTES);
+    for u in &mut units {
+        u.priority = 3;
+    }
+    let names: Vec<String> = new_files.iter().map(|(f, _)| f.clone()).collect();
+    s.units.extend(units);
+    s.save();
+    let snapshot = s.clone();
+    drop(s);
+    tell(&snapshot, &format!("Added {} file(s) from extra folders or files: {}", new_files.len(), util::clip(&names.join(", "), 300)));
+    true
 }
 
 /// Phase 0: whatever scanners are installed, each as leads by file.
@@ -904,7 +1373,31 @@ impl engine::Exec for Audit<'_> {
         let live_file = working.join(format!("{name}.json"));
         let head = serde_json::json!({"key": job.key, "label": job.label, "model": model});
         let prompt = self.prompts.get(&job.key).map(String::as_str).unwrap_or_default();
-        let result = ask(model, prompt, &self.target, &log, None, &self.runner.cancel, stop, Some((live_file.clone(), head)));
+        // Only the exact extra files included in the audit may be read as secret-named files; a file list avoids env
+        // size limits and never grants a whole selected folder (which could hide ~/.ssh or .aws/credentials).
+        let allow_file = {
+            let s = self.runner.state.lock().unwrap();
+            let target_c = s.target.canonicalize().unwrap_or_else(|_| s.target.clone());
+            // Only files from explicitly included extras bypass the secret-named check; target files keep normal checks.
+            let mut allowed: Vec<String> = if s.units.is_empty() {
+                extra_files(&target_c, &s.extra, &[]).into_iter().map(|(f, _)| f).collect()
+            } else {
+                s.units.iter().flat_map(|u| u.files.iter()).filter(|f| Path::new(f).is_absolute()).cloned().collect()
+            };
+            for p in &s.extra {
+                if p.is_file() {
+                    allowed.push(display_path(p));
+                }
+            }
+            allowed.sort();
+            allowed.dedup();
+            // Per-attempt file: concurrent jobs never rewrite a file another child is reading.
+            let path = s.dir().join(format!("allowed-{}.txt", util::random_hex(6)));
+            let _ = std::fs::write(&path, allowed.join("\n"));
+            path
+        };
+        let result = ask(model, prompt, &self.target, &allow_file, &log, None, &self.runner.cancel, stop, Some((live_file.clone(), head)));
+        let _ = std::fs::remove_file(&allow_file);
         let _ = std::fs::remove_file(&live_file);
         if let Some(n) = self.running.lock().unwrap().get_mut(&job.key) {
             *n -= 1;
@@ -1030,8 +1523,11 @@ impl Runner {
         say(&format!("  {} units", s.units.len()));
     }
 
-    fn hunt(&self, known: &[String]) {
+    fn hunt(&self) -> bool {
         let s = self.state.lock().unwrap().clone();
+        // Units considered by this pass; a unit appended by the watcher afterwards is not counted, so the next pass
+        // picks it up.
+        self.state.lock().unwrap().attempted_units = Some(s.units.len());
         let hunters = s.roster.all();
         let mut jobs = Vec::new();
         let mut turn = 0usize;
@@ -1057,20 +1553,23 @@ impl Runner {
         }
         let skipped = jobs.len().saturating_sub(s.budget.saturating_sub(s.hunted.len()));
         jobs.truncate(s.budget.saturating_sub(s.hunted.len()));
-        tell(
-            &s,
-            &format!(
-                "Audit 2/5: {} hunting jobs over {} units{}",
-                jobs.len(),
-                s.units.len(),
-                if skipped > 0 { format!(" ({skipped} over the budget left out)") } else { String::new() }
-            ),
-        );
+        if jobs.is_empty() {
+            if skipped > 0 {
+                tell(&s, &format!("Audit 2/5: 0 hunting jobs over {} units ({skipped} over the budget left out)", s.units.len()));
+            }
+            return false;
+        }
+        tell(&s, &format!("Audit 2/5: {} hunting jobs over {} units{}", jobs.len(), s.units.len(), if skipped > 0 { format!(" ({skipped} over the budget left out)") } else { String::new() }));
+        let ran = true;
+        let all_known: Vec<String> = s.units.iter().flat_map(|u| u.files.iter().cloned()).collect();
+        let unit_files: Vec<Vec<String>> = s.units.iter().map(|u| u.files.clone()).collect();
         self.run(jobs, |job, done| {
             let mut s = self.state.lock().unwrap();
             if let Some((model, answer)) = done {
                 let lens = job.key.split('-').nth(2).unwrap_or_default();
-                let found = rules::parse_findings(&answer, &model, lens, known);
+                let ui = job.key.split('-').nth(1).and_then(|n| n.parse::<usize>().ok());
+                let preferred: &[String] = ui.and_then(|i| unit_files.get(i)).map(Vec::as_slice).unwrap_or(&[]);
+                let found = rules::parse_findings_in(&answer, &model, lens, preferred, &all_known);
                 let before: Vec<String> = s.findings.iter().map(|f| format!("{}:{}", f.id, f.finders.len())).collect();
                 let mut all = std::mem::take(&mut s.findings);
                 all.extend(found);
@@ -1095,6 +1594,7 @@ impl Runner {
             }
             s.save();
         });
+        ran
     }
 
     fn verify(&self) {
@@ -1231,7 +1731,7 @@ fn lenses_for(u: &Unit, focus: &[String]) -> Vec<&'static str> {
     let ext = |e: &[&str]| u.files.iter().any(|f| e.iter().any(|x| f.to_ascii_lowercase().ends_with(x)));
     let manifests = u.files.iter().any(|f| {
         let l = f.to_ascii_lowercase();
-        l.starts_with(".github/")
+        l.starts_with(".github/") || l.contains("/.github/")
             || l.ends_with("cargo.toml")
             || l.ends_with("package.json")
             || l.ends_with(".gradle")
@@ -1266,7 +1766,7 @@ fn manifests(root: &Path, files: &[(String, u64)]) -> String {
     let mut out = String::new();
     let wanted = |f: &str| {
         let name = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
-        f.matches('/').count() <= 2
+        (f.matches('/').count() <= 2 || Path::new(f).is_absolute())
             && (name.starts_with("readme")
                 || [
                     "cargo.toml",
@@ -1323,6 +1823,7 @@ fn ask(
     model: &str,
     prompt: &str,
     cwd: &Path,
+    allow_file: &Path,
     log: &Path,
     limit: Option<Duration>,
     cancel: &AtomicBool,
@@ -1334,6 +1835,9 @@ fn ask(
     cmd.args(["--json", "--quiet", "--mode", "careful", "-m", model]);
     for p in CHILD_OFF {
         cmd.args(["--no-plugin", p]);
+    }
+    if allow_file.is_file() {
+        cmd.env("BLA_AUDIT_ALLOW_FILE", allow_file);
     }
     cmd.args(["--", prompt]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;
@@ -1579,6 +2083,169 @@ mod tests {
         assert_eq!((o.target.as_deref(), o.models.len(), o.jobs, o.budget), (Some("src"), 2, 64, 150));
         assert_eq!(parse(&[]).unwrap().jobs, 0, "no -j: every model at once");
         assert!(parse(&["--focus".into(), "vibes".into()]).is_err());
+        let o = parse(&["src".into(), "--include".into(), "cfg".into(), "--include=more.yaml".into()]).unwrap();
+        assert_eq!(o.include, ["cfg", "more.yaml"]);
+    }
+
+    /// Extra folders add their code/config files as absolute paths; explicitly named files (any extension) are
+    /// included too, and files already in the target are not duplicated.
+    #[test]
+    fn extra_folders_and_files_are_added_without_duplicating_the_target() {
+        let root = std::env::temp_dir().join(format!("bla-audit-extra-{}", util::random_hex(6)));
+        let target = root.join("project");
+        let config = root.join("config");
+        std::fs::create_dir_all(target.join("src")).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(target.join("src/a.rs"), "fn a() {}").unwrap();
+        std::fs::write(config.join("app.yaml"), "name: demo\n").unwrap();
+        std::fs::write(config.join("app.ini"), "[demo]\n").unwrap();
+        std::fs::write(config.join(".env"), "A=1\n").unwrap();
+        std::fs::write(config.join("logo.png"), "not code").unwrap();
+        // A separate config repository ignores its own .env/ini; an explicitly included folder still audits them.
+        std::fs::write(config.join(".gitignore"), ".env\n*.ini\n").unwrap();
+        let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&config).status();
+        let dotenv = root.join(".env.example");
+        std::fs::write(&dotenv, "A=1\n").unwrap();
+        let target = target.canonicalize().unwrap();
+        let config = config.canonicalize().unwrap();
+        let dotenv = dotenv.canonicalize().unwrap();
+        let existing = list_files(&target);
+        let extra = extra_files(&target, &[config.clone(), dotenv.clone(), target.clone()], &existing);
+        let names: Vec<&str> = extra.iter().map(|(f, _)| f.as_str()).collect();
+        let want_config = config.join("app.yaml").to_string_lossy().replace('\\', "/");
+        let want_dotenv = dotenv.to_string_lossy().replace('\\', "/");
+        assert!(names.contains(&want_dotenv.as_str()), "explicitly named dotenv is included: {names:?}");
+        assert!(!extra.iter().any(|(f, _)| f.ends_with("config/.env")), "folder-scanned dotenv is excluded: {extra:?}");
+        assert!(extra.iter().any(|(f, _)| f.ends_with("/app.ini")), "gitignored ini config is still included: {extra:?}");
+        assert!(names.contains(&want_config.as_str()), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with("app.ini")), "ini config files are included: {names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".env")), "dotenv files are not swept in from a folder: {names:?}");
+        assert!(names.contains(&want_dotenv.as_str()), "an explicitly named file keeps any extension: {names:?}");
+        assert!(!names.iter().any(|n| n.ends_with("logo.png")), "a folder adds code/config files only: {names:?}");
+        assert!(!names.iter().any(|n| n.ends_with("src/a.rs")), "the target is not added twice: {names:?}");
+        // An extra folder inside the target is skipped so its gitignored files are not exposed; an explicitly named
+        // file inside the target is still audited.
+        std::fs::create_dir_all(target.join("config")).unwrap();
+        std::fs::write(target.join("config/ignored.env"), "SECRET=1\n").unwrap();
+        std::fs::write(target.join(".env"), "SECRET=1\n").unwrap();
+        let inside = extra_files(&target, &[target.join("config")], &existing);
+        assert!(inside.is_empty(), "extras inside the target are skipped: {inside:?}");
+        let explicit = extra_files(&target, &[target.join(".env")], &existing);
+        assert_eq!(explicit.len(), 1, "an explicitly named target file is included: {explicit:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Relative entries in `extras` resolve against the audited target, not the folder the resume happens to run in.
+    #[test]
+    fn relative_extras_resolve_against_the_target() {
+        let root = std::env::temp_dir().join(format!("bla-audit-rel-{}", util::random_hex(6)));
+        let target = root.join("project");
+        let config = target.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("app.yaml"), "x: 1\n").unwrap();
+        let dir = root.join("audit");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("extras"), "config\n").unwrap();
+        let target = target.canonicalize().unwrap();
+        assert_eq!(read_extra_file(&dir, &target).unwrap().0, vec![target.join("config").canonicalize().unwrap()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Resume materialises extra paths already in state.extra even if the extras file did not change in this poll.
+    #[test]
+    fn resume_materialises_extra_paths_already_in_state() {
+        let root = std::env::temp_dir().join(format!("bla-audit-resume-{}", util::random_hex(6)));
+        let target = root.join("project");
+        let config = root.join("config");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(target.join("a.rs"), "fn a() {}").unwrap();
+        std::fs::write(config.join("settings.yaml"), "x: 1\n").unwrap();
+        let target = target.canonicalize().unwrap();
+        let config = config.canonicalize().unwrap();
+        let id = format!("20990101-000002-{}", util::random_hex(4));
+        let state = Arc::new(Mutex::new(State {
+            id: id.clone(),
+            target: target.clone(),
+            units: rules::units(&list_files(&target), UNIT_BYTES),
+            extra: vec![config.clone()],
+            phase: 2,
+            ..Default::default()
+        }));
+        let dir = state.lock().unwrap().dir();
+        state.lock().unwrap().save();
+        assert!(refresh_extra(&state), "extra path from state becomes a unit on resume");
+        let s = state.lock().unwrap();
+        let want = config.join("settings.yaml").to_string_lossy().replace('\\', "/");
+        assert!(s.units.iter().flat_map(|u| &u.files).any(|f| f == &want), "{:?}", s.units);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An extras path that does not exist yet is retried even when the extras file itself has not changed.
+    #[test]
+    fn an_unresolved_extra_path_is_retried_when_it_appears() {
+        let root = std::env::temp_dir().join(format!("bla-audit-pending-{}", util::random_hex(6)));
+        let target = root.join("project");
+        let config = root.join("later-config");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.rs"), "fn a() {}").unwrap();
+        let target = target.canonicalize().unwrap();
+        let id = format!("20990101-000001-{}", util::random_hex(4));
+        let state = Arc::new(Mutex::new(State {
+            id: id.clone(),
+            target: target.clone(),
+            units: rules::units(&list_files(&target), UNIT_BYTES),
+            ..Default::default()
+        }));
+        let dir = state.lock().unwrap().dir();
+        state.lock().unwrap().save();
+        std::fs::write(dir.join("extras"), format!("{}\n", config.display())).unwrap();
+        assert!(!refresh_extra(&state), "the missing path adds nothing yet");
+        assert!(!state.lock().unwrap().pending_extra.is_empty());
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("settings.yaml"), "x: 1\n").unwrap();
+        assert!(refresh_extra(&state), "the same extras file is retried once the path exists");
+        let s = state.lock().unwrap();
+        let want = config.canonicalize().unwrap().join("settings.yaml").to_string_lossy().replace('\\', "/");
+        assert!(s.units.iter().flat_map(|u| &u.files).any(|f| f == &want), "{:?}", s.units);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A path written to the audit's `extras` file while it runs becomes new units in the saved state.
+    #[test]
+    fn an_extras_file_adds_units_while_the_audit_runs() {
+        let root = std::env::temp_dir().join(format!("bla-audit-live-{}", util::random_hex(6)));
+        let target = root.join("project");
+        let config = root.join("config");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(target.join("a.rs"), "fn a() {}").unwrap();
+        std::fs::write(config.join("settings.yaml"), "x: 1\n").unwrap();
+        let target = target.canonicalize().unwrap();
+        let config = config.canonicalize().unwrap();
+        let id = format!("20990101-000000-{}", util::random_hex(4));
+        let state = Arc::new(Mutex::new(State {
+            id: id.clone(),
+            target: target.clone(),
+            units: rules::units(&list_files(&target), UNIT_BYTES),
+            ..Default::default()
+        }));
+        let dir = state.lock().unwrap().dir();
+        state.lock().unwrap().save();
+        std::fs::write(dir.join("extras"), format!("{}\n", config.display())).unwrap();
+        assert!(refresh_extra(&state), "new units are added");
+        let s = state.lock().unwrap();
+        let want = config.join("settings.yaml").to_string_lossy().replace('\\', "/");
+        assert!(s.extra.contains(&config), "{:?}", s.extra);
+        assert!(s.units.iter().flat_map(|u| &u.files).any(|f| f == &want), "{:?}", s.units);
+        drop(s);
+        assert!(!refresh_extra(&state), "a second poll adds nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

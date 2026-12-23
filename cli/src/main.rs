@@ -231,16 +231,6 @@ fn main() {
         }
     }
 
-    // `bla audit PATH` in a terminal is `/audit PATH` typed in a new chat: the audit runs as a job there, shown as it
-    // goes and stopped with the chat. The flags (`--json`, `--resume ID`, `--roster`, `--help`) are the machine
-    // interface the apps use: those, and a run with no terminal, go straight to the audit as before.
-    if argv.first().is_some_and(|a| a == "audit") {
-        let machine = argv[1..].iter().any(|a| matches!(a.as_str(), "--json" | "--resume" | "--roster" | "-h" | "--help"));
-        if !machine && std::io::IsTerminal::is_terminal(&std::io::stdout()) && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            *FIRST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("/{}", argv.join(" ")));
-            argv.clear();
-        }
-    }
     // `bla swarm TASK` is `/swarm TASK` typed in a new chat — the rule for every command that is also a chat command. The old
     // `bla swarm` window and its `list` are gone; asked of the model as the question "swarm", it meant nothing.
     if argv.first().is_some_and(|a| a == "swarm") {
@@ -425,6 +415,10 @@ fn main() {
         disabled: &disabled,
         // A hook could never tell a fresh start from a conversation picked up again: this was always "startup".
         source: if resumed.is_some() { "resume" } else { "startup" },
+        audit_roots: std::env::var_os("BLA_AUDIT_ALLOW_FILE")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(std::path::PathBuf::from).collect())
+            .unwrap_or_default(),
     });
     let host = Host::new(plugins);
     let style = Style::stderr();

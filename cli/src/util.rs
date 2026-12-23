@@ -35,6 +35,8 @@ pub const IDENTITY_ENV: &[&str] = &[
     "BLA_AGENT_PROFILE",
     "BLA_AGENT_TOOLS",
     "BLA_AGENT_DISALLOWED",
+    // An audit child's scoped secret-read list: commands and nested bla processes must not inherit it.
+    "BLA_AUDIT_ALLOW_FILE",
 ];
 
 /// Takes the key and this process's identity off a command that is not one of our own agents.
