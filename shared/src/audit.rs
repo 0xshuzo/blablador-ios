@@ -187,7 +187,6 @@ const CODE_EXT: &[&str] = &[
     "rs", "swift", "kt", "kts", "java", "c", "h", "cc", "cpp", "hpp", "m", "mm", "go", "py", "rb", "php", "js", "mjs",
     "cjs", "ts", "tsx", "jsx", "cs", "scala", "sh", "bash", "zsh", "ps1", "sql", "lua", "pl", "ex", "exs", "dart",
     "vue", "svelte", "html", "xml", "plist", "entitlements", "yml", "yaml", "toml", "json", "gradle", "tf", "dockerfile",
-    "vue", "svelte", "html", "xml", "plist", "entitlements", "yml", "yaml", "toml", "json", "gradle", "tf", "dockerfile",
 ];
 
 pub fn is_code(path: &str) -> bool {
@@ -422,11 +421,17 @@ fn resolve_known_file(file: &str, preferred_files: &[String], known_files: &[Str
     if preferred_files.is_empty() && known_files.is_empty() {
         return Some(file.to_string());
     }
-    if let Some(exact) = preferred_files.iter().chain(known_files).find(|k| *k == file) {
-        return Some(exact.clone());
-    }
     let suffix = format!("/{file}");
-    preferred_files.iter().chain(known_files).find(|k| k.ends_with(&suffix)).cloned()
+    if let Some(found) = preferred_files.iter().find(|k| *k == file) {
+        return Some(found.clone());
+    }
+    if let Some(found) = preferred_files.iter().find(|k| k.ends_with(&suffix)) {
+        return Some(found.clone());
+    }
+    if let Some(found) = known_files.iter().find(|k| *k == file) {
+        return Some(found.clone());
+    }
+    known_files.iter().find(|k| k.ends_with(&suffix)).cloned()
 }
 
 /// A hunter's findings. A finding without a file, a line and evidence is dropped: it is a guess, and checking guesses
@@ -1038,13 +1043,12 @@ mod tests {
 
     #[test]
     fn a_reported_suffix_prefers_the_target_file_over_an_extra_folder() {
-        let known = vec!["/extra/config/app.yaml".to_string(), "config/app.yaml".to_string()];
-        let answer = r#"[{"title":"Secret","severity":"high","file":"app.yaml","line":1,"evidence":"password = 'x'"}]"#;
-        let found = parse_findings(answer, "m1", "secrets", &known);
-        assert_eq!(found[0].file, "/extra/config/app.yaml", "the unit's file listed first wins");
         let known = vec!["config/app.yaml".to_string(), "/extra/config/app.yaml".to_string()];
-        let found = parse_findings(answer, "m1", "secrets", &known);
-        assert_eq!(found[0].file, "config/app.yaml", "and target-relative wins when listed first");
+        let answer = r#"[{"title":"Secret","severity":"high","file":"app.yaml","line":1,"evidence":"password = 'x'"}]"#;
+        let found = parse_findings_in(answer, "m1", "secrets", &["/extra/config/app.yaml".to_string()], &known);
+        assert_eq!(found[0].file, "/extra/config/app.yaml", "the hunted unit's suffix match wins over a target file");
+        let found = parse_findings_in(answer, "m1", "secrets", &["config/app.yaml".to_string()], &known);
+        assert_eq!(found[0].file, "config/app.yaml", "and the unit's own target file wins");
         let answer = r#"[{"title":"Secret","severity":"high","file":"/extra/config/app.yaml","line":1,"evidence":"password = 'x'"}]"#;
         let found = parse_findings(answer, "m1", "secrets", &known);
         assert_eq!(found[0].file, "/extra/config/app.yaml", "an exact extra path is kept");

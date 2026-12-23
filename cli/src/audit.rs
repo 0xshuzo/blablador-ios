@@ -344,6 +344,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             eprintln!("\nStopping after the jobs that are running; Ctrl-C again quits at once.");
         });
     }
+    clear_extras_done(&state.dir());
     let extras_file = state.dir().join("extras");
     if !o.json {
         tell(&state, &format!("Extra folders or files? Add --include PATH, or paths in {} while it runs.", extras_file.display()));
@@ -958,6 +959,18 @@ fn startup_extra(o: &Options, cwd: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
+/// Removes old `# done` markers at the start of a run (paths stay), so a resumed audit asks again.
+fn clear_extras_done(dir: &Path) {
+    let file = dir.join("extras");
+    let Ok(text) = std::fs::read_to_string(&file) else { return };
+    let kept: Vec<&str> = text.lines().filter(|l| l.trim() != "# done").collect();
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let _ = std::fs::write(&file, out);
+}
+
 /// Whether the frontend finished asking for extra folders/files (wrote `# done` to the extras file).
 fn extras_done(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("extras")).ok().is_some_and(|t| t.lines().any(|l| l.trim() == "# done"))
@@ -1232,12 +1245,8 @@ impl engine::Exec for Audit<'_> {
         let live_file = working.join(format!("{name}.json"));
         let head = serde_json::json!({"key": job.key, "label": job.label, "model": model});
         let prompt = self.prompts.get(&job.key).map(String::as_str).unwrap_or_default();
-        let roots = {
-            let s = self.runner.state.lock().unwrap();
-            let mut roots = vec![self.target.clone()];
-            roots.extend(s.extra.iter().cloned());
-            roots
-        };
+        // Only explicitly included extra paths get the secret-read exception; the target keeps its default checks.
+        let roots = self.runner.state.lock().unwrap().extra.clone();
         let result = ask(model, prompt, &self.target, &roots, &log, None, &self.runner.cancel, stop, Some((live_file.clone(), head)));
         let _ = std::fs::remove_file(&live_file);
         if let Some(n) = self.running.lock().unwrap().get_mut(&job.key) {
@@ -1966,6 +1975,18 @@ mod tests {
         assert!(!names.iter().any(|n| n.ends_with("logo.png")), "a folder adds code/config files only: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("src/a.rs")), "the target is not added twice: {names:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An old `# done` marker is cleared at the start of a run while paths already written stay.
+    #[test]
+    fn old_done_markers_are_cleared_on_resume() {
+        let dir = std::env::temp_dir().join(format!("bla-audit-done-{}", util::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("extras"), "/one\n# done\n/two\n").unwrap();
+        clear_extras_done(&dir);
+        assert_eq!(std::fs::read_to_string(dir.join("extras")).unwrap(), "/one\n/two\n");
+        assert!(!extras_done(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Relative entries in `extras` resolve against the audited target, not the folder the resume happens to run in.
