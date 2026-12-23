@@ -300,7 +300,17 @@ struct BlabladorAPI {
         request.httpBody = try JSONSerialization.data(withJSONObject: ["model": model, "input": texts])
         let (data, response) = try await URLSession.shared.data(for: request)
         try Self.validate(response, body: String(data: data.prefix(500), encoding: .utf8) ?? "")
-        return try JSONDecoder().decode(Response.self, from: data).data.sorted { $0.index < $1.index }.map(\.embedding)
+        let items = try JSONDecoder().decode(Response.self, from: data).data
+        let expected = Set(0 ..< texts.count)
+        guard items.count == texts.count, Set(items.map(\.index)) == expected else {
+            throw BlabladorAPIError.http(status: 0, body: "The embedding service returned \(items.count) vectors for \(texts.count) passages.")
+        }
+        let vectors = items.sorted { $0.index < $1.index }.map(\.embedding)
+        let dimension = vectors.first?.count ?? 0
+        guard dimension > 0, vectors.allSatisfy({ $0.count == dimension }) else {
+            throw BlabladorAPIError.http(status: 0, body: "The embedding service returned vectors of different sizes.")
+        }
+        return vectors
     }
 
     /// Returns document indices, most relevant first.
@@ -315,7 +325,12 @@ struct BlabladorAPI {
         request.httpBody = try JSONSerialization.data(withJSONObject: ["model": Self.rerankModel, "query": query, "documents": documents])
         let (data, response) = try await URLSession.shared.data(for: request)
         try Self.validate(response, body: String(data: data.prefix(500), encoding: .utf8) ?? "")
-        return try JSONDecoder().decode(Response.self, from: data).results.sorted { $0.relevance_score > $1.relevance_score }.map(\.index)
+        // A remote reranker's indices are data: ignore any that does not name one of the documents we sent.
+        var seen = Set<Int>()
+        return try JSONDecoder().decode(Response.self, from: data).results
+            .filter { $0.index >= 0 && $0.index < documents.count && seen.insert($0.index).inserted }
+            .sorted { $0.relevance_score > $1.relevance_score }
+            .map(\.index)
     }
 
     /// Speaks `text` with Drama 3, either with a built-in voice or cloned from a reference recording.
