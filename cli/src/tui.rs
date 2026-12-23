@@ -444,6 +444,8 @@ struct Hits {
     top: usize,
     /// The PR# link on the status line, when there is an open pull request.
     pr: Option<Rect>,
+    /// The corner logo drawn over the transcript, where clicks must not reach a link underneath.
+    logo: Option<Rect>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1916,17 +1918,15 @@ fn bare_url_parts(word: &str) -> Option<(&str, &str, &str)> {
         }
     }
     let mut url_end = end;
+    // A URL wrapped in single quotes (shell output, prose) leaves the closing quote outside the link; trim the quote
+    // and any sentence punctuation inside or after it.
     while url_end > scheme {
         let last = tail[..url_end].chars().next_back().unwrap_or(' ');
-        if ".,;:?".contains(last) {
+        if ".,;:?".contains(last) || last == '\'' {
             url_end -= last.len_utf8();
         } else {
             break;
         }
-    }
-    // A URL wrapped in single quotes (shell output, prose) leaves the closing quote outside the link.
-    if url_end > scheme && tail[..url_end].ends_with('\'') {
-        url_end -= 1;
     }
     if url_end <= scheme {
         return None;
@@ -1996,14 +1996,19 @@ fn blinking(tick: usize) -> bool {
 
 /// Draws the logo in the top right corner over what is there, when the terminal is wide enough for it and for the
 /// text beside it. At the tick of a blink the eyes are shut.
-fn draw_logo(frame: &mut Frame, transcript: Rect, tick: usize) {
-    let logo = if blinking(tick) { &BLINKING_LOGO } else { &SMALL_LOGO };
+/// Where the corner logo is drawn over the transcript, if it fits.
+fn logo_rect(transcript: Rect) -> Option<Rect> {
     let w = SMALL_LOGO[0].chars().count() as u16;
     if transcript.width < w + 40 || transcript.height < SMALL_LOGO.len() as u16 {
-        return;
+        return None;
     }
-    let x = transcript.x + transcript.width.saturating_sub(w + 2);
-    draw_logo_cells(frame.buffer_mut(), x, transcript.y, logo);
+    Some(Rect { x: transcript.x + transcript.width.saturating_sub(w + 2), y: transcript.y, width: w, height: SMALL_LOGO.len() as u16 })
+}
+
+fn draw_logo(frame: &mut Frame, transcript: Rect, tick: usize) {
+    let logo = if blinking(tick) { &BLINKING_LOGO } else { &SMALL_LOGO };
+    let Some(rect) = logo_rect(transcript) else { return };
+    draw_logo_cells(frame.buffer_mut(), rect.x, rect.y, logo);
 }
 
 /// Writes the logo over the buffer. `Buffer::set_string` patches the style, so a highlighted or bold line underneath
@@ -2496,6 +2501,7 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         hits.top = top;
         // The small logo sits in the corner over the first rows, so it doesn't scroll away with the chat.
         draw_logo(frame, transcript, tick);
+        hits.logo = logo_rect(transcript);
 
         // What is running, or a short message.
         if status_h > 0 {
@@ -4113,15 +4119,13 @@ fn block_inner(r: Rect) -> Rect {
 /// Wraps a question by terminal display columns, using the same wrapping as transcript text (wide characters count
 /// as two columns).
 fn wrap_question(text: &str, width: usize) -> Vec<String> {
-    let mut w = Wrap::new(width.max(10), ("", Style::default()), ("", Style::default()));
-    for (i, line) in clean(text).split('\n').enumerate() {
-        if i > 0 {
-            w.newline();
-        }
+    let mut lines = Vec::new();
+    for line in clean(text).split('\n') {
+        let mut w = Wrap::new(width.max(10), ("", Style::default()), ("", Style::default()));
         w.text(line, Style::default());
+        lines.extend(w.finish().into_iter().map(|r| r.plain));
     }
-    let rows = w.finish();
-    if rows.is_empty() { vec![String::new()] } else { rows.into_iter().map(|r| r.plain).collect() }
+    if lines.is_empty() { vec![String::new()] } else { lines }
 }
 
 fn inside(r: Rect, x: u16, y: u16) -> bool {
@@ -4148,7 +4152,7 @@ fn bar_to(s: &mut State, y: u16) {
 /// The URL of a link in the transcript under a screen cell, if any.
 fn transcript_link(s: &State, x: u16, y: u16) -> Option<String> {
     let t = s.hits.transcript;
-    if !inside(t, x, y) || x < t.x + 1 {
+    if !inside(t, x, y) || x < t.x + 1 || s.hits.logo.is_some_and(|r| inside(r, x, y)) {
         return None;
     }
     let screen_row = y.saturating_sub(t.y) as usize;
@@ -4698,6 +4702,8 @@ mod tests {
         assert_eq!(transcript_link(&s, 1 + col as u16, 5).as_deref(), Some("https://example.org/page"));
         assert!(transcript_link(&s, col as u16, 5).is_none(), "the left margin is not the link");
         assert!(transcript_link(&s, 1 + col as u16, 6).is_none(), "another row has no link there");
+        s.hits.logo = Some(Rect { x: 0, y: 5, width: 80, height: 1 });
+        assert!(transcript_link(&s, 1 + col as u16, 5).is_none(), "a link under the logo is not clickable");
     }
 
     #[test]
@@ -4768,6 +4774,20 @@ mod tests {
     fn a_multiline_question_keeps_its_lines() {
         let lines = wrap_question("First line\nSecond line", 40);
         assert!(lines.len() >= 2 && lines[0].contains("First line") && lines[1].contains("Second line"), "{lines:?}");
+        let indented = wrap_question("  indented\n  next", 40);
+        assert!(indented[0].starts_with("  indented") && indented[1].starts_with("  next"), "indentation survives: {indented:?}");
+        assert_eq!(bare_url_parts("'https://example.com.'"), Some(("'", "https://example.com", ".'")));
+    }
+
+    #[test]
+    fn a_link_inside_an_image_description_keeps_its_own_url() {
+        let rows = markdown("![see [inner](https://inner.example/x) here](https://img.example/i.png)", 100, "● ", Style::default());
+        let row = rows.iter().find(|r| r.plain.contains("(https://inner.example/x)")).expect("the inner destination is shown");
+        let at = row.plain.find("https://inner.example/x").unwrap();
+        assert_eq!(row.link_at(row.plain[..at].width()), Some("https://inner.example/x"));
+        let label = rows.iter().find(|r| r.plain.contains("inner")).unwrap();
+        let at = label.plain.find("inner").unwrap();
+        assert_eq!(label.link_at(label.plain[..at].width()), Some("https://inner.example/x"));
     }
 
     #[test]

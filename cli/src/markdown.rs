@@ -92,6 +92,11 @@ impl Md {
             return;
         }
         let link = self.links.last().and_then(|(url, clickable)| clickable.then(|| url.clone()));
+        self.push_text(t, style, link);
+    }
+
+    /// Adds a text run with an explicit link (None: plain text even inside an enclosing link or image).
+    fn push_text(&mut self, t: &str, style: Style, link: Option<String>) {
         // pulldown-cmark splits plain text at potential emphasis delimiters (underscores, asterisks), so adjacent
         // chunks with the same style are joined again: a bare URL with `_` in it must reach the wrapper as one word.
         if let (Some((last, last_style)), Some(last_link)) = (self.runs.last_mut(), self.run_links.last()) {
@@ -401,7 +406,7 @@ impl Md {
                 let bare = url.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("mailto:");
                 // In a table the address would crowd out the content; the link's text is enough there.
                 if !url.is_empty() && !shown.ends_with(bare) && self.table.is_none() {
-                    self.text(&format!(" ({url})"), DIM);
+                    self.push_text(&format!(" ({url})"), DIM, None);
                 }
             }
             _ => {}
