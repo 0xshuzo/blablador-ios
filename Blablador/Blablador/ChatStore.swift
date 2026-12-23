@@ -176,6 +176,8 @@ enum ChatsCommand {
             }
             guard !messages.isEmpty else { return fail("The chat has no messages.") }
             let index = all.firstIndex { $0.cliSession == chat.cliSession } ?? chat.id.flatMap(UUID.init).flatMap { id in all.firstIndex { $0.id == id } }
+            // A chat with a workspace is an agent conversation: its history is the app's, not something a caller may rewrite.
+            if let index, all[index].workspace != nil { return fail("That chat works on a folder; it can't be changed from bla.") }
             var conversation = index.map { all[$0] } ?? Conversation(title: "", model: chat.model ?? "")
             // The messages it already had keep their ids and dates (and whatever the app added to them).
             conversation.messages = messages.enumerated().map { offset, message in

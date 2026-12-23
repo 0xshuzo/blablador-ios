@@ -2,6 +2,35 @@
 import Foundation
 import Security
 
+/// Who started the app with a command.
+enum CommandCaller {
+    /// Whether the program that started this one is signed by the same Apple developer team as the app. Checked by
+    /// its process id, which stays its own while it waits for this one; once it has gone, the parent is launchd.
+    static func isOurs() -> Bool {
+        let parent = getppid()
+        guard parent > 1, let team = team() else { return false }
+        var code: SecCode?
+        var requirement: SecRequirement?
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: parent] as CFDictionary, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString("anchor apple generic and certificate leaf[subject.OU] = \"\(team)\"" as CFString, [], &requirement) == errSecSuccess,
+              let requirement else { return false }
+        return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+    }
+
+    /// The app's own developer team; an app signed without one can't tell its programs from others.
+    private static func team() -> String? {
+        var me: SecCode?
+        var staticMe: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCopySelf([], &me) == errSecSuccess, let me,
+              SecCodeCopyStaticCode(me, [], &staticMe) == errSecSuccess, let staticMe,
+              SecCodeCopySigningInformation(staticMe, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
+              !team.isEmpty, team.allSatisfy({ $0.isLetter || $0.isNumber }) else { return nil }
+        return team
+    }
+}
+
 /// `bla`, Blablador on the command line. The app's own binary answers when started with `--cli`; the `bla`
 /// script installed from Settings runs it that way, so it uses the app's API key, endpoint, model and effort.
 enum BlaCommand {
@@ -25,7 +54,9 @@ enum BlaCommand {
     struct Options {
         var model = UserDefaults.standard.string(forKey: "selectedModel") ?? BlabladorAPI.defaultModel
         var effort: ReasoningEffort?
-        var system = CustomInstructions.text
+        // The stored custom instructions are decrypted with the app's key; a caller that is not one of the app's own
+        // programs (the shell script path, with the key in the environment) starts without them.
+        var system = CommandCaller.isOurs() ? CustomInstructions.text : ""
         var showThinking = false
         var listModels = false
         var words: [String] = []
@@ -212,7 +243,12 @@ enum BlaCommand {
     }
 
     static func install(executable: String = Bundle.main.executablePath ?? "/Applications/Blablador.app/Contents/MacOS/Blablador") throws -> URL {
-        let script = "#!/bin/sh\n# Blablador on the command line; installed by the Blablador app.\nexec '\(executable.replacingOccurrences(of: "'", with: "'\\''"))' --cli \"$@\"\n"
+        // The key is in the login keychain (shareKey), which the app's own data-protection keychain item is not: export
+        // it so --cli accepts the shell caller without opening the app's protected keychain.
+        let script = "#!/bin/sh\n# Blablador on the command line; installed by the Blablador app.\n" +
+            "key=$(security find-generic-password -s de.fz-juelich.blablador -a apiKey -w 2>/dev/null) || {\n" +
+            "  echo 'Blablador: no API key. Add one in Blablador\'s Settings.' >&2; exit 1;\n}\n" +
+            "BLABLADOR_API_KEY=\"$key\" exec '\(executable.replacingOccurrences(of: "'", with: "'\\''"))' --cli \"$@\"\n"
         let manager = FileManager.default
         let folder = installFolders.first { manager.isWritableFile(atPath: $0.path) } ?? installFolders.last!
         try manager.createDirectory(at: folder, withIntermediateDirectories: true)
