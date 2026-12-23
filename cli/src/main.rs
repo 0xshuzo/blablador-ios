@@ -116,6 +116,8 @@ struct Args {
     disabled: Vec<String>,
     json: bool,
     acp: bool,
+    /// The read-only child an audit runs; lets it read secret-named files it was asked to audit.
+    audit_child: bool,
     list_models: bool,
     telegram: bool,
     telegram_allow: Vec<i64>,
@@ -160,6 +162,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--no-tools" => a.no_tools = true,
             "--no-plugin" => a.disabled.push(value(&mut it, &arg)?),
             "--json" => a.json = true,
+            "--audit-child" => a.audit_child = true,
             "-l" | "--models" => a.list_models = true,
             "--telegram" => a.telegram = true,
             "--telegram-allow" => {
@@ -231,16 +234,6 @@ fn main() {
         }
     }
 
-    // `bla audit PATH` in a terminal is `/audit PATH` typed in a new chat: the audit runs as a job there, shown as it
-    // goes and stopped with the chat. The flags (`--json`, `--resume ID`, `--roster`, `--help`) are the machine
-    // interface the apps use: those, and a run with no terminal, go straight to the audit as before.
-    if argv.first().is_some_and(|a| a == "audit") {
-        let machine = argv[1..].iter().any(|a| matches!(a.as_str(), "--json" | "--resume" | "--roster" | "-h" | "--help"));
-        if !machine && std::io::IsTerminal::is_terminal(&std::io::stdout()) && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            *FIRST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("/{}", argv.join(" ")));
-            argv.clear();
-        }
-    }
     // `bla swarm TASK` is `/swarm TASK` typed in a new chat — the rule for every command that is also a chat command. The old
     // `bla swarm` window and its `list` are gone; asked of the model as the question "swarm", it meant nothing.
     if argv.first().is_some_and(|a| a == "swarm") {
@@ -425,6 +418,7 @@ fn main() {
         disabled: &disabled,
         // A hook could never tell a fresh start from a conversation picked up again: this was always "startup".
         source: if resumed.is_some() { "resume" } else { "startup" },
+        audit_child: args.audit_child,
     });
     let host = Host::new(plugins);
     let style = Style::stderr();

@@ -129,6 +129,8 @@ pub struct App {
     audit_answer: Option<(Uuid, Uuid, u64)>,
     /// Audit folder waiting for the user to choose extra folders/files while the audit runs.
     audit_extras_prompt: Option<PathBuf>,
+    /// Number of async pickers currently open for the audit extras window (buttons are disabled while > 0).
+    audit_extras_picking: Arc<std::sync::atomic::AtomicUsize>,
     /// "Delete all chats" is waiting for its confirmation.
     confirm_delete_all: bool,
     /// "Forget everything" is waiting for its confirmation.
@@ -236,6 +238,7 @@ impl App {
             editing: None,
             audit_answer: None,
             audit_extras_prompt: None,
+            audit_extras_picking: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             audit: Default::default(),
             proof: Default::default(),
             proof_question: None,
@@ -639,22 +642,23 @@ impl App {
     fn audit_extras_window(&mut self, ctx: &egui::Context) {
         let Some(dir) = self.audit_extras_prompt.clone() else { return };
         let (mut folders, mut files, mut done) = (false, false, false);
+        let picking = self.audit_extras_picking.load(std::sync::atomic::Ordering::Relaxed) > 0;
         egui::Window::new("Extra folders or files to audit")
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label("Add configuration or other files outside the project. The audit keeps running while you choose.");
                 ui.horizontal(|ui| {
-                    if ui.button("Folders…").clicked() {
+                    if ui.add_enabled(!picking, egui::Button::new("Folders…")).clicked() {
                         folders = true;
                     }
-                    if ui.button("Files…").clicked() {
+                    if ui.add_enabled(!picking, egui::Button::new("Files…")).clicked() {
                         files = true;
                     }
-                    if ui.button("Done").clicked() {
+                    if ui.add_enabled(!picking, egui::Button::new("Done")).clicked() {
                         done = true;
                     }
-                    if ui.button("Skip").clicked() {
+                    if ui.add_enabled(!picking, egui::Button::new("Skip")).clicked() {
                         done = true;
                     }
                 });
@@ -692,6 +696,8 @@ impl App {
     fn pick_audit_extras(&self, dir: &std::path::Path, folders: bool) {
         let dir = dir.to_path_buf();
         let events = self.events.clone();
+        let picking = self.audit_extras_picking.clone();
+        picking.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.runtime.spawn(async move {
             use std::io::Write;
             let dialog = rfd::AsyncFileDialog::new().set_title(if folders { "Extra folders to audit (optional)" } else { "Extra files to audit (optional)" });
@@ -715,6 +721,8 @@ impl App {
                     events.send(Event::Error(format!("Couldn't add extra folders or files to the audit: {e}")));
                 }
             }
+            // Release the buttons only after the paths were written, so Done cannot race ahead of the selection.
+            picking.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             events.context.request_repaint();
         });
     }

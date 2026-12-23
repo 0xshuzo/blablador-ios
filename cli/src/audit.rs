@@ -272,6 +272,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         source: "startup",
         mode: Mode::Careful,
         disabled: &only,
+        audit_child: false,
     });
     let host = Host::new(loaded);
     let provider = host.provider(&settings.provider).ok_or("No model provider: the openai plugin is off.")?;
@@ -436,7 +437,10 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         // instead of failing before the user can answer.
         let interactive = o.json || stdin_terminal;
         if files.is_empty() && interactive {
-            while files.is_empty() && !cancel.load(Ordering::Relaxed) && !extras_done(&dir) {
+            // Wait until the picker/prompt answers, the user skips (`# done`), the audit is cancelled, or a crashed
+            // consumer times out (120 s) instead of hanging a script forever.
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while files.is_empty() && !cancel.load(Ordering::Relaxed) && !extras_done(&dir) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(200));
                 refresh_extra(&state);
                 files = all_files(&state.lock().unwrap());
@@ -999,7 +1003,7 @@ fn extra_files(target: &Path, extra: &[PathBuf], existing: &[(String, u64)]) -> 
             continue;
         }
         if canon.is_dir() {
-            for (rel, size) in list_files(&canon) {
+            for (rel, size) in list_extra_dir(&canon) {
                 let full = canon.join(&rel);
                 if known.insert(file_key(target, &full.to_string_lossy())) {
                     out.push((display_path(&full), size));
@@ -1075,6 +1079,21 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
     s.save();
     tell(&s, &format!("Added {} file(s) from extra folders or files: {}", new_files.len(), util::clip(&names.join(", "), 300)));
     true
+}
+
+/// Files in an explicitly included folder, walked without gitignore filtering so a separate config repository keeps its
+/// `.env` and other ignored configuration files.
+fn list_extra_dir(root: &Path) -> Vec<(String, u64)> {
+    let mut names = Vec::new();
+    walk(root, root, &mut names, 0);
+    names
+        .into_iter()
+        .filter(|n| rules::is_code(n) && !n.split('/').any(|part| rules::SKIP_DIRS.contains(&part)))
+        .filter_map(|n| {
+            let meta = std::fs::symlink_metadata(root.join(&n)).ok()?;
+            (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FILE).then(|| (n, meta.len()))
+        })
+        .collect()
 }
 
 /// Phase 0: whatever scanners are installed, each as leads by file.
@@ -1371,20 +1390,15 @@ impl Runner {
             ),
         );
         let ran = !jobs.is_empty();
+        let all_known: Vec<String> = s.units.iter().flat_map(|u| u.files.iter().cloned()).collect();
+        let unit_files: Vec<Vec<String>> = s.units.iter().map(|u| u.files.clone()).collect();
         self.run(jobs, |job, done| {
             let mut s = self.state.lock().unwrap();
             if let Some((model, answer)) = done {
                 let lens = job.key.split('-').nth(2).unwrap_or_default();
                 let ui = job.key.split('-').nth(1).and_then(|n| n.parse::<usize>().ok());
-                let mut known: Vec<String> = ui.and_then(|i| s.units.get(i)).map(|u| u.files.clone()).unwrap_or_default();
-                for u in &s.units {
-                    for f in &u.files {
-                        if !known.contains(f) {
-                            known.push(f.clone());
-                        }
-                    }
-                }
-                let found = rules::parse_findings(&answer, &model, lens, &known);
+                let preferred: &[String] = ui.and_then(|i| unit_files.get(i)).map(Vec::as_slice).unwrap_or(&[]);
+                let found = rules::parse_findings_in(&answer, &model, lens, preferred, &all_known);
                 let before: Vec<String> = s.findings.iter().map(|f| format!("{}:{}", f.id, f.finders.len())).collect();
                 let mut all = std::mem::take(&mut s.findings);
                 all.extend(found);
@@ -1646,7 +1660,7 @@ fn ask(
 ) -> Result<(String, u64, u64), String> {
     let me = util::own_exe().ok_or("Can't find bla's own program (moved or deleted by an upgrade?).")?;
     let mut cmd = Command::new(me);
-    cmd.args(["--json", "--quiet", "--mode", "careful", "-m", model]);
+    cmd.args(["--json", "--quiet", "--mode", "careful", "--audit-child", "-m", model]);
     for p in CHILD_OFF {
         cmd.args(["--no-plugin", p]);
     }
@@ -1912,6 +1926,9 @@ mod tests {
         std::fs::write(config.join("app.ini"), "[demo]\n").unwrap();
         std::fs::write(config.join(".env"), "A=1\n").unwrap();
         std::fs::write(config.join("logo.png"), "not code").unwrap();
+        // A separate config repository ignores its own .env/ini; an explicitly included folder still audits them.
+        std::fs::write(config.join(".gitignore"), ".env\n*.ini\n").unwrap();
+        let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&config).status();
         let dotenv = root.join(".env.example");
         std::fs::write(&dotenv, "A=1\n").unwrap();
         let target = target.canonicalize().unwrap();
@@ -1919,6 +1936,8 @@ mod tests {
         let dotenv = dotenv.canonicalize().unwrap();
         let existing = list_files(&target);
         let extra = extra_files(&target, &[config.clone(), dotenv.clone(), target.clone()], &existing);
+        assert!(extra.iter().any(|(f, _)| f.ends_with("/.env")), "gitignored extra config is still included: {extra:?}");
+        assert!(extra.iter().any(|(f, _)| f.ends_with("/app.ini")), "gitignored ini config is still included: {extra:?}");
         let names: Vec<&str> = extra.iter().map(|(f, _)| f.as_str()).collect();
         let want_config = config.join("app.yaml").to_string_lossy().replace('\\', "/");
         let want_dotenv = dotenv.to_string_lossy().replace('\\', "/");

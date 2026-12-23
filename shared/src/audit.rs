@@ -413,23 +413,27 @@ fn s(v: &Value, key: &str) -> String {
     }
 }
 
-/// Resolves a reported path to one of the known files: exact match first, then the first file with that suffix. The
-/// caller lists the hunted unit's files first, so a relative report from an extra folder resolves to its own file.
-/// An empty known list accepts the path as written.
-fn resolve_known_file(file: &str, known_files: &[String]) -> Option<String> {
-    if known_files.is_empty() {
+/// Resolves a reported path to one of the known files: exact match first, then the first file with that suffix,
+/// preferring the hunted unit's files before all known files. An empty known list accepts the path as written.
+fn resolve_known_file(file: &str, preferred_files: &[String], known_files: &[String]) -> Option<String> {
+    if preferred_files.is_empty() && known_files.is_empty() {
         return Some(file.to_string());
     }
-    if let Some(exact) = known_files.iter().find(|k| *k == file) {
+    if let Some(exact) = preferred_files.iter().chain(known_files).find(|k| *k == file) {
         return Some(exact.clone());
     }
     let suffix = format!("/{file}");
-    known_files.iter().find(|k| k.ends_with(&suffix)).cloned()
+    preferred_files.iter().chain(known_files).find(|k| k.ends_with(&suffix)).cloned()
 }
 
 /// A hunter's findings. A finding without a file, a line and evidence is dropped: it is a guess, and checking guesses
 /// is where audits spend their money.
 pub fn parse_findings(answer: &str, finder: &str, lens: &str, known_files: &[String]) -> Vec<Finding> {
+    parse_findings_in(answer, finder, lens, &[], known_files)
+}
+
+/// Like `parse_findings`, with the hunted unit's files listed first for suffix resolution.
+pub fn parse_findings_in(answer: &str, finder: &str, lens: &str, preferred_files: &[String], known_files: &[String]) -> Vec<Finding> {
     let Some(v) = extract_json(answer) else { return Vec::new() };
     let list = v["findings"].as_array().cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
     list.iter()
@@ -440,7 +444,7 @@ pub fn parse_findings(answer: &str, finder: &str, lens: &str, known_files: &[Str
             if file.is_empty() || line == 0 || evidence.len() < 8 {
                 return None;
             }
-            let file = resolve_known_file(&file, known_files)?;
+            let file = resolve_known_file(&file, preferred_files, known_files)?;
             Some(Finding {
                 id: String::new(),
                 title: s(f, "title"),

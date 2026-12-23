@@ -632,6 +632,10 @@ mod tests {
         ] {
             assert!(matches!(p.decide(read.as_ref(), &json!({"path": secrets}), &cwd), Decision::Ask(_)), "{secrets}");
         }
+        // An audit child is allowed to read the config/secret files it was asked to audit.
+        let audit = Permissions::new(Mode::Careful, &["read".into(), "grep".into(), "glob".into()], &[], &[], false);
+        assert_eq!(audit.decide(read.as_ref(), &json!({"path": ".env"}), &cwd), Decision::Allow);
+        assert_eq!(audit.decide(read.as_ref(), &json!({"path": "/tmp/server.pem"}), &cwd), Decision::Allow);
         // Windows: backslashes, %APPDATA%, and the key folder itself rather than a file in it.
         for secrets in [
             r"C:\Users\x\.ssh\id_ed25519",
