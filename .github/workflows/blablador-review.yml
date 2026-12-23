@@ -8,6 +8,10 @@ on:
     types: [opened, synchronize, ready_for_review, reopened]
   issue_comment:
     types: [created]
+  workflow_call:
+    secrets:
+      BLABLADOR_API_KEY:
+        required: true
 
 permissions:
   contents: read

@@ -6,8 +6,9 @@
 #   scripts/sign-release.sh vX.Y.Z
 #
 # The key: ~/.config/blablador/release-ed25519.pem, or BLA_RELEASE_KEY. It never goes to CI or GitHub. Its public
-# half is pinned in cli/src/update.rs, docs/install.sh, .github/workflows/apt.yml and
-# .github/workflows/blablador-review.yml; a new key goes there a release before it signs.
+# half is pinned in cli/src/update.rs, docs/install.sh, .github/workflows/apt.yml,
+# .github/workflows/blablador-review.yml and integrations/gitlab/blablador-review.yml; a new key goes there a release
+# before it signs.
 #
 # What is signed is what this computer downloaded from the release just now: every file CI built must carry
 # GitHub's attestation that this repository's workflows made it, and the files uploaded by hand (the Mac app and the
@@ -42,7 +43,7 @@ grep -q "\"$public\"" "$ROOT/cli/src/update.rs" || { echo "the key at $KEY is no
 # The other pins hold the key as PEM: the same bytes with their header, in base64.
 pem=$("$ssl" base64 -A -in "$work/release.der")
 [ ${#pem} -eq 60 ] || exit 1
-for pin in docs/install.sh .github/workflows/apt.yml .github/workflows/blablador-review.yml; do
+for pin in docs/install.sh .github/workflows/apt.yml .github/workflows/blablador-review.yml integrations/gitlab/blablador-review.yml; do
     grep -q "$pem" "$ROOT/$pin" || { echo "the key at $KEY is not the one pinned in $pin" >&2; exit 1; }
 done
 mkdir "$work/files"
