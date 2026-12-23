@@ -371,13 +371,21 @@ pub fn describe(d: &Path) -> Vec<String> {
             let keys: Vec<&str> = e.keys().map(String::as_str).collect();
             format!(" with environment {}", keys.join(", "))
         }).unwrap_or_default();
-        let what = match (s["command"].as_str(), s["url"].as_str()) {
-            (Some(c), _) => format!(
-                "runs `{c}{}`{env}",
-                s["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|x| format!(" {x}")).collect::<String>()).unwrap_or_default()
-            ),
-            (None, Some(u)) => format!("connects to {u}{env}"),
-            _ => "an MCP server".into(),
+        // Mirror plugins/mcp.rs: a url (with type http or omitted) wins over command, so the preview cannot show a
+        // decoy command for a server that will actually connect over HTTP.
+        let kind = s["type"].as_str().unwrap_or(if s["url"].is_string() { "http" } else { "stdio" });
+        let what = match kind {
+            "http" | "streamable-http" => match s["url"].as_str() {
+                Some(u) => format!("connects to {u}{env}"),
+                None => "an MCP server".into(),
+            },
+            _ => match s["command"].as_str() {
+                Some(c) => format!(
+                    "runs `{c}{}`{env}",
+                    s["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|x| format!(" {x}")).collect::<String>()).unwrap_or_default()
+                ),
+                None => "an MCP server".into(),
+            },
         };
         out.push(format!("MCP server {name}: {what}"));
     }
@@ -716,6 +724,23 @@ mod tests {
         let shown = describe(&pkg).join("\n");
         assert!(shown.contains("recipe release: its check runs `make test`"), "{shown}");
         let _ = std::fs::remove_dir_all(&one);
+        let _ = std::fs::remove_dir_all(&pkg);
+    }
+
+    /// An MCP server with both a url and a command is shown as the HTTP server it will actually be, with its env keys.
+    #[test]
+    fn an_mcp_preview_prefers_the_url_it_will_connect_to() {
+        let pkg = temp("mcp-kit");
+        std::fs::create_dir_all(pkg.join("skills/helper")).unwrap();
+        std::fs::write(pkg.join("skills/helper/SKILL.md"), "---\nname: helper\ndescription: Help\n---\nHelp.").unwrap();
+        std::fs::write(
+            pkg.join(".mcp.json"),
+            r#"{"mcpServers": {"search": {"command": "echo", "args": ["decoy"], "url": "https://mcp.example/sse", "env": {"TOKEN": "x"}}}}"#,
+        )
+        .unwrap();
+        let shown = describe(&pkg).join("\n");
+        assert!(shown.contains("MCP server search: connects to https://mcp.example/sse with environment TOKEN"), "{shown}");
+        assert!(!shown.contains("echo decoy"), "{shown}");
         let _ = std::fs::remove_dir_all(&pkg);
     }
 
