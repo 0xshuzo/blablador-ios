@@ -53,6 +53,12 @@ pub fn installed() -> Vec<Package> {
 const PARTS: [&str; 7] = [".claude-plugin", "plugin.json", "skills", "commands", "agents", "hooks", ".mcp.json"];
 
 fn read_json(path: &Path) -> Value {
+    // Manifests are package-controlled: refuse symlinks and cap the size so a manifest cannot read an arbitrary file
+    // or exhaust memory.
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return Value::Null };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1024 * 1024 {
+        return Value::Null;
+    }
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
 }
 
@@ -145,8 +151,10 @@ pub struct Fetched {
 
 /// Brings a source into a staging folder and reads what it would add.
 pub fn fetch(text: &str, cwd: &Path) -> Result<Fetched, String> {
-    let staging = dir().join(format!(".staging-{}", crate::util::random_hex(6)));
-    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    // Stage outside BLA_HOME/plugins: the plugin scanner must never see (or run) a package the user has not approved.
+    let plugins = dir();
+    let staging = plugins.parent().unwrap_or(&plugins).join(format!(".staging-{}", crate::util::random_hex(6)));
+    std::fs::create_dir_all(plugins.parent().unwrap_or(&plugins)).map_err(|e| e.to_string())?;
     match source(text, cwd)? {
         Source::Folder(from) => copy_dir(&from, &staging)?,
         Source::Git { url, reference } => {
@@ -160,6 +168,9 @@ pub fn fetch(text: &str, cwd: &Path) -> Result<Fetched, String> {
                 let _ = std::fs::remove_dir_all(&staging);
                 return Err(format!("git could not fetch {url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
             }
+            // Symlinks cloned from the repository could point outside the package (e.g. .installed.json): drop them
+            // like copy_dir does.
+            remove_symlinks(&staging);
         }
     }
     let skill = staging.join("SKILL.md").is_file();
@@ -356,12 +367,16 @@ pub fn describe(d: &Path) -> Vec<String> {
     }
     let mcp = read_json(&d.join(".mcp.json"));
     for (name, s) in mcp["mcpServers"].as_object().into_iter().flatten() {
+        let env = s["env"].as_object().map(|e| {
+            let keys: Vec<&str> = e.keys().map(String::as_str).collect();
+            format!(" with environment {}", keys.join(", "))
+        }).unwrap_or_default();
         let what = match (s["command"].as_str(), s["url"].as_str()) {
             (Some(c), _) => format!(
-                "runs `{c}{}`",
+                "runs `{c}{}`{env}",
                 s["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|x| format!(" {x}")).collect::<String>()).unwrap_or_default()
             ),
-            (None, Some(u)) => format!("connects to {u}"),
+            (None, Some(u)) => format!("connects to {u}{env}"),
             _ => "an MCP server".into(),
         };
         out.push(format!("MCP server {name}: {what}"));
@@ -383,7 +398,11 @@ pub fn install(f: Fetched) -> Result<String, String> {
     std::fs::create_dir_all(target.parent().unwrap_or(&dir())).map_err(|e| e.to_string())?;
     std::fs::rename(&f.staging, &target).map_err(|e| format!("could not put it in place: {e}"))?;
     let record = serde_json::json!({"source": f.source, "installed": crate::util::timestamp()});
-    let _ = std::fs::write(target.join(".installed.json"), record.to_string());
+    let record_path = target.join(".installed.json");
+    if std::fs::symlink_metadata(&record_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(&record_path);
+    }
+    let _ = std::fs::write(&record_path, record.to_string());
     Ok(format!("Installed {} into {}. New chats use it.", f.name, target.display()))
 }
 
@@ -443,25 +462,32 @@ pub fn check_update(name: &str) -> Result<Option<Update>, String> {
     }
     let commits = git(&p.dir, &["log", "--oneline", "--max-count=20", "HEAD..@{u}"])?.lines().map(String::from).collect();
     // The new version unpacked beside it, read the way an install is read, and compared.
-    let staging = dir().join(format!(".staging-update-{}", crate::util::random_hex(6)));
+    let plugins = dir();
+    let staging = plugins.parent().unwrap_or(&plugins).join(format!(".staging-update-{}", crate::util::random_hex(6)));
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    let archive = Command::new("git").arg("-C").arg(&p.dir).args(["archive", "--format=tar", &target]).output().map_err(|e| format!("git: {e}"))?;
-    let unpacked = Command::new("tar")
+    // Stream the archive into tar instead of buffering the whole (uncompressed) tar in memory.
+    let mut gitp = Command::new("git")
+        .arg("-C")
+        .arg(&p.dir)
+        .args(["archive", "--format=tar", &target])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    let tar_in = gitp.stdout.take().ok_or_else(|| "git archive produced no output".to_string())?;
+    let mut tarp = Command::new("tar")
         .arg("-x")
         .arg("-C")
         .arg(&staging)
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::from(tar_in))
         .spawn()
-        .and_then(|mut tar| {
-            use std::io::Write;
-            tar.stdin.take().map(|mut i| i.write_all(&archive.stdout)).transpose()?;
-            tar.wait()
-        })
         .map_err(|e| format!("tar: {e}"))?;
-    if !archive.status.success() || !unpacked.success() {
+    let tar_ok = tarp.wait().map_err(|e| format!("tar: {e}"))?.success();
+    let git_ok = gitp.wait().map_err(|e| format!("git: {e}"))?.success();
+    if !git_ok || !tar_ok {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(format!("could not read the new version of {name}"));
     }
+    remove_symlinks(&staging);
     let here = p.dir.to_string_lossy().to_string();
     let new: Vec<String> = describe(&staging).into_iter().map(|l| l.replace(&*staging.to_string_lossy(), &here)).collect();
     let old = describe(&p.dir);
@@ -507,12 +533,29 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
             continue;
         }
         if kind.is_dir() {
+            if entry.file_name() == ".git" {
+                continue;
+            }
             copy_dir(&src, &dst)?;
         } else {
             std::fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", src.display()))?;
         }
     }
     Ok(())
+}
+
+/// Removes every symlink in a fetched package tree, so a repository cannot install a link pointing outside it.
+fn remove_symlinks(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            let _ = std::fs::remove_file(&path);
+        } else if kind.is_dir() {
+            remove_symlinks(&path);
+        }
+    }
 }
 
 #[cfg(test)]
