@@ -119,6 +119,7 @@ fn setup(address: &str) -> (PathBuf, PathBuf) {
 fn root_plan(work: &Path, inner_goal: &str) -> Value {
     json!({
         "task": "Fix the parser. Check with `make lint`.",
+        "approvals": ["Fix the parser. Check with `make lint`."],
         "units": [{"id": "sub", "goal": "Review the parser.", "recipe": "inner", "check": "none", "fixed": true, "kind": "worker", "status": "pending"}],
         "model": "fake-model",
         "cwd": work,
