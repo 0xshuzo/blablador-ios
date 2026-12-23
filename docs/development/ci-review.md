@@ -1,12 +1,12 @@
 # Blablador code review in your repository
 
-Blablador can review pull requests (GitHub) and merge requests (GitLab) with `bla`. No Claude or Anthropic service is used: the reviewer is Blablador's own model through `bla`, running with read-only tools. The repository ships the GitHub workflow and a GitLab CI template; other repositories can call or include them.
+Blablador can review pull requests (GitHub) and merge requests (GitLab) with `bla`. No Claude or Anthropic service is used: the reviewer is Blablador's own model through `bla`, running with read-only tools. The reusable workflow and GitLab CI template live in [HelmholtzAI-FZJ/blablador-review](https://github.com/HelmholtzAI-FZJ/blablador-review); this repository's own pull requests use the copy in [.github/workflows/blablador-review.yml](../../.github/workflows/blablador-review.yml).
 
 You need a Blablador API key (`BLABLADOR_API_KEY`). See [API access](https://surak.github.io/blablador-ios/model-shims.html) or ask for a key at the JSC token service.
 
 ## GitHub
 
-The reusable workflow is [.github/workflows/blablador-review.yml](../../.github/workflows/blablador-review.yml). Add a workflow to the repository to be reviewed:
+The reusable workflow is [HelmholtzAI-FZJ/blablador-review](https://github.com/HelmholtzAI-FZJ/blablador-review/blob/main/.github/workflows/blablador-review.yml). Add a workflow to the repository to be reviewed:
 
 ```yaml
 name: Blablador Code Review
@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   review:
-    uses: surak/blablador-ios/.github/workflows/blablador-review.yml@main
+    uses: HelmholtzAI-FZJ/blablador-review/.github/workflows/blablador-review.yml@main
     secrets:
       BLABLADOR_API_KEY: ${{ secrets.BLABLADOR_API_KEY }}
 ```
@@ -35,11 +35,11 @@ Pin the `uses:` reference to a commit or release tag in your repository instead 
 
 ## GitLab
 
-Include [integrations/gitlab/blablador-review.yml](../../integrations/gitlab/blablador-review.yml) in `.gitlab-ci.yml`:
+Include the [GitLab template](https://github.com/HelmholtzAI-FZJ/blablador-review/blob/main/gitlab/blablador-review.yml) in `.gitlab-ci.yml`:
 
 ```yaml
 include:
-  - remote: https://raw.githubusercontent.com/surak/blablador-ios/main/integrations/gitlab/blablador-review.yml
+  - remote: https://raw.githubusercontent.com/HelmholtzAI-FZJ/blablador-review/main/gitlab/blablador-review.yml
 ```
 
 Add two masked CI/CD variables (protected off so merge-request pipelines receive them):
