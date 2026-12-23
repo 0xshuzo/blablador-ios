@@ -39,6 +39,8 @@ struct Md {
     links: Vec<(String, bool)>,
     /// One per open link/image: whether it pushed onto `links` (a table link or an image inside a link does not).
     link_owned: Vec<bool>,
+    /// One per open link/image: destination shown after the label (empty in tables).
+    link_display: Vec<String>,
     lists: Vec<Option<u64>>,
     heading: Option<HeadingLevel>,
     code: Option<(String, String)>,
@@ -57,6 +59,7 @@ pub(super) fn markdown(text: &str, width: usize, first: &str, first_style: Style
         styles: vec![Style::default()],
         links: Vec::new(),
         link_owned: Vec::new(),
+        link_display: Vec::new(),
         lists: Vec::new(),
         heading: None,
         code: None,
@@ -317,10 +320,12 @@ impl Md {
                     // Table cells carry no clickable ranges, so don't make their labels look clickable.
                     self.push_style(|s| s);
                     self.link_owned.push(false);
+                    self.link_display.push(String::new());
                 } else {
                     let clickable = super::is_web_url(&dest_url);
                     self.links.push((dest_url.to_string(), clickable));
                     self.link_owned.push(true);
+                    self.link_display.push(dest_url.to_string());
                     if clickable {
                         self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
                     } else {
@@ -338,15 +343,21 @@ impl Md {
                 }
             }
             Tag::Image { dest_url, .. } => {
-                if self.table.is_some() || self.links.last().is_some() {
-                    // In a table there are no link ranges; inside a link the alt text belongs to the enclosing link,
-                    // so it opens the page rather than the image's own address.
+                if self.table.is_some() {
                     self.push_style(|s| s);
                     self.link_owned.push(false);
+                    self.link_display.push(String::new());
+                } else if self.links.last().is_some() {
+                    // Inside a link the alt text belongs to the enclosing link, so it opens the page rather than the
+                    // image's own address; the image address is still shown as text.
+                    self.push_style(|s| s);
+                    self.link_owned.push(false);
+                    self.link_display.push(dest_url.to_string());
                 } else {
                     let clickable = super::is_web_url(&dest_url);
                     self.links.push((dest_url.to_string(), clickable));
                     self.link_owned.push(true);
+                    self.link_display.push(dest_url.to_string());
                     if clickable {
                         self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
                     } else {
@@ -407,7 +418,10 @@ impl Md {
             TagEnd::Link | TagEnd::Image => {
                 self.styles.pop();
                 let owned = self.link_owned.pop().unwrap_or(false);
-                let url = if owned { self.links.pop().map(|(url, _)| url).unwrap_or_default() } else { String::new() };
+                if owned {
+                    self.links.pop();
+                }
+                let url = self.link_display.pop().unwrap_or_default();
                 let shown: String = match self.table.as_ref() {
                     Some(t) => t.rows.last().and_then(|r| r.last()).map(|c| c.iter().map(|(t, _)| t.as_str()).collect()).unwrap_or_default(),
                     None => self.runs.iter().map(|(t, _)| t.as_str()).collect(),

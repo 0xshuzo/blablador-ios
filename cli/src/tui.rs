@@ -1625,6 +1625,8 @@ impl Ui for Screen {
         self.with(|s| {
             s.choice = Some(Choice { text: question.to_string(), options, answer: send });
             s.choice_scroll = 0;
+            s.choice_visible = 0;
+            s.choice_max_scroll = 0;
             s.selected_button = 0;
             s.top = None;
         });
@@ -1838,14 +1840,18 @@ impl Wrap {
             self.newline();
             self.draw_segments(segments, style);
         } else {
-            for (part, link) in segments {
+            let suffix_width = segments.last().map(|(s, _)| s.width()).unwrap_or(0);
+            for (index, (part, link)) in segments.iter().enumerate() {
                 if part.is_empty() {
                     continue;
                 }
+                let reserve = if index + 1 == segments.len() { 0 } else { suffix_width };
                 self.current_link = link.map(str::to_string);
                 for c in part.chars() {
                     let cw = c.width().unwrap_or(0);
-                    if self.col + cw > self.width {
+                    if self.col + cw + reserve > self.width && self.col > self.indent {
+                        self.newline();
+                    } else if self.col + cw > self.width {
                         self.newline();
                     }
                     let mut b = [0; 4];
@@ -3509,6 +3515,8 @@ fn answer(s: &mut State, a: Approval) {
 /// Answers an open question, by the index of an option or not at all.
 fn chose(s: &mut State, which: Option<usize>) {
     s.choice_scroll = 0;
+    s.choice_visible = 0;
+    s.choice_max_scroll = 0;
     if let Some(c) = s.choice.take() {
         let picked = which.and_then(|i| c.options.get(i).cloned());
         let said = picked.clone().unwrap_or_else(|| "left to the model".to_string());
@@ -3556,9 +3564,11 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 }
             }
             KeyCode::PageUp if s.choice_max_scroll > 0 => {
-                s.choice_scroll = s.choice_scroll.saturating_sub(s.choice_visible.max(1))
+                s.choice_scroll = s.choice_scroll.min(s.choice_max_scroll).saturating_sub(s.choice_visible.max(1))
             }
-            KeyCode::PageDown if s.choice_max_scroll > 0 => s.choice_scroll += s.choice_visible.max(1),
+            KeyCode::PageDown if s.choice_max_scroll > 0 => {
+                s.choice_scroll = (s.choice_scroll.min(s.choice_max_scroll) + s.choice_visible.max(1)).min(s.choice_max_scroll)
+            }
             KeyCode::PageUp => scroll(s, -(s.hits.transcript.height as isize - 2)),
             KeyCode::PageDown => scroll(s, s.hits.transcript.height as isize - 2),
             KeyCode::Enter => {
@@ -4726,10 +4736,13 @@ mod tests {
         // The earliest scheme wins, and a closing single quote is not part of the URL.
         assert_eq!(bare_url_parts("http://example.com/?next=https://other"), Some(("", "http://example.com/?next=https://other", "")));
         assert_eq!(bare_url_parts("'https://example.com'"), Some(("'", "https://example.com", "'")));
-        // An image nested in a non-web link is not made clickable on its own.
+        // An image nested in a non-web link keeps the alt text unclickable while both destinations stay visible.
         let nested = render(&Item::new(Kind::Answer, "[![alt](https://img.example/i.png)](file:///x)"), 80, 0);
-        assert!(nested.iter().all(|r| r.links.is_empty()));
+        let alt = nested.iter().find(|r| r.plain.contains("alt")).unwrap();
+        let at = alt.plain.find("alt").unwrap();
+        assert!(alt.link_at(alt.plain[..at].width()).is_none(), "the alt text opens neither URL");
         assert!(nested.iter().any(|r| r.plain.contains("(file:///x)")), "the enclosing destination is shown");
+        assert!(nested.iter().any(|r| r.plain.contains("(https://img.example/i.png)")), "the image destination is shown");
     }
 
     #[test]
@@ -4800,6 +4813,9 @@ mod tests {
         let (lines, _rx) = channel();
         let cancel = AtomicBool::new(false);
         key(&mut s, KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), &lines, &cancel);
+        key(&mut s, KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), &lines, &cancel);
+        assert!(s.choice_scroll <= s.choice_max_scroll, "PageDown is clamped in the key handler");
+        key(&mut s, KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), &lines, &cancel);
         assert_eq!(s.choice_scroll, at_end.saturating_sub(s.choice_visible), "PageUp moves a page back from the end");
     }
 
@@ -4867,6 +4883,14 @@ mod tests {
                 assert_eq!(link.url, url);
             }
         }
+        let exact = render(&Item::new(Kind::Answer, "(https://example.org)"), 20, 0);
+        let lines: Vec<&str> = exact.iter().map(|r| r.plain.trim()).filter(|l| !l.is_empty()).collect();
+        assert!(lines.iter().all(|l| *l != ")"), "a suffix never strands on its own row: {lines:?}");
+        for row in exact.iter().filter(|r| !r.links.is_empty()) {
+            for link in &row.links {
+                assert_eq!(link.url, "https://example.org");
+            }
+        }
     }
 
     #[test]
@@ -4875,7 +4899,7 @@ mod tests {
         let label = rows.iter().find(|r| r.plain.contains("alt")).expect("alt text is rendered");
         let at = label.plain.find("alt").unwrap();
         assert_eq!(label.link_at(label.plain[..at].width()), Some("https://page.example/p"));
-        assert!(rows.iter().flat_map(|r| &r.links).all(|l| l.url == "https://page.example/p"), "the image address is not a click target");
+        assert!(rows.iter().any(|r| r.plain.contains("(https://img.example/i.png)")), "the image destination is still shown");
         let alone = markdown("![alt](https://img.example/i.png)", 80, "● ", Style::default());
         let label = alone.iter().find(|r| r.plain.contains("alt")).unwrap();
         let at = label.plain.find("alt").unwrap();
