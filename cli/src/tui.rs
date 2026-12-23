@@ -4150,9 +4150,13 @@ fn bar_to(s: &mut State, y: u16) {
 }
 
 /// The URL of a link in the transcript under a screen cell, if any.
-fn transcript_link(s: &State, x: u16, y: u16) -> Option<String> {
+fn transcript_link(s: &mut State, x: u16, y: u16) -> Option<String> {
     let t = s.hits.transcript;
     if !inside(t, x, y) || x < t.x + 1 || s.hits.logo.is_some_and(|r| inside(r, x, y)) {
+        return None;
+    }
+    // A completion popup covers the bottom transcript rows; a click there belongs to the popup, not a hidden link.
+    if !s.completion_choices().is_empty() || !s.suggestions().is_empty() {
         return None;
     }
     let screen_row = y.saturating_sub(t.y) as usize;
@@ -4699,11 +4703,15 @@ mod tests {
         s.hits.transcript = Rect { x: 0, y: 5, width: 80, height: 10 };
         s.hits.visible.push((0, index));
         // Drawn at transcript.x + 1, so column 0 of the row is screen column 1.
-        assert_eq!(transcript_link(&s, 1 + col as u16, 5).as_deref(), Some("https://example.org/page"));
-        assert!(transcript_link(&s, col as u16, 5).is_none(), "the left margin is not the link");
-        assert!(transcript_link(&s, 1 + col as u16, 6).is_none(), "another row has no link there");
+        assert_eq!(transcript_link(&mut s, 1 + col as u16, 5).as_deref(), Some("https://example.org/page"));
+        assert!(transcript_link(&mut s, col as u16, 5).is_none(), "the left margin is not the link");
+        assert!(transcript_link(&mut s, 1 + col as u16, 6).is_none(), "another row has no link there");
         s.hits.logo = Some(Rect { x: 0, y: 5, width: 80, height: 1 });
-        assert!(transcript_link(&s, 1 + col as u16, 5).is_none(), "a link under the logo is not clickable");
+        assert!(transcript_link(&mut s, 1 + col as u16, 5).is_none(), "a link under the logo is not clickable");
+        s.hits.logo = None;
+        s.commands = vec![("status".into(), "show status".into())];
+        s.input = "/".chars().collect();
+        assert!(transcript_link(&mut s, 1 + col as u16, 5).is_none(), "a completion popup suppresses transcript link clicks");
     }
 
     #[test]
@@ -4788,6 +4796,16 @@ mod tests {
         let label = rows.iter().find(|r| r.plain.contains("inner")).unwrap();
         let at = label.plain.find("inner").unwrap();
         assert_eq!(label.link_at(label.plain[..at].width()), Some("https://inner.example/x"));
+    }
+
+    #[test]
+    fn a_non_web_link_inside_a_link_does_not_look_clickable() {
+        let rows = markdown("![see [inner](file:///x) here](https://img.example/i.png)", 100, "● ", Style::default());
+        let row = rows.iter().find(|r| r.plain.contains("inner")).expect("the inner label is rendered");
+        let span = row.line.spans.iter().find(|s| s.content.contains("inner")).expect("the label span");
+        assert_ne!(span.style.fg, Some(LINK));
+        assert!(!span.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(row.link_at(row.plain.find("inner").map(|at| row.plain[..at].width()).unwrap()).is_none());
     }
 
     #[test]

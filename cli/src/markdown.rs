@@ -324,7 +324,13 @@ impl Md {
                     if clickable {
                         self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
                     } else {
-                        self.push_style(|s| s);
+                        // A non-web link inside another link must not inherit the enclosing link's colour/underline.
+                        self.push_style(|s| {
+                            let mut clean = s;
+                            clean.fg = None;
+                            clean.add_modifier.remove(Modifier::UNDERLINED);
+                            clean
+                        });
                     }
                 }
             }
