@@ -15,6 +15,14 @@ data class WhatsNewItem(val icon: String, val title: String, val text: String, v
 
 object WhatsNew {
     val releases: List<Pair<String, List<WhatsNewItem>>> = listOf(
+        "4.2.2" to listOf(
+            WhatsNewItem("check", "Audit security hardening",
+                "Audit extra files are read only when explicitly included, dotenv files are not swept in from folders, " +
+                    "and secret reads stay scoped to the selected files."),
+            WhatsNewItem("answer", "Extra folders in audits",
+                "Audits can include config files and folders outside the project; in bla use --include PATH or " +
+                    "BLA_AUDIT_INCLUDE, and the apps ask with a picker while the audit runs."),
+        ),
         "4.2.1" to listOf(
             WhatsNewItem("check", "Security hardening",
                 "Web reads connect to the checked public address, large files and outputs are bounded, and package, " +
