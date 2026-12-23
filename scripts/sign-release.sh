@@ -7,7 +7,8 @@
 #
 # The key: ~/.config/blablador/release-ed25519.pem, or BLA_RELEASE_KEY. It never goes to CI or GitHub. Its public
 # half is pinned in cli/src/update.rs, docs/install.sh, .github/workflows/apt.yml and
-# .github/workflows/blablador-review.yml; a new key goes there a release before it signs.
+# .github/workflows/blablador-review.yml; a new key goes there a release before it signs. The reusable workflow and
+# GitLab template in HelmholtzAI-FZJ/blablador-review pin it too and are updated by hand (not checked here).
 #
 # What is signed is what this computer downloaded from the release just now: every file CI built must carry
 # GitHub's attestation that this repository's workflows made it, and the files uploaded by hand (the Mac app and the

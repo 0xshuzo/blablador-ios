@@ -24,14 +24,18 @@ permissions:
 
 jobs:
   review:
-    uses: HelmholtzAI-FZJ/blablador-review/.github/workflows/blablador-review.yml@main
+    uses: HelmholtzAI-FZJ/blablador-review/.github/workflows/blablador-review.yml@4f2cac6138dcba3567f58dae019dbac900841ce7
+    with:
+      model: deepseek-v4.1-flash-at-hzdr
+      bla_version: v4.2.0
+      bla_repository: surak/blablador-ios
     secrets:
       BLABLADOR_API_KEY: ${{ secrets.BLABLADOR_API_KEY }}
 ```
 
-Set `BLABLADOR_API_KEY` as a repository (or organization) secret. The called workflow runs automatically on non-draft pull requests from the same repository, and again when an OWNER, MEMBER or COLLABORATOR comments `/blablador-review` on a pull request. It installs a pinned, signed `bla` release from the repository given in `bla_repository`, reviews the pull request head with `deepseek-v4.1-flash-at-hzdr`, and posts the review as a pull request comment. Its read-only sandbox allows only `read`, `grep` and `glob`; shell, writes, network tools and reads outside the checkout are denied.
+Set `BLABLADOR_API_KEY` as a repository (or organization) secret. The called workflow runs automatically on non-draft pull requests from the same repository, and again when an OWNER, MEMBER or COLLABORATOR comments `/blablador-review` on a pull request. It installs a pinned, signed `bla` release from the repository given in `bla_repository`, reviews the pull request head with `model` (default `deepseek-v4.1-flash-at-hzdr`), and posts the review as a pull request comment. `model`, `bla_version` and `bla_repository` are optional `workflow_call` inputs with defaults (`deepseek-v4.1-flash-at-hzdr`, `v4.2.0`, `surak/blablador-ios`). Its read-only sandbox allows only `read`, `grep` and `glob`; shell, writes, network tools and reads outside the checkout are denied.
 
-Pin the `uses:` reference to a commit or release tag in your repository instead of `main` if you want to control when the review workflow changes. The workflow is also what this repository uses for its own pull requests, where the ruleset requires the `blablador-review` check.
+Pin the `uses:` reference **in your workflow** to a commit SHA or release tag instead of `main`. This is a security requirement, not just change control: the called workflow receives `BLABLADOR_API_KEY`, so a change or force-push to the branch it references would run arbitrary code with that secret in every consuming repository. The workflow is also what this repository uses for its own pull requests, where the ruleset requires the `blablador-review` check.
 
 ## GitLab
 
@@ -39,8 +43,10 @@ Include the [GitLab template](https://github.com/HelmholtzAI-FZJ/blablador-revie
 
 ```yaml
 include:
-  - remote: https://raw.githubusercontent.com/HelmholtzAI-FZJ/blablador-review/main/gitlab/blablador-review.yml
+  - remote: https://raw.githubusercontent.com/HelmholtzAI-FZJ/blablador-review/4f2cac6138dcba3567f58dae019dbac900841ce7/gitlab/blablador-review.yml
 ```
+
+Pin the raw URL to a commit SHA or release tag too. The template runs in your pipeline with `BLABLADOR_API_KEY` and `GITLAB_REVIEW_TOKEN` available, so pointing at mutable `main` lets any change to the upstream repository run code with those credentials in every consuming repository.
 
 Add these masked CI/CD variables (protected off so merge-request pipelines receive them):
 
@@ -48,7 +54,7 @@ Add these masked CI/CD variables (protected off so merge-request pipelines recei
 - `GITLAB_REVIEW_TOKEN` — a project access token with role Reporter and scope `api`, used only to post the review note. Reporter cannot push, approve or merge.
 - `BLA_REPOSITORY` — GitHub repository (`owner/name`) that publishes `bla` releases.
 
-The job runs on non-draft merge-request pipelines, reviews the merge request head, and posts one note on the merge request. If your runners need a tag, image or another model, override the job in your `.gitlab-ci.yml`:
+The job runs on non-draft merge-request pipelines, downloads and verifies the pinned, signed `bla` release from `BLA_REPOSITORY` itself (so the runner does not need `bla` installed, though the Debian-based image needs `git`, `curl`, `openssl` and `python3`, which the template installs), reviews the merge request head, and posts one note on the merge request. If your runners need a tag, image or another model, override the job in your `.gitlab-ci.yml`:
 
 ```yaml
 blablador-review:
@@ -61,4 +67,4 @@ blablador-review:
 
 Both integrations copy the pull request/merge request head as raw blobs, drop instruction files (`AGENTS.md`, `CLAUDE.md`, `.claude`, `.bla`, `.agents`, `.mcp.json`), symlinks and ignore/attribute files, and give `bla` only `read`, `grep` and `glob` tools inside the copy. This repository's own workflow also leaves out its vendored preview libraries. The diff and description are passed as untrusted data. The reviewer never receives the GitLab token; in GitHub it runs without the repository token.
 
-The review is a comment, not a required check in other repositories. In this repository, the `main` ruleset requires the `blablador-review` check. The release key that signs `SHA256SUMS.txt` is pinned in this repository's workflow, `docs/install.sh`, `cli/src/update.rs` and `.github/workflows/apt.yml`, and in the reusable templates in [HelmholtzAI-FZJ/blablador-review](https://github.com/HelmholtzAI-FZJ/blablador-review); update all of them when rotating the key (see [Releases](releases.md)).
+The review is a comment, not a required check in other repositories. In this repository, the `main` ruleset requires the `blablador-review` check. The release key that signs `SHA256SUMS.txt` is pinned in this repository's workflow, `docs/install.sh`, `cli/src/update.rs` and `.github/workflows/apt.yml`, and in the reusable templates in [HelmholtzAI-FZJ/blablador-review](https://github.com/HelmholtzAI-FZJ/blablador-review). `scripts/sign-release.sh` only checks the local pins; rotating the key is a manual step that must also update the two files in the external repository (see [Releases](releases.md)).
