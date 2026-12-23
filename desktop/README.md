@@ -70,4 +70,4 @@ See [the Linux CI job](../.github/workflows/pr-tests.yml) for package names and
 
 `BLABLADOR_API_KEY` overrides the saved key. `BLABLADOR_DATA_DIR` changes the data directory.
 `BLABLADOR_NO_KEYRING=1` keeps secrets in private files. See
-[storage and memory](../docs/architecture/storage.md) and the [desktop contributor guide](CLAUDE.md).
+[storage and memory](../docs/architecture/storage.md) and the [desktop contributor guide](AGENTS.md).

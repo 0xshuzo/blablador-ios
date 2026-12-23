@@ -6,7 +6,7 @@ description: Choose and run Blablador checks for a change, including the distinc
 # Verify a Blablador change
 
 1. Inspect the diff, including staged and new files. Identify the affected rows in `CONTRIBUTING.md` from the
-   repository root. Read each component's `CLAUDE.md`. For a documentation-only diff, use the documentation
+   repository root. Read each component's `AGENTS.md`. For a documentation-only diff, use the documentation
    checks there. Run `make lint` for tracked edits. Include the branch with `LINT_BASE` when appropriate.
 2. Select a test that exercises the changed behavior. Verify prerequisites for that target. For Apple source
    work, include the simulator baseline and distinguish `BlabladorCore` tests from compiling the app entry

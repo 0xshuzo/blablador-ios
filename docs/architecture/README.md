@@ -93,7 +93,7 @@ flowchart LR
   `Transport` through `Harness`. bla keeps its plugins, approvals, jobs and `bash`; the desktop app keeps its own
   tools, approval dialogs and per-chat state. Xbox does not use it.
 - Swift and Kotlin implement model selection and tool handling independently. Changing a Rust alias cannot
-  update either client. See [shared definitions](../../shared/CLAUDE.md) for paired changes. The address rule in
+  update either client. See [shared definitions](../../shared/AGENTS.md) for paired changes. The address rule in
   `outside.rs` has Swift and Kotlin copies, `KnownAddresses` in
   [WebSearch.swift](../../Blablador/Blablador/WebSearch.swift) and
   [KnownAddresses.kt](../../android/app/src/main/java/de/fz_juelich/blablador/data/KnownAddresses.kt), with the
@@ -101,7 +101,7 @@ flowchart LR
 - Android packages [skill assets](../../android/app/build.gradle.kts), the CLI
   [embeds Markdown](../../cli/src/plugins/skills.rs) and
   [a Swift test](../../Tests/BlabladorTests/BuiltInSkillsTests.swift) checks the native copy. These are
-  product skills. [Contributor workflows](../../.claude/skills) are separate.
+  product skills. [Contributor workflows](../../.agents/skills) are separate.
 - The previews and Python in both apps load their page and libraries from [shared/web](../../shared/web):
   Android [as assets](../../android/app/build.gradle.kts), Apple as bundle resources. The libraries come from npm
   through [web-assets.py](../../scripts/web-assets.py); see [Previews](integrations.md#previews).

@@ -9,11 +9,6 @@ xcuserdata/
 build-dev/
 build-mac/
 # Share contributor rules and skills. Keep settings, worktrees and local state private.
-.claude/
-!/.claude/
-/.claude/*
-!/.claude/rules/
-!/.claude/skills/
 
 # Release files and pictures made while trying things
 /dist/

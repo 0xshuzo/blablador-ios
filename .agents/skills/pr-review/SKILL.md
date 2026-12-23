@@ -12,7 +12,7 @@ the target branch. Include uncommitted changes when reviewing the working tree.
   command, a CLI plugin and a remote model tool can have similar names and different owners.
 - Check any touched boundaries in `docs/architecture/README.md`. For shared behavior compare clients. For
   `bla --json` inspect every affected decoder and resume path. For storage or permissions use
-  `.claude/rules/data-integrity.md`.
+  `.agents/rules/data-integrity.md`.
 - For releases check asset names, version sources and checksum consumers against
   `docs/development/releases.md`. For documentation verify source references, links, diagrams, scoped
   instructions and skill aliases.

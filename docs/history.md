@@ -2,7 +2,7 @@
 
 Use [GitHub releases](https://github.com/surak/blablador-ios/releases) for published versions and [commit history](https://github.com/surak/blablador-ios/commits/main/) for the work behind them. The in-app announcements are maintained separately in [Swift](../Blablador/Blablador/WhatsNew.swift) and [Kotlin](../android/app/src/main/java/de/fz_juelich/blablador/data/WhatsNew.kt).
 
-For the detailed agent notes before the split, see the [original guide at 7609ae6](https://github.com/surak/blablador-ios/blob/7609ae6e488579274361947ebd97b484f24f2893/AGENTS.md). Use the [current component guides](../CLAUDE.md) for new changes.
+For the detailed agent notes before the split, see the [original guide at 7609ae6](https://github.com/surak/blablador-ios/blob/7609ae6e488579274361947ebd97b484f24f2893/AGENTS.md). Use the [current component guides](../AGENTS.md) for new changes.
 
 ## Why these regression checks exist
 
@@ -10,12 +10,12 @@ These examples preserve the reasons for constraints that previously lived in the
 
 | Change | Failure that motivated it | Where to check today |
 | --- | --- | --- |
-| [`fd201de`](https://github.com/surak/blablador-ios/commit/fd201dee0475b862f483c86e302076726e0914c7) | Workers could no longer start when an upgrade removed the executable at the old path. | [CLI worker launch](../cli/CLAUDE.md) |
-| [`c499aaf`](https://github.com/surak/blablador-ios/commit/c499aafd37459e495ab501d54cc98f5319a2d6e4) | Measuring bold headers at regular weight split words such as “PWABuilder” across lines. | [Table layout](../.claude/rules/cross-platform.md) |
+| [`fd201de`](https://github.com/surak/blablador-ios/commit/fd201dee0475b862f483c86e302076726e0914c7) | Workers could no longer start when an upgrade removed the executable at the old path. | [CLI worker launch](../cli/AGENTS.md) |
+| [`c499aaf`](https://github.com/surak/blablador-ios/commit/c499aafd37459e495ab501d54cc98f5319a2d6e4) | Measuring bold headers at regular weight split words such as “PWABuilder” across lines. | [Table layout](../.agents/rules/cross-platform.md) |
 | [`725be31`](https://github.com/surak/blablador-ios/commit/725be31441aaf1dac883e8434dc8c5f450ce807e), [`07c89a4`](https://github.com/surak/blablador-ios/commit/07c89a40bba9d4e8421dbab71728095b94f3c4d5) | A transient Keychain failure hid credentials and chats. Deleting a key before a replacement write succeeded could lose data. | [Key storage](architecture/storage.md) |
 | [`07c89a4`](https://github.com/surak/blablador-ios/commit/07c89a40bba9d4e8421dbab71728095b94f3c4d5) | Regenerating a picture could send its description as a normal chat question. | [Conversation replay](architecture/conversations.md) |
 | [`c3a04b2`](https://github.com/surak/blablador-ios/commit/c3a04b29f79df371951a47d65bc8f568e11d9e16), [`38a858b`](https://github.com/surak/blablador-ios/commit/38a858bcac8baeedb8c58efa6218966a4c8c3f8a), [`30150a5`](https://github.com/surak/blablador-ios/commit/30150a540a82a1b104aa819420d0b067818a493e) | A plot could hang WebKit. Generated decks and workbooks could fail to open in Keynote or Excel. | [Document compatibility](architecture/integrations.md#documents-and-python) |
-| [`7609ae6`](https://github.com/surak/blablador-ios/commit/7609ae6e488579274361947ebd97b484f24f2893) | A few transcription errors made a loudspeaker echo interrupt the assistant. | [Voice behavior](../.claude/rules/cross-platform.md#voice-and-timing) |
+| [`7609ae6`](https://github.com/surak/blablador-ios/commit/7609ae6e488579274361947ebd97b484f24f2893) | A few transcription errors made a loudspeaker echo interrupt the assistant. | [Voice behavior](../.agents/rules/cross-platform.md#voice-and-timing) |
 
 ## Early release notes
 

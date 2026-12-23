@@ -1,7 +1,7 @@
 //! What every Rust client decides about a spoken conversation from the words alone: whether a turn is our own voice
 //! coming back through the room, what the user said after it, a stop, the language of a turn or of an answer, and the
 //! tool that lets the model end the conversation. The terminal (`bla`) and the desktop app use these. The Swift and
-//! Kotlin apps still have their own, older echo and stop checks (see `.claude/rules/cross-platform.md`).
+//! Kotlin apps still have their own, older echo and stop checks (see `.agents/rules/cross-platform.md`).
 
 use std::time::Duration;
 

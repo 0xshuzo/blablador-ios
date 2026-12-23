@@ -68,7 +68,7 @@ The outer HTTP response does not always contain a finished chat message.
 
 | Feature | Response and UI |
 | --- | --- |
-| [Clef decisions](../../Blablador/Blablador/DecisionView.swift) | `alias-clef` uses `systemone` for typed questions and probabilities. Edit the presets in their [generator source](../../shared/CLAUDE.md). |
+| [Clef decisions](../../Blablador/Blablador/DecisionView.swift) | `alias-clef` uses `systemone` for typed questions and probabilities. Edit the presets in their [generator source](../../shared/AGENTS.md). |
 | [Room Mapper](../../Blablador/Blablador/RoomMapper.swift) | `alias-visual-geometry` takes commands and photos through chat completions. `step` updates the top-down map. `queue`, `finish` and multipart download lead to a PLY point cloud. Compare [Android](../../android/app/src/main/java/de/fz_juelich/blablador/data/RoomMapper.kt) and [desktop](../../desktop/src/mapper.rs). |
 | [Molecular jobs](../../Blablador/Blablador/Proteins.swift) | Asynchronous job state belongs to the service. [ProteinViews](../../Blablador/Blablador/ProteinViews.swift) displays stage, messages and queue order. Completion of a response envelope does not establish job success. Retain the encrypted local record and retrieve finished results before expiry. Compare [Android](../../android/app/src/main/java/de/fz_juelich/blablador/data/Proteins.kt) and [desktop](../../desktop/src/proteins.rs). |
 

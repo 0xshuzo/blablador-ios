@@ -60,5 +60,5 @@ plugins, sessions, audits and Lean proofs.
 
 ## Development
 
-See the [Apple guide](CLAUDE.md) for target membership, tests and platform differences. Follow
+See the [Apple guide](AGENTS.md) for target membership, tests and platform differences. Follow
 [one conversation](../docs/architecture/conversations.md) from input to the saved reply.

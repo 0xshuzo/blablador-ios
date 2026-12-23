@@ -1,6 +1,6 @@
 # Credentials, storage and external data
 
-[System map](README.md) · [Data integrity checks](../../.claude/rules/data-integrity.md)
+[System map](README.md) · [Data integrity checks](../../.agents/rules/data-integrity.md)
 
 ## Which process owns the data?
 

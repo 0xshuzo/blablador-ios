@@ -32,4 +32,4 @@ cargo +nightly build --release -Z build-std=std,panic_abort --target x86_64-uwp-
 
 Compilation alone produces a binary. The [Xbox workflow](../.github/workflows/xbox.yml) fills in the
 manifest, builds the assets, packages the app and signs the sideload build. For changes, verify
-controller focus, text entry and TV margins on a console. See the [component guide](CLAUDE.md).
+controller focus, text entry and TV margins on a console. See the [component guide](AGENTS.md).

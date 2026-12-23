@@ -15,7 +15,7 @@ git fetch upstream main
 git switch --no-track -c my-change upstream/main
 ```
 
-Read the [component guide](CLAUDE.md#before-editing) for each affected target. Compare the
+Read the [component guide](AGENTS.md#before-editing) for each affected target. Compare the
 [command map](docs/commands.md) with the [command path](docs/architecture/agent-engine.md) before assuming a missing command implies missing
 functionality. When a behavior is implemented more than once, check the equivalent flows and explain any
 intentional difference.
@@ -62,13 +62,13 @@ and `make check` reports tools for several platforms. You only need the tools fo
 | [bla](cli/README.md#building) | Stable Rust and Cargo, ALSA and D-Bus development headers and pkg-config on Linux | `cargo build --manifest-path cli/Cargo.toml` | `make test-cli` |
 | [Rust desktop](desktop/README.md#building) | Stable Rust and [native libraries](desktop/README.md#building) | `cargo run --manifest-path desktop/Cargo.toml` | `make test-desktop` |
 | Shared Rust library | Stable Rust and Cargo | `cargo check --manifest-path shared/Cargo.toml` | `cargo test --manifest-path shared/Cargo.toml` and affected consumers |
-| [Xbox](xbox/CLAUDE.md) | Windows, nightly Rust and `rust-src` | Follow the [UWP build job](.github/workflows/xbox.yml) | Check package launch, controller and keyboard on the target |
+| [Xbox](xbox/AGENTS.md) | Windows, nightly Rust and `rust-src` | Follow the [UWP build job](.github/workflows/xbox.yml) | Check package launch, controller and keyboard on the target |
 
 ### Apple builds
 
 Open [Blablador.xcodeproj](Blablador/Blablador.xcodeproj) and choose **Blablador** with **My Mac** or a
 simulator. Use the checked-in project. If adding a source file, check
-[target membership](Blablador/CLAUDE.md). Keep personal signing changes local. `make devices` lists available
+[target membership](Blablador/AGENTS.md). Keep personal signing changes local. `make devices` lists available
 destinations. `make phone DEVICE="My iPhone"` installs on a configured physical device.
 
 For Apple source changes, run `make build-sim` before editing. Run `make sim` for shared UI changes and test
@@ -79,7 +79,7 @@ does not validate app launch, bundled executables, entitlements or the share ext
 The Mac build can [embed Rust executables](docs/architecture/agent-engine.md#which-bla-runs). After a
 Rust-only change, run `make build` explicitly before `make run`. The latter checks Apple source timestamps.
 Confirm you launched the intended copy under `build/mac/Build/Products/Debug/`. Development builds can share
-data with an installed app. Follow the [storage precautions](.claude/rules/data-integrity.md).
+data with an installed app. Follow the [storage precautions](.agents/rules/data-integrity.md).
 
 ### Rust builds
 
@@ -105,27 +105,26 @@ first three commands suffice.
   `BLABLADOR_NETWORK_TESTS=1 swift test --filter PythonTests` loads the real Pyodide runtime. Ignored tests
   can call live services. Use isolated data and test credentials.
 - For documentation changes, resolve relative links, preview Mermaid diagrams and verify build commands
-  against the [Makefile](Makefile) and workflows. For agent guidance, check symlinks, names, descriptions and
-  discovery from the root and a component directory.
+  against the [Makefile](Makefile) and workflows. For agent guidance, check names, descriptions and discovery
+  from the root and a component directory.
 
 ## Working with agents
 
-[CLAUDE.md](CLAUDE.md) and each component's `CLAUDE.md` are the sources. The corresponding `AGENTS.md` entries
-are relative symbolic links. Edit the source file directly. [Rules](.claude/rules) cover changes spanning
-components. Follow the explicit links from the root guide even if your tool does not load path-scoped rules.
+Each component's `AGENTS.md` is the guide for that component; edit it directly. [Rules](.agents/rules) cover
+changes spanning components. Follow the explicit links from the root guide even if your tool does not load
+path-scoped rules.
 
 | What changed? | Where to maintain it |
 | --- | --- |
 | A dependency or process boundary | [Architecture](docs/architecture/README.md) with its diagram and source links |
-| A convention specific to one client | The component's `CLAUDE.md` |
-| A constraint that spans clients | A focused [rule](.claude/rules) with appropriate `paths` and a link from the root guide |
-| A repeated contributor task | One `.claude/skills/<name>/SKILL.md` with a single-line description |
-| A skill offered to users in the app | [Product skills](shared/skills) and their [packaging instructions](shared/CLAUDE.md) |
+| A convention specific to one client | The component's `AGENTS.md` |
+| A constraint that spans clients | A focused [rule](.agents/rules) with appropriate `paths` and a link from the root guide |
+| A repeated contributor task | One `.agents/skills/<name>/SKILL.md` with a single-line description |
+| A skill offered to users in the app | [Product skills](shared/skills) and their [packaging instructions](shared/AGENTS.md) |
 
-Use [build and test](.claude/skills/build-and-test/SKILL.md) to choose checks,
-[cross-platform comparison](.claude/skills/cross-platform-check/SKILL.md) to trace equivalent behavior and
-[PR review](.claude/skills/pr-review/SKILL.md) to check a branch. Claude Code reads `.claude/skills`. Codex
-reaches the same files through the `.agents/skills` symlink.
+Use [build and test](.agents/skills/build-and-test/SKILL.md) to choose checks,
+[cross-platform comparison](.agents/skills/cross-platform-check/SKILL.md) to trace equivalent behavior and
+[PR review](.agents/skills/pr-review/SKILL.md) to check a branch. Project skills live in `.agents/skills`.
 
 [The bla context plugin](cli/src/plugins/context.rs) walks from the project root to the working directory,
 chooses one instruction file per level and clips each at 40 KiB. [Project skills](cli/src/plugins/skills.rs)
