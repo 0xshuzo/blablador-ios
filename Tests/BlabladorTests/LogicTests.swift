@@ -101,6 +101,25 @@ final class WebPageTests: XCTestCase {
         XCTAssertNotNil(literal)
     }
 
+    func testPinnedHTTPResponseParsing() throws {
+        let raw = Data("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\nhello".utf8)
+        let parsed = try WebPage.parseHTTP(raw, limit: 100)
+        XCTAssertEqual(parsed.status, 200)
+        XCTAssertEqual(parsed.headers["content-type"], "text/html")
+        XCTAssertEqual(String(decoding: parsed.body, as: UTF8.self), "hello")
+        XCTAssertTrue(parsed.isComplete)
+
+        let short = Data("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello".utf8)
+        XCTAssertFalse(try WebPage.parseHTTP(short, limit: 100).isComplete)
+
+        let chunked = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".utf8)
+        let chunks = try WebPage.parseHTTP(chunked, limit: 100)
+        XCTAssertEqual(String(decoding: chunks.body, as: UTF8.self), "hello")
+        XCTAssertTrue(chunks.isComplete)
+
+        XCTAssertThrowsError(try WebPage.parseHTTP(raw, limit: 4))
+    }
+
     func testReadableTextSkipsScriptsAndMenus() {
         let html = """
         <html><head><title>Test &amp; page</title><script>var secret = 1;</script></head>
