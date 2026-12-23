@@ -531,18 +531,29 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             }
         }
         if phase(&state) == 4 && !cancel.load(Ordering::Relaxed) {
+            // Check for late extras before paying for judge/plan: stop the watcher, poll once, and if new units arrived
+            // go back to hunting without wasting a plan call.
+            let mut new_units = {
+                watch_stop.store(true, Ordering::Relaxed);
+                if let Some(w) = watcher.take() {
+                    let _ = w.join();
+                }
+                refresh_extra(&state);
+                let s = state.lock().unwrap();
+                s.units.len() > s.attempted_units.unwrap_or(0)
+            };
+            if new_units {
+                let mut s = state.lock().unwrap();
+                s.phase = 2;
+                s.planned = false;
+                s.save();
+                watch_stop.store(false, Ordering::Relaxed);
+                watcher = Some(start_watcher(&state, &watch_stop));
+                continue;
+            }
             run.judge();
-            if !cancel.load(Ordering::Relaxed) && !state.lock().unwrap().planned {
-                run.plan();
-            }
-            // No more concurrent extras while deciding whether to finish; a last synchronous poll catches paths
-            // written just before the watcher stopped.
-            watch_stop.store(true, Ordering::Relaxed);
-            if let Some(w) = watcher.take() {
-                let _ = w.join();
-            }
             refresh_extra(&state);
-            let new_units = {
+            new_units = {
                 let s = state.lock().unwrap();
                 s.units.len() > s.attempted_units.unwrap_or(0)
             };
@@ -554,6 +565,9 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
                 watch_stop.store(false, Ordering::Relaxed);
                 watcher = Some(start_watcher(&state, &watch_stop));
                 continue;
+            }
+            if !cancel.load(Ordering::Relaxed) && !state.lock().unwrap().planned {
+                run.plan();
             }
             if !cancel.load(Ordering::Relaxed) {
                 advance(&state, 5);
@@ -1039,6 +1053,28 @@ fn display_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// Config files an explicitly included extra folder should audit in addition to code: dotenv, ini/conf/cfg/properties.
+/// Kept out of `rules::is_code` so the main target does not start sending `.env` values to models by default.
+fn is_extra_config(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.starts_with(".env") || matches!(name.rsplit_once('.').map(|(_, e)| e), Some("env" | "ini" | "conf" | "cfg" | "properties"))
+}
+
+/// Files in an explicitly included folder, walked without gitignore filtering so a separate config repository keeps its
+/// `.env` and other ignored configuration files.
+fn list_extra_dir(root: &Path) -> Vec<(String, u64)> {
+    let mut names = Vec::new();
+    walk(root, root, &mut names, 0);
+    names
+        .into_iter()
+        .filter(|n| (rules::is_code(n) || is_extra_config(n)) && !n.split('/').any(|part| rules::SKIP_DIRS.contains(&part)))
+        .filter_map(|n| {
+            let meta = std::fs::symlink_metadata(root.join(&n)).ok()?;
+            (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FILE).then(|| (n, meta.len()))
+        })
+        .collect()
+}
+
 /// Files from extra folders (code/config files) and explicitly named extra files (any extension), excluding files
 /// already in `existing`.
 fn extra_files(target: &Path, extra: &[PathBuf], existing: &[(String, u64)]) -> Vec<(String, u64)> {
@@ -1047,12 +1083,12 @@ fn extra_files(target: &Path, extra: &[PathBuf], existing: &[(String, u64)]) -> 
     let target_canon = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
     for extra in extra {
         let Ok(canon) = extra.canonicalize() else { continue };
-        // An extra equal to, containing or inside the target would re-expose the target's ignored secrets (e.g. .env)
-        // because extra folders are walked without gitignore filtering.
-        if target_canon.starts_with(&canon) || canon.starts_with(&target_canon) {
-            continue;
-        }
         if canon.is_dir() {
+            // A folder equal to, containing or inside the target would re-expose the target's ignored secrets (e.g.
+            // .env) because extra folders are walked without gitignore filtering. Explicitly named files are allowed.
+            if target_canon.starts_with(&canon) || canon.starts_with(&target_canon) {
+                continue;
+            }
             for (rel, size) in list_extra_dir(&canon) {
                 let full = canon.join(&rel);
                 if known.insert(file_key(target, &full.to_string_lossy())) {
@@ -1097,8 +1133,14 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
         match read_extra_file(&dir, &target) {
             Ok((from_file, unresolved)) => {
                 s.extra_sig = Some(sig);
-                s.pending_extra = unresolved;
                 file_changed = true;
+                let mut merged = unresolved;
+                for line in std::mem::take(&mut s.pending_extra) {
+                    if !merged.contains(&line) {
+                        merged.push(line);
+                    }
+                }
+                s.pending_extra = merged;
                 for p in from_file {
                     if !s.extra.contains(&p) {
                         s.extra.push(p);
@@ -1139,7 +1181,15 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
         return false;
     }
     let existing: Vec<(String, u64)> = s.units.iter().flat_map(|u| u.files.iter().map(|f| (f.clone(), 0u64))).collect();
-    let new_files = extra_files(&s.target, &s.extra, &existing);
+    let extra = s.extra.clone();
+    let target = s.target.clone();
+    // The filesystem walk happens outside the state lock so job callbacks are never blocked by a large folder.
+    drop(s);
+    let new_files = extra_files(&target, &extra, &existing);
+    let mut s = state.lock().unwrap();
+    // Another refresh may have added the same files while the lock was released.
+    let current: std::collections::HashSet<String> = s.units.iter().flat_map(|u| u.files.iter().cloned()).collect();
+    let new_files: Vec<(String, u64)> = new_files.into_iter().filter(|(f, _)| !current.contains(f)).collect();
     s.extra_materialized = s.extra.len();
     if new_files.is_empty() {
         s.save();
@@ -1152,30 +1202,10 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
     let names: Vec<String> = new_files.iter().map(|(f, _)| f.clone()).collect();
     s.units.extend(units);
     s.save();
-    tell(&s, &format!("Added {} file(s) from extra folders or files: {}", new_files.len(), util::clip(&names.join(", "), 300)));
+    let snapshot = s.clone();
+    drop(s);
+    tell(&snapshot, &format!("Added {} file(s) from extra folders or files: {}", new_files.len(), util::clip(&names.join(", "), 300)));
     true
-}
-
-/// Config files an explicitly included extra folder should audit in addition to code: dotenv, ini/conf/cfg/properties.
-/// Kept out of `rules::is_code` so the main target does not start sending `.env` values to models by default.
-fn is_extra_config(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    name.starts_with(".env") || matches!(name.rsplit_once('.').map(|(_, e)| e), Some("env" | "ini" | "conf" | "cfg" | "properties"))
-}
-
-/// Files in an explicitly included folder, walked without gitignore filtering so a separate config repository keeps its
-/// `.env` and other ignored configuration files.
-fn list_extra_dir(root: &Path) -> Vec<(String, u64)> {
-    let mut names = Vec::new();
-    walk(root, root, &mut names, 0);
-    names
-        .into_iter()
-        .filter(|n| (rules::is_code(n) || is_extra_config(n)) && !n.split('/').any(|part| rules::SKIP_DIRS.contains(&part)))
-        .filter_map(|n| {
-            let meta = std::fs::symlink_metadata(root.join(&n)).ok()?;
-            (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FILE).then(|| (n, meta.len()))
-        })
-        .collect()
 }
 
 /// Phase 0: whatever scanners are installed, each as leads by file.
@@ -2050,10 +2080,13 @@ mod tests {
         assert!(names.contains(&want_dotenv.as_str()), "an explicitly named file keeps any extension: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("logo.png")), "a folder adds code/config files only: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("src/a.rs")), "the target is not added twice: {names:?}");
-        // An extra folder inside the target is skipped so its gitignored files are not exposed.
+        // An extra folder inside the target is skipped so its gitignored files are not exposed; an explicitly named
+        // file inside the target is still audited.
         std::fs::write(target.join(".env"), "SECRET=1\n").unwrap();
         let inside = extra_files(&target, &[target.join("config")], &existing);
         assert!(inside.is_empty(), "extras inside the target are skipped: {inside:?}");
+        let explicit = extra_files(&target, &[target.join(".env")], &existing);
+        assert_eq!(explicit.len(), 1, "an explicitly named target file is included: {explicit:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
