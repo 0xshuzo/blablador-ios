@@ -12,6 +12,15 @@ struct WhatsNewItem: Identifiable, Hashable {
 
 enum WhatsNew {
     static let releases: [(version: String, items: [WhatsNewItem])] = [
+        ("4.2.2", [
+            WhatsNewItem(icon: "folder.badge.plus", title: "Extra folders in audits",
+                         text: "Audits can include config files and other folders outside the project. In the apps the "
+                         + "audit asks for them with a picker while the models already read the project; bla takes "
+                         + "--include PATH, BLA_AUDIT_INCLUDE, or a path at its prompt."),
+            WhatsNewItem(icon: "lock.shield", title: "Audit security hardening",
+                         text: "Extra files are read only when explicitly included, dotenv files are not swept in from "
+                         + "folders, and secret reads stay scoped to the audit's selected files."),
+        ]),
         ("4.2.1", [
             WhatsNewItem(icon: "questionmark.bubble", title: "The whole question is shown",
                          text: "When bla asks you to choose — such as whether to publish an audit — the question now "
