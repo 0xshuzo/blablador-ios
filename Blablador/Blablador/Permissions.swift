@@ -60,13 +60,24 @@ final class ToolPermissions: ObservableObject {
     /// The rule for a kind of tool, or for a connected server ("mcp:<id>"), whose default comes from its setting.
     func rule(_ id: String) -> Rule {
         if let rule = rules[id] { return rule }
-        if id.hasPrefix("mcp:"), let server = MCPLibrary.shared.servers.first(where: { "mcp:\($0.id)" == id }) {
-            return server.askBeforeCalls ? .ask : .allow
+        if id.hasPrefix("mcp:") {
+            let rest = id.dropFirst(4)
+            // "mcp:<server>:<tool>" is a rule for one tool; fall back to the server's own setting.
+            if let colon = rest.firstIndex(of: ":") { return rule("mcp:" + String(rest[..<colon])) }
+            if let server = MCPLibrary.shared.servers.first(where: { "mcp:\($0.id)" == id }) {
+                return server.askBeforeCalls ? .ask : .allow
+            }
         }
         return Self.kinds.first { $0.id == id }?.defaultRule ?? .ask
     }
 
     func set(_ id: String, _ rule: Rule) {
+        if id.hasPrefix("mcp:"), id.dropFirst(4).contains(":") {
+            // One tool's Always allow / Never is kept for that tool only, not for the whole server.
+            rules[id] = rule == .ask ? nil : rule
+            UserDefaults.standard.set(rules.mapValues(\.rawValue), forKey: "toolPermissions")
+            return
+        }
         // A server's Allow or Ask is its own "Ask before each tool call" switch; only Never is kept here.
         rules[id] = id.hasPrefix("mcp:") && rule != .never ? nil : rule
         UserDefaults.standard.set(rules.mapValues(\.rawValue), forKey: "toolPermissions")
