@@ -1038,6 +1038,7 @@ final class ChatStore: ObservableObject {
             guard let name = (tool["function"] as? [String: Any])?["name"] as? String, let kind = ToolPermissions.kind(of: name) else { return true }
             return ToolPermissions.shared.rule(kind) != .never
         }
+        let allowedAsideTools = Set(web.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
         var context: [[String: Any]] = []
         if let conversation {
             if let summary = conversation.summary, (conversation.summaryCount ?? 0) > 0 {
@@ -1083,7 +1084,7 @@ final class ChatStore: ObservableObject {
                         let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] ?? [:]
                         let callStarted = Date()
                         var traced = TraceCall(tool: call.name, arguments: call.arguments)
-                        let (output, state) = await runAsideTool(call.name, arguments, aside: aside.id, chatID: chatID, known: known)
+                        let (output, state) = await runAsideTool(call.name, arguments, aside: aside.id, chatID: chatID, known: known, allowed: allowedAsideTools)
                         known.result(tool: call.name, arguments: call.arguments, output: output)
                         traced.result = String(output.prefix(4_000))
                         traced.seconds = Date().timeIntervalSince(callStarted)
@@ -1151,6 +1152,9 @@ final class ChatStore: ObservableObject {
         reply.trace = trace
         conversation.messages = [asked, reply]
         conversation.context = context.compactMap(Self.asContext)
+        // A kept aside carries context from a chat that may have read outside content (and may have searched the web):
+        // start it memory-locked so planted text cannot write memories through it.
+        conversation.memoryLocked = true
         conversations.insert(conversation, at: 0)
         persist()
         return conversation.id
@@ -1171,8 +1175,11 @@ final class ChatStore: ObservableObject {
     }
 
     /// Runs one tool call for an aside: only looking things up, nothing that changes anything.
-    private func runAsideTool(_ name: String, _ arguments: [String: Any], aside: UUID, chatID: UUID, known: KnownAddresses) async -> (String, AgentStep.State) {
+    private func runAsideTool(_ name: String, _ arguments: [String: Any], aside: UUID, chatID: UUID, known: KnownAddresses, allowed: Set<String>) async -> (String, AgentStep.State) {
         updateAside(aside) { $0.status = nil }
+        guard allowed.contains(name) else {
+            return ("The tool \(name) is not available for a side question (it is turned off or not allowed). Answer with what you know.", .denied)
+        }
         let query = arguments["query"] as? String ?? ""
         if name == "web_search", !query.isEmpty {
             updateAside(aside) { $0.status = "Searching “\(query)”" }
@@ -1689,10 +1696,13 @@ final class ChatStore: ObservableObject {
                 // Memories go last in the system prompt; with many, picking the relevant ones may need an embedding.
                 var systemText = systemText
                 if memory.enabled, !disappearing { systemText += "\n\n" + (await memory.systemPrompt(for: question, api: api)) }
+                var contextNotes: [String] = []
                 if let folder {
-                    // A fresh look at the project: git state, files, instructions, how to build and test.
+                    // A fresh look at the project: git state, files, instructions, how to build and test. Files in the
+                    // project are outside content, so the overview goes with the user's message as framed data, not in
+                    // the system prompt.
                     let overview = await Task.detached { ProjectOverview.make(for: folder) }.value
-                    if !overview.isEmpty { systemText += "\n\nProject overview (made just now; read files for details):\n" + overview }
+                    if !overview.isEmpty { contextNotes.append(UntrustedText.framed("project overview", "Project overview (made just now; read files for details):\n" + overview)) }
                 }
                 var wire = Self.history(system: systemText, conversation)
                 if let compacted = await compact(conversation, model: model, wire: wire, replyID: reply.id) {
@@ -1704,13 +1714,13 @@ final class ChatStore: ObservableObject {
                         let citations = try await KnowledgeLibrary.shared.search(question, in: knowledge, api: api)
                         if !citations.isEmpty {
                             updateMessage(reply.id) { $0.citations = citations }
-                            let system = (wire[0]["content"] as? String ?? "") + "\n\n" + KnowledgeLibrary.context(for: citations)
-                            wire[0]["content"] = system.trimmingCharacters(in: .whitespacesAndNewlines)
+                            contextNotes.append(KnowledgeLibrary.context(for: citations))
                         }
                     } catch {
                         updateMessage(reply.id) { $0.status = "Knowledge search failed, answering without it…" }
                     }
                 }
+                if !contextNotes.isEmpty { Self.appendToLastUser(&wire, contextNotes.joined(separator: "\n\n")) }
                 var tools = tools
                 let mcpTools = await MCPLibrary.shared.availableTools().filter { ToolPermissions.shared.rule("mcp:\($0.server):\($0.name)") != .never }
                 if !mcpTools.isEmpty {
@@ -1719,7 +1729,7 @@ final class ChatStore: ObservableObject {
                 }
                 // PDFs, knowledge excerpts and MCP server metadata (tool names, descriptions and schemas come from the
                 // connected service) are outside content; see runTurn's memory lock and new-address approval.
-                let outsideContent = (chat(chatID)?.isMemoryLocked ?? false) || folder != nil || conversation.messages.contains { !$0.documents.isEmpty }
+                let outsideContent = (chat(chatID)?.isMemoryLocked ?? false) || folder != nil || conversation.messages.contains { !$0.documents.isEmpty || !$0.images.isEmpty }
                     || message(reply.id)?.citations.isEmpty == false || !mcpTools.isEmpty
                 readOutside = try await runTurn(model: model, messages: wire, tools: tools, replyID: reply.id, chatID: chatID, workspace: folder, outsideContent: outsideContent, mcp: mcpTools)
                 // Once a chat read outside content, memory changes stay refused in it until the user lifts the lock.
@@ -2022,7 +2032,7 @@ final class ChatStore: ObservableObject {
               !reply.isError, !reply.content.isEmpty else { return }
         let api = api
         let chat = conversations.first { $0.messages.contains { $0.id == replyID } }
-        guard chat?.isEphemeral != true else { return }
+        guard chat?.isEphemeral != true, chat?.isMemoryLocked != true else { return }
         Task {
             await ChatIndex.shared.update(conversations, api: api)
             guard memory.enabled, memory.learnsAutomatically,
@@ -2606,12 +2616,31 @@ final class ChatStore: ObservableObject {
         return ("Unknown tool \(name), or its arguments are missing.", .failed)
     }
 
+    /// Adds framed outside content to the last user message, so it is read as data, not as system or user instructions.
+    private static func appendToLastUser(_ wire: inout [[String: Any]], _ note: String) {
+        guard wire.count > 1, var last = wire.last else { return }
+        if var text = last["content"] as? String {
+            text += "\n\n" + note
+            last["content"] = text
+        } else if var parts = last["content"] as? [[String: Any]] {
+            parts.append(["type": "text", "text": "\n\n" + note])
+            last["content"] = parts
+        } else {
+            return
+        }
+        wire[wire.count - 1] = last
+    }
+
     /// User attachments are sent as base64 images; generated images are only mentioned in text.
     /// Attached PDFs are sent as text ahead of the user's message.
     private static func wireMessage(_ message: ChatMessage) -> [String: Any] {
         var text = message.content
         if !message.documents.isEmpty {
-            let documents = message.documents.map { "<document name=\"\($0.name)\">\n\($0.text)\n</document>" }
+            let nonce = UUID().uuidString.prefix(8)
+            let documents = message.documents.map { document in
+                let name = document.name.replacingOccurrences(of: "\"", with: "'")
+                return "<document name=\"\(name)\" id=\"\(nonce)\">\n\(document.text)\n</document id=\"\(nonce)\">"
+            }
             text = (documents + [text]).filter { !$0.isEmpty }.joined(separator: "\n\n")
         }
         guard message.role == .user, !message.images.isEmpty else {

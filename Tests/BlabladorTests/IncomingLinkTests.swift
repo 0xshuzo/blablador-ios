@@ -14,13 +14,13 @@ final class IncomingLinkTests: XCTestCase {
         XCTAssertEqual(share?.locked, true, "text from a link starts the chat memory-locked")
     }
 
-    func testNewLinkFillsTheComposerUnlocked() {
+    func testNewLinkFillsTheComposerLocked() {
         let siri = SiriCommandCenter.shared
         _ = siri.claimShare()
         siri.open(URL(string: "blablador://new?text=Hello")!)
         let share = siri.claimShare()
         XCTAssertEqual(share?.text, "Hello")
-        XCTAssertEqual(share?.locked, false)
+        XCTAssertEqual(share?.locked, true, "text from a link starts the chat memory-locked")
     }
 
     func testTalkLinkOpensVoiceModeWithoutQuestion() {
