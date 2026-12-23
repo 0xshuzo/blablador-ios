@@ -18,21 +18,40 @@ final class ShareModel: ObservableObject {
     private var files: [(name: String, data: Data)] = []
     var done: (Bool) -> Void = { _ in }
 
+    /// Shared items above this size (each and in total) are skipped rather than loaded into the extension's memory.
+    private static let maxItemBytes = 20 * 1024 * 1024
+    private static let maxTotalBytes = 40 * 1024 * 1024
+    private var totalBytes = 0
+
+    private func accept(_ name: String, _ data: Data) {
+        guard data.count <= Self.maxItemBytes, totalBytes + data.count <= Self.maxTotalBytes else {
+            error = "\(name) is too large to share (limit 20 MB per item)."
+            return
+        }
+        totalBytes += data.count
+        files.append((name, data))
+    }
+
     func load(_ items: [NSExtensionItem]) async {
         for provider in items.flatMap({ $0.attachments ?? [] }) {
             do {
                 if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
                    let url = try await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) as? URL {
-                    files.append((url.lastPathComponent, try Data(contentsOf: url)))
+                    let data = try await Task.detached(priority: .userInitiated) {
+                        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                        guard size <= Self.maxItemBytes else { throw CocoaError(.fileReadTooLarge) }
+                        return try Data(contentsOf: url)
+                    }.value
+                    accept(url.lastPathComponent, data)
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
                           let url = try await provider.loadItem(forTypeIdentifier: UTType.url.identifier) as? URL {
                     text.append(url.absoluteString)
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                     let data = try await loadData(provider, UTType.image.identifier)
-                    files.append(("Photo \(files.count + 1).\(provider.registeredContentTypes.first(where: { $0.conforms(to: .image) })?.preferredFilenameExtension ?? "jpg")", data))
+                    accept("Photo \(files.count + 1).\(provider.registeredContentTypes.first(where: { $0.conforms(to: .image) })?.preferredFilenameExtension ?? "jpg")", data)
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) {
-                    files.append((provider.suggestedName.map { $0.hasSuffix(".pdf") ? $0 : $0 + ".pdf" } ?? "Document.pdf",
-                                  try await loadData(provider, UTType.pdf.identifier)))
+                    let data = try await loadData(provider, UTType.pdf.identifier)
+                    accept(provider.suggestedName.map { $0.hasSuffix(".pdf") ? $0 : $0 + ".pdf" } ?? "Document.pdf", data)
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
                           let string = try await provider.loadItem(forTypeIdentifier: UTType.plainText.identifier) as? String {
                     text.append(string)

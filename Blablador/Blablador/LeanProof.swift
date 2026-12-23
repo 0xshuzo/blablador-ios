@@ -179,17 +179,29 @@ final class LeanProof: ObservableObject {
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
         process.standardError = err
-        err.fileHandleForReading.readabilityHandler = { handle in _ = handle.availableData }
+        // The readability handler and the termination handler both touch the pipe's FileHandle; serialize them so only
+        // one reads it at a time and the drain happens after the handler is cleared.
+        let pipeLock = NSLock()
+        err.fileHandleForReading.readabilityHandler = { handle in
+            pipeLock.lock()
+            defer { pipeLock.unlock() }
+            _ = handle.availableData
+        }
         out.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            pipeLock.lock()
             let data = handle.availableData
-            guard !data.isEmpty else { handle.readabilityHandler = nil; return }
+            if data.isEmpty { handle.readabilityHandler = nil }
+            pipeLock.unlock()
+            guard !data.isEmpty else { return }
             Task { @MainActor in self?.receive(data) }
         }
         process.terminationHandler = { [weak self] p in
             let status = p.terminationStatus
-            let rest = out.fileHandleForReading.readDataToEndOfFile()
+            pipeLock.lock()
             out.fileHandleForReading.readabilityHandler = nil
             err.fileHandleForReading.readabilityHandler = nil
+            let rest = out.fileHandleForReading.readDataToEndOfFile()
+            pipeLock.unlock()
             Task { @MainActor in
                 if !rest.isEmpty { self?.receive(rest) }
                 self?.finished(status: status)

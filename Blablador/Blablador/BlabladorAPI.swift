@@ -271,7 +271,18 @@ struct BlabladorAPI {
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "model": Self.ocrModel, "messages": [["role": "user", "content": content]], "max_tokens": 4096, "temperature": 0
         ])
-        let (data, response) = try await URLSession.shared.data(for: request)
+        // OCR responses are short; stream them with a 4 MB cap instead of loading an unbounded reply.
+        let (stream, response) = try await URLSession.shared.bytes(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            var text = ""
+            for try await line in stream.lines { text += line }
+            throw BlabladorAPIError.http(status: http.statusCode, body: text)
+        }
+        var data = Data()
+        for try await byte in stream {
+            if data.count >= 4 * 1024 * 1024 { throw BlabladorAPIError.http(status: 413, body: "OCR response too large") }
+            data.append(byte)
+        }
         try Self.validate(response, body: String(data: data.prefix(500), encoding: .utf8) ?? "")
         return try JSONDecoder().decode(Response.self, from: data).choices.first?.message.content ?? ""
     }
