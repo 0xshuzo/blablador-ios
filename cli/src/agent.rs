@@ -233,10 +233,19 @@ impl Agent {
 
     /// One user message and everything it leads to.
     pub fn turn(&mut self, input: &str, ui: &mut dyn Ui) -> Result<(), String> {
+        self.cancel.store(false, Ordering::Relaxed);
+        self.turn_inner(input, ui)
+    }
+
+    /// Like `turn`, but keeps a cancel that was already set (ACP's reader sets it as soon as the cancel line arrives).
+    pub fn turn_cancellable(&mut self, input: &str, ui: &mut dyn Ui) -> Result<(), String> {
+        self.turn_inner(input, ui)
+    }
+
+    fn turn_inner(&mut self, input: &str, ui: &mut dyn Ui) -> Result<(), String> {
         if self.system.is_none() {
             self.start();
         }
-        self.cancel.store(false, Ordering::Relaxed);
         self.turn += 1;
         let turn = self.turn;
         if let Some(me) = &self.registered {

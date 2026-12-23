@@ -444,16 +444,14 @@ fn no_voter_reason(order: &[String], listed: bool) -> String {
     )
 }
 
-/// What may approve a check command that bash would ask about: the user's own words and the recipes' own checks — the
-/// team's check and every fixed unit's, which the recipe's author wrote and the user saw before installing it. The words
-/// are this team's task for a team the conversation started; a sub-team is handed its root's (`Plan::approvals`), so its
-/// own task — a planner's goal and the handoffs it was given — approves nothing. A goal or check a planner wrote never
-/// approves anything: a planner could otherwise run, as a check, a command its workers could not.
+/// What may approve a check command that bash would ask about: the user's own message (captured when the user wrote it,
+/// `Plan::approvals`) and the recipes' own checks — the team's check and every fixed unit's, which the recipe's author
+/// wrote and the user saw before installing it. A sub-team is handed its root's approvals, so its own task — a planner's
+/// goal and the handoffs it was given — approves nothing. `plan.task` is the model-authored `team_start` argument and is
+/// never an approval, nor is any goal or check a planner wrote.
 pub(super) fn approvals(plan: &Plan) -> Vec<String> {
-    let mut out = match &plan.approvals {
-        Some(root) => root.clone(),
-        None => vec![plan.task.clone()],
-    };
+    // Never `plan.task`: for a root team that text is the model's `team_start` argument, not the user's words.
+    let mut out = plan.approvals.clone().unwrap_or_default();
     out.push(plan.check.clone());
     if let Some(spec) = &plan.spec {
         out.extend(spec.units.iter().map(|u| u.check.clone()));
@@ -1186,6 +1184,10 @@ mod tests {
             units: vec![fixed, planners],
             ..Plan::default()
         };
+        // The model-authored team_start task is never an approval on its own.
+        let no_words = approvals(&plan);
+        assert!(!named("make test", &no_words), "the team_start task approves nothing: {no_words:?}");
+        plan.approvals = Some(vec!["the user's own words: `make test`".into()]);
         let ok = approvals(&plan);
         for cmd in ["make test", "cargo test", "cargo clippy", "npm test"] {
             assert!(named(cmd, &ok), "{cmd} is the user's or a recipe's: {ok:?}");
