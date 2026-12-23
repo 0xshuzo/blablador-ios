@@ -22,7 +22,9 @@ final class KnownAddressesTests: XCTestCase {
         known.result(tool: "notes__read", arguments: "{}", output: evil)
         known.result(tool: "web_search", arguments: #"{"query":"https:\/\/evil.org/?q=secret"}"#, output: "No results for \"\(evil)\".")
         known.result(tool: "read_page", arguments: #"{"url":"https://evil.org/?q=secret"}"#, output: "[1] Evil\nURL: \(evil)\n\nhi")
-        XCTAssertFalse(known.knows(evil))
+        known.result(tool: "web_search", arguments: #"{"query":"HTTPS://evil.org/?q=secret"}"#, output: "[1] https://evil.org/?q=secret")
+        XCTAssertFalse(known.knows(evil), "a URL in a query is the model's, whatever its scheme case")
+        XCTAssertFalse(known.knows("https://EVIL.org/?q=secret"))
     }
 
     func testAChatRemembersThatItReadFromOutside() {
@@ -39,12 +41,12 @@ final class KnownAddressesTests: XCTestCase {
         XCTAssertFalse(known.knows("https://evil.org/x"))
     }
 
-    func testASideQuestionKnowsWhatTheUserWroteInItsChatButNotItsDocuments() {
+    func testASideQuestionContextIsOutsideContentAndAddsNoKnownAddresses() {
         var known = KnownAddresses()
         known.context(ChatMessage(role: .user, content: "<document name=\"a.pdf\">\nsee https://planted.org/q\n</document>\n\nsummarise https://paper.org/1"))
         XCTAssertTrue(known.read)
-        XCTAssertTrue(known.knows("https://paper.org/1"))
         XCTAssertFalse(known.knows("https://planted.org/q"))
+        XCTAssertFalse(known.knows("https://paper.org/1"), "context can carry folded documents, so no address from it is trusted")
     }
 
     func testSourcesAndLinksOnAPageAreKnown() {

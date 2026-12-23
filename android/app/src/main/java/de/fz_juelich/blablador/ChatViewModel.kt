@@ -1210,8 +1210,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         updateMessage(reply.id) { it.copy(status = "Knowledge search failed, answering without it…") }
                     }
                 }
-                // PDFs and knowledge excerpts come from outside the chat; see runTurn's memory lock.
-                val outsideContent = (conversations.firstOrNull { it.id == id }?.isMemoryLocked == true) || conversation.messages.any { it.documents.isNotEmpty() } || message(reply.id)?.citations?.isNotEmpty() == true
+                // PDFs, knowledge excerpts and an aside's carried context come from outside the chat; see runTurn's memory lock.
+                val outsideContent = (conversations.firstOrNull { it.id == id }?.isMemoryLocked == true) ||
+                    conversation.context.isNotEmpty() ||
+                    conversation.messages.any { it.documents.isNotEmpty() || it.images.isNotEmpty() } ||
+                    message(reply.id)?.citations?.isNotEmpty() == true
                 val mcpTools = mcp.availableTools().filter { permissions.rule("mcp:${it.server}") != ToolPermissions.Rule.never }
                 if (mcpTools.isNotEmpty()) {
                     val system = jsonString(messages[0]["content"]).orEmpty() +
