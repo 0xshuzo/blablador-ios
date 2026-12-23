@@ -517,12 +517,11 @@ struct KnownAddresses {
         }
     }
 
-    /// Takes in a message from the chat a side question was asked in. Attached documents were folded into its text
-    /// there, so they are left out: somebody else wrote them.
+    /// Takes in a message from the chat a side question was asked in. Its text can carry folded documents, which
+    /// cannot be delimited reliably (a document may contain `</document>`), so the context is outside content and
+    /// contributes no known addresses: the model asks once for any address it opens from it.
     mutating func context(_ message: ChatMessage) {
         read = true
-        guard message.role == .user else { return }
-        user(message.content.replacingOccurrences(of: #"<document [^>]*>[\s\S]*?</document[^>]*>"#, with: "", options: .regularExpression))
     }
 
     /// Whether what this tool returned may have been written by somebody outside: any tool but those that only
@@ -566,10 +565,17 @@ struct KnownAddresses {
         known.contains(Self.normal(url.trimmingCharacters(in: .whitespacesAndNewlines)))
     }
 
-    /// An address as compared: without its fragment, which is never sent, and without a closing slash.
+    /// An address as compared: scheme and host lowercased, without its fragment or a closing slash.
     static func normal(_ url: String) -> String {
         var url = String(url.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
         while url.hasSuffix("/") { url.removeLast() }
+        if let schemeEnd = url.range(of: "://") {
+            let scheme = url[..<schemeEnd.lowerBound].lowercased()
+            let rest = url[schemeEnd.upperBound...]
+            let hostEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" }) ?? rest.endIndex
+            let host = rest[..<hostEnd].lowercased()
+            return scheme + "://" + host + rest[hostEnd...]
+        }
         return url
     }
 
@@ -580,10 +586,11 @@ struct KnownAddresses {
         for word in text.components(separatedBy: stops) where !word.isEmpty {
             var found = false
             var rest = word[...]
-            while let range = rest.range(of: "http") {
+            while let range = rest.range(of: "http", options: .caseInsensitive) {
                 let url = word[range.lowerBound...]
                 rest = word[range.upperBound...]
-                guard url.hasPrefix("http://") || url.hasPrefix("https://") else { continue }
+                let scheme = url.prefix(8).lowercased()
+                guard scheme.hasPrefix("http://") || scheme.hasPrefix("https://") else { continue }
                 found = true
                 out.insert(normal(String(url.split(whereSeparator: { $0 == ")" || $0 == "]" }).first ?? url)))
                 var shorter = url

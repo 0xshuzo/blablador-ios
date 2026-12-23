@@ -55,13 +55,13 @@ class KnownAddresses {
     }
 
     /**
-     * The chat a side question was asked in, kept with it. Attached documents were folded into the user's text there,
-     * so they are left out: somebody else wrote them.
+     * The chat a side question was asked in, kept with it. Its text can carry folded documents, which cannot be
+     * delimited reliably (a document may contain `</document>`), so the context is outside content and contributes no
+     * known addresses: the model asks once for any address it opens from it.
      */
     fun context(messages: List<ChatMessage>) = apply {
         if (messages.isEmpty()) return@apply
         read = true
-        messages.filter { it.role == ChatRole.user }.forEach { user(it.content.replace(Regex("<document name=\"[^\"]*\">[\\s\\S]*?</document>"), "")) }
     }
 
     companion object {
@@ -85,8 +85,18 @@ class KnownAddresses {
             return addresses(asked.toString(), bare = true) + addresses(asked.toString().replace("\\/", "/"), bare = true)
         }
 
-        /** An address as compared: without its fragment, which is never sent, and without a closing slash. */
-        fun normal(url: String) = url.substringBefore('#').trimEnd('/')
+        /** An address as compared: scheme and host lowercased, without its fragment or a closing slash. */
+        fun normal(url: String): String {
+            var clean = url.substringBefore('#').trimEnd('/')
+            val at = clean.indexOf("://")
+            if (at >= 0) {
+                val scheme = clean.substring(0, at).lowercase()
+                val rest = clean.substring(at + 3)
+                val hostEnd = rest.indexOfFirst { it == '/' || it == '?' }.let { if (it < 0) rest.length else it }
+                return scheme + "://" + rest.substring(0, hostEnd).lowercase() + rest.substring(hostEnd)
+            }
+            return clean
+        }
 
         /** The web addresses written in a text. Where one ends is a guess in prose and Markdown, so each reading counts. */
         fun addresses(text: String, bare: Boolean): Set<String> {
@@ -94,10 +104,10 @@ class KnownAddresses {
             for (word in text.split(Regex("[\\s<>\"`|]+"))) {
                 if (word.isEmpty()) continue
                 var found = false
-                var at = word.indexOf("http")
+                var at = word.indexOf("http", ignoreCase = true)
                 while (at >= 0) {
                     val url = word.substring(at)
-                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                    if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
                         found = true
                         out += normal(url.split(')', ']').first())
                         var shorter = url
@@ -107,7 +117,7 @@ class KnownAddresses {
                             out += normal(shorter)
                         }
                     }
-                    at = word.indexOf("http", at + 4)
+                    at = word.indexOf("http", at + 4, ignoreCase = true)
                 }
                 // People write example.org for https://example.org.
                 if (bare && !found && '.' in word) out += normal("https://" + word.trim { it in ".,;:!?()[]'" })

@@ -24,7 +24,9 @@ class KnownAddressesTest {
         known.result("notes__read", "{}", evil)
         known.result("web_search", """{"query":"https:\/\/evil.org/?q=secret"}""", "No results for \"$evil\".")
         known.result("read_page", """{"url":"https://evil.org/?q=secret"}""", "[1] Evil\nURL: $evil\n\nhi")
+        known.result("web_search", """{"query":"HTTPS://evil.org/?q=secret"}""", "[1] https://evil.org/?q=secret")
         assertFalse(known.knows(evil))
+        assertFalse(known.knows("https://EVIL.org/?q=secret"))
     }
 
     @Test
@@ -40,12 +42,12 @@ class KnownAddressesTest {
     }
 
     @Test
-    fun aSideQuestionKnowsWhatTheUserWroteInItsChatButNotItsDocuments() {
+    fun aSideQuestionContextIsOutsideContentAndAddsNoKnownAddresses() {
         val known = KnownAddresses().context(listOf(de.fz_juelich.blablador.data.ChatMessage(role = de.fz_juelich.blablador.data.ChatRole.user,
             content = "<document name=\"a.pdf\">\nsee https://planted.org/q\n</document>\n\nsummarise https://paper.org/1")))
         assertTrue(known.read)
-        assertTrue(known.knows("https://paper.org/1"))
         assertFalse(known.knows("https://planted.org/q"))
+        assertFalse(known.knows("https://paper.org/1"))
     }
 
     @Test
