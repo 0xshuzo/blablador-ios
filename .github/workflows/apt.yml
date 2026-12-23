@@ -61,8 +61,8 @@ jobs:
             -p "Blablador-$VERSION-linux-x86_64.tar.gz" \
             -p "Blablador-$VERSION-linux-arm64.tar.gz"
           # The same bytes the release lists in SHA256SUMS.txt, which the release key signed (the key stays on the
-          # maintainer's computer; its public half is pinned here, in docs/install.sh, cli/src/update.rs and
-          # .github/workflows/blablador-review.yml).
+          # maintainer's computer; its public half is pinned here, in docs/install.sh, cli/src/update.rs and the
+          # Blablador review workflows (GitHub and GitLab).
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -p SHA256SUMS.txt.sig -D assets
           printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'MCowBQYDK2VwAyEA3RToPfuQjc1+/aNqURGfXUvZKffOha8gGXRRA2tDZiY=' '-----END PUBLIC KEY-----' > release.pem
           openssl base64 -d -A -in assets/SHA256SUMS.txt.sig -out signature.bin
