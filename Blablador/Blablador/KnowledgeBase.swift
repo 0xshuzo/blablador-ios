@@ -255,12 +255,12 @@ final class KnowledgeLibrary: ObservableObject {
             let page = citation.page.map { ", page \($0)" } ?? ""
             return "[K\(index + 1)] \(citation.document)\(page):\n\(citation.text)"
         }
-        return """
+        return UntrustedText.framed("knowledge base", """
         Excerpts from the user's knowledge base that may be relevant to the latest message. \
         Use them to answer and cite them inline as [K1], [K2]. If they don't contain the answer, say so instead of guessing.
 
         \(passages.joined(separator: "\n\n"))
-        """
+        """)
     }
 
     // MARK: - Storage

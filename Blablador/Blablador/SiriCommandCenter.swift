@@ -45,7 +45,7 @@ final class SiriCommandCenter: ObservableObject {
     func takeInbox() {
         let items = ShareInbox.take()
         guard !items.isEmpty else { return }
-        share(text: items.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n"), files: items.flatMap(\.files))
+        share(text: items.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n"), files: items.flatMap(\.files), locked: true)
     }
 
     /// Opened files, and links: blablador://ask?q=… and blablador://new?text=… fill a new chat's composer and
@@ -65,7 +65,7 @@ final class SiriCommandCenter: ObservableObject {
         case "ask": share(text: value("q"), locked: true)
         // Voice mode opens without a question from the link; the microphone listens for what the user says.
         case "talk": NotificationCenter.default.post(name: VoiceConversation.open, object: nil)
-        case "new": share(text: [value("text"), value("url")].filter { !$0.isEmpty }.joined(separator: "\n"))
+        case "new": share(text: [value("text"), value("url")].filter { !$0.isEmpty }.joined(separator: "\n"), locked: true)
         // The approval page's "Back to the app" after a key hand-off: opening the link brought the app forward,
         // and the key arrives by the app's own polling, never in the link.
         case "key": break
