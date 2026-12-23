@@ -249,6 +249,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val imageModelName get() = BlabladorApi.IMAGE_MODELS.firstOrNull { it.first == imageModel }?.second ?: imageModel
 
     init {
+        // The endpoint must be the saved one before the first request: refresh() below uses the stored API key.
+        BlabladorApi.endpoint = settings.endpoint
         // Scheduled tasks run while the app is open; an alarm at each time brings it back.
         viewModelScope.launch { while (true) { delay(30_000); checkTasks() } }
         tasks.scheduleAlarm()
@@ -460,7 +462,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 // Photos often come without an extension; the attachment code goes by name.
                 val named = if ('.' !in name && type.startsWith("image/")) "$name.${type.substringAfter('/')}" else name
                 val file = java.io.File(folder, named.replace('/', '_'))
-                app.contentResolver.openInputStream(uri)?.use { input -> file.outputStream().use { input.copyTo(it) } } ?: return@runCatching null
+                app.contentResolver.openInputStream(uri)?.use { input -> file.outputStream().use { copyLimited(input, it) } } ?: return@runCatching null
                 file
             }.getOrNull()
         }
@@ -608,7 +610,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     /** Stores a data file (CSV, Excel, JSON…) for Python and returns it as an attachment. */
     suspend fun attachDataFile(uri: android.net.Uri, name: String): DocumentAttachment = withContext(Dispatchers.IO) {
         val app = getApplication<Application>()
-        val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("Couldn't open $name.")
+        val bytes = app.contentResolver.openInputStream(uri)?.use { readLimited(it) } ?: throw IllegalStateException("Couldn't open $name.")
         DataFiles.attach(app, name, bytes)
     }
 
@@ -1583,7 +1585,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val started = System.currentTimeMillis()
                 var traced = TraceCall(tool = call.name, arguments = call.arguments)
                 updateMessage(replyId) { m -> m.copy(trace = m.trace?.let { it.copy(calls = it.calls + traced) }) }
-                val (output, state) = execute(call.name, arguments, replyId, chatId, mcpTools, outsideContent, known)
+                // The model may name a tool that was not offered for this chat (disabled, disappearing, absent): it is
+                // not run, whatever the model says.
+                val offered = tools.mapNotNull { (it["function"] as? JsonObject)?.get("name")?.let(::jsonString) }.toSet()
+                val (output, state) = if (call.name in offered) {
+                    execute(call.name, arguments, replyId, chatId, mcpTools, outsideContent, known)
+                } else {
+                    "The tool ${call.name} is not available in this chat, so it was not run." to StepState.denied
+                }
                 // Groups the model just turned on are sent from the next request of this turn on.
                 if (call.name == ToolChoice.NAME && state == StepState.done) {
                     val sent = tools.mapNotNull { (it["function"] as? JsonObject)?.get("name")?.let(::jsonString) }.toSet()
@@ -1624,6 +1633,27 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (ToolChoice.documents in groups) add(DocumentTools.tool)
         if (ToolChoice.schedule in groups) add(ScheduledTask.tool)
         if (ToolChoice.skills in groups) add(Tools.suggestSkill)
+    }
+
+    /** Refuses a content-URI or file read larger than this, instead of loading an unbounded file into memory. */
+    private val maxAttachmentBytes = 100 * 1024 * 1024
+
+    private fun readLimited(input: java.io.InputStream, limit: Int = maxAttachmentBytes): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        copyLimited(input, out, limit)
+        return out.toByteArray()
+    }
+
+    private fun copyLimited(input: java.io.InputStream, output: java.io.OutputStream, limit: Int = maxAttachmentBytes) {
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > limit) throw IllegalStateException("The file is larger than ${limit / (1024 * 1024)} MB.")
+            output.write(buffer, 0, read)
+        }
     }
 
     /** Runs one tool call after checking its permission, and returns what goes back to the model. */
