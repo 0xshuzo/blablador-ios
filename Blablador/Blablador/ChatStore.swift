@@ -1469,8 +1469,9 @@ final class ChatStore: ObservableObject {
         }
         let shown = (try? JSONSerialization.data(withJSONObject: arguments, options: [.prettyPrinted, .sortedKeys]))
             .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-        if ToolPermissions.shared.rule("mcp:\(tool.server)") != .allow { updateMessage(replyID) { $0.status = "Waiting for approval…" } }
-        guard await authorize("mcp:\(tool.server)", chat: chatID, title: "Let \(server?.name ?? "this server") use \(tool.name)?", detail: shown, icon: "puzzlepiece.extension") else {
+        let permission = "mcp:\(tool.server):\(tool.name)"
+        if ToolPermissions.shared.rule(permission) != .allow { updateMessage(replyID) { $0.status = "Waiting for approval…" } }
+        guard await authorize(permission, chat: chatID, title: "Let \(server?.name ?? "this server") use \(tool.name)?", detail: shown, icon: "puzzlepiece.extension") else {
             finish(.denied, "Not run.")
             return ("The user declined this tool call. Ask what to do instead or continue without it.", .denied)
         }
@@ -1705,7 +1706,7 @@ final class ChatStore: ObservableObject {
                 let outsideContent = (chat(chatID)?.isMemoryLocked ?? false) || folder != nil || conversation.messages.contains { !$0.documents.isEmpty }
                     || message(reply.id)?.citations.isEmpty == false
                 var tools = tools
-                let mcpTools = await MCPLibrary.shared.availableTools().filter { ToolPermissions.shared.rule("mcp:\($0.server)") != .never }
+                let mcpTools = await MCPLibrary.shared.availableTools().filter { ToolPermissions.shared.rule("mcp:\($0.server):\($0.name)") != .never }
                 if !mcpTools.isEmpty {
                     tools += mcpTools.map(\.definition)
                     wire[0]["content"] = (wire[0]["content"] as? String ?? "") + "\n\nTools named <service>__<tool> belong to services the user connected (MCP). Use them when they fit the request."
