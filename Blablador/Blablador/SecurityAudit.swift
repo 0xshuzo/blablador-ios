@@ -338,10 +338,16 @@ final class SecurityAudit: ObservableObject {
                 guard response == .OK, !panel.urls.isEmpty else { return }
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 let file = dir.appendingPathComponent("extras")
-                let existing = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
                 let added = panel.urls.map(\.path).joined(separator: "\n") + "\n"
-                let text = existing.isEmpty || existing.hasSuffix("\n") ? existing + added : existing + "\n" + added
-                try? text.write(to: file, atomically: true, encoding: .utf8)
+                // Append only: the audit (or a terminal answer) may be writing to the same file.
+                if !FileManager.default.fileExists(atPath: file.path) {
+                    FileManager.default.createFile(atPath: file.path, contents: nil)
+                }
+                if let handle = try? FileHandle(forWritingTo: file) {
+                    defer { try? handle.close() }
+                    _ = try? handle.seekToEnd()
+                    try? handle.write(contentsOf: Data(added.utf8))
+                }
             }
         }
     }

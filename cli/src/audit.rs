@@ -169,6 +169,9 @@ struct State {
     /// Extra folders or files outside the target, selected at start or while the audit runs.
     #[serde(default)]
     extra: Vec<PathBuf>,
+    /// Signature of the `extras` file last read, so the watcher doesn't list extra folders every half second.
+    #[serde(skip)]
+    extra_sig: Option<(u64, u128)>,
 }
 
 /// Where audits keep their folders: a work folder each, `BLA_HOME/work/audit/<id>/`.
@@ -388,12 +391,16 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     let workers = if o.jobs > 0 { o.jobs } else { (state.lock().unwrap().roster.all().len() + 1) * per_model };
     let run = Runner { state: state.clone(), cancel: cancel.clone(), workers, per_model };
 
-    // Resuming an audit that had already passed hunting with new extra folders/files: add them as units and go back
+    // Resuming an audit past hunting with new extra folders/files (or orphaned units): add them as units and go back
     // to hunting only the unhunted ones, then verify and judge as usual.
-    if (3..5).contains(&phase(&state)) && !cancel.load(Ordering::Relaxed) && refresh_extra(&state) {
-        let mut s = state.lock().unwrap();
-        s.phase = 2;
-        s.save();
+    if (3..5).contains(&phase(&state)) && !cancel.load(Ordering::Relaxed) {
+        refresh_extra(&state);
+        if run.has_unhunted() {
+            let mut s = state.lock().unwrap();
+            s.phase = 2;
+            s.planned = false;
+            s.save();
+        }
     }
 
     if phase(&state) == 0 {
@@ -412,10 +419,9 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         run.map(&files);
         advance(&state, 2);
     }
-    let watch_stop = Arc::new(AtomicBool::new(false));
-    let watcher = (phase(&state) == 2 && !cancel.load(Ordering::Relaxed)).then(|| {
+    let start_watcher = |state: &Arc<Mutex<State>>, stop: &Arc<AtomicBool>| {
         let state = state.clone();
-        let stop = watch_stop.clone();
+        let stop = stop.clone();
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
@@ -425,39 +431,60 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
                 refresh_extra(&state);
             }
         })
-    });
-    if phase(&state) == 2 && !cancel.load(Ordering::Relaxed) {
-        loop {
-            refresh_extra(&state);
-            let before = state.lock().unwrap().hunted.len();
-            let ran = run.hunt();
-            let after = state.lock().unwrap().hunted.len();
-            if cancel.load(Ordering::Relaxed) || !ran || after == before {
-                break;
+    };
+    let watch_stop = Arc::new(AtomicBool::new(false));
+    let mut watcher = ((2..5).contains(&phase(&state)) && !cancel.load(Ordering::Relaxed)).then(|| start_watcher(&state, &watch_stop));
+    loop {
+        if phase(&state) == 2 && !cancel.load(Ordering::Relaxed) {
+            loop {
+                refresh_extra(&state);
+                let before = state.lock().unwrap().hunted.len();
+                let ran = run.hunt();
+                let after = state.lock().unwrap().hunted.len();
+                if cancel.load(Ordering::Relaxed) || !ran || after == before {
+                    break;
+                }
+            }
+            if !cancel.load(Ordering::Relaxed) {
+                advance(&state, 3);
             }
         }
-        if !cancel.load(Ordering::Relaxed) {
-            advance(&state, 3);
+        if phase(&state) == 3 && !cancel.load(Ordering::Relaxed) {
+            run.verify();
+            if !cancel.load(Ordering::Relaxed) {
+                advance(&state, 4);
+            }
         }
+        if phase(&state) == 4 && !cancel.load(Ordering::Relaxed) {
+            run.judge();
+            if !cancel.load(Ordering::Relaxed) && !state.lock().unwrap().planned {
+                run.plan();
+            }
+            // No more concurrent extras while deciding whether to finish; a last synchronous poll catches paths
+            // written just before the watcher stopped.
+            watch_stop.store(true, Ordering::Relaxed);
+            if let Some(w) = watcher.take() {
+                let _ = w.join();
+            }
+            refresh_extra(&state);
+            if !cancel.load(Ordering::Relaxed) && run.has_unhunted() {
+                let mut s = state.lock().unwrap();
+                s.phase = 2;
+                s.planned = false;
+                s.save();
+                watch_stop.store(false, Ordering::Relaxed);
+                watcher = Some(start_watcher(&state, &watch_stop));
+                continue;
+            }
+            if !cancel.load(Ordering::Relaxed) {
+                advance(&state, 5);
+            }
+        }
+        break;
     }
     watch_stop.store(true, Ordering::Relaxed);
     if let Some(watcher) = watcher {
         let _ = watcher.join();
-    }
-    if phase(&state) == 3 && !cancel.load(Ordering::Relaxed) {
-        run.verify();
-        if !cancel.load(Ordering::Relaxed) {
-            advance(&state, 4);
-        }
-    }
-    if phase(&state) == 4 && !cancel.load(Ordering::Relaxed) {
-        run.judge();
-        if !cancel.load(Ordering::Relaxed) && !state.lock().unwrap().planned {
-            run.plan();
-        }
-        if !cancel.load(Ordering::Relaxed) {
-            advance(&state, 5);
-        }
     }
     let s = state.lock().unwrap().clone();
     if s.phase < 5 {
@@ -953,8 +980,19 @@ fn all_files(state: &State) -> Vec<(String, u64)> {
 /// the state and tells the chats what was added. Safe to call from the watcher thread.
 fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
     let dir = state.lock().unwrap().dir();
-    let from_file = read_extra_file(&dir);
+    let sig = std::fs::metadata(dir.join("extras"))
+        .ok()
+        .map(|m| {
+            let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            (m.len(), modified)
+        })
+        .unwrap_or((0, 0));
     let mut s = state.lock().unwrap();
+    if s.extra_sig == Some(sig) {
+        return false;
+    }
+    s.extra_sig = Some(sig);
+    let from_file = read_extra_file(&dir);
     let mut extra_changed = false;
     for p in from_file {
         if !s.extra.contains(&p) {
@@ -1239,6 +1277,26 @@ impl Runner {
         s.threat_model = threat_model;
         s.units = units;
         say(&format!("  {} units", s.units.len()));
+    }
+
+    /// Whether some unit has a hunting job that has not been answered yet and the budget still allows one.
+    fn has_unhunted(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        if s.budget <= s.hunted.len() || s.roster.all().is_empty() {
+            return false;
+        }
+        for (ui, u) in s.units.iter().enumerate() {
+            for (li, lens) in lenses_for(u, &s.focus).into_iter().enumerate() {
+                let copies = if u.priority >= 4 && li < 2 { 2 } else { 1 };
+                for c in 0..copies {
+                    let key = format!("hunt-{ui}-{lens}-{c}");
+                    if !s.hunted.contains(&key) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn hunt(&self) -> bool {

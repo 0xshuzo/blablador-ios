@@ -2932,27 +2932,33 @@ impl eframe::App for App {
         }
         self.follow_audit();
         if let Some(dir) = self.audit.take_extras_prompt() {
-            if let Some(paths) = rfd::FileDialog::new()
-                .set_title("Extra folders or files to audit (optional)")
-                .pick_files_or_folders()
-            {
-                if !paths.is_empty() {
-                    let file = dir.join("extras");
-                    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                    for path in paths {
-                        text.push_str(&path.to_string_lossy());
-                        text.push('\n');
-                    }
-                    let _ = std::fs::create_dir_all(&dir);
-                    if let Err(e) = std::fs::write(&file, text) {
-                        self.error = Some(format!("Couldn't add extra folders to the audit: {e}"));
+            // Non-blocking: the picker runs on the async runtime, the UI keeps painting and the audit keeps reading.
+            let events = self.events.clone();
+            self.runtime.spawn(async move {
+                use std::io::Write;
+                let picked = rfd::AsyncFileDialog::new()
+                    .set_title("Extra folders to audit (optional)")
+                    .pick_folders()
+                    .await;
+                if let Some(handles) = picked {
+                    let paths: Vec<std::path::PathBuf> = handles.into_iter().map(|h| h.path().to_path_buf()).collect();
+                    if !paths.is_empty() {
+                        let result = (|| -> std::io::Result<()> {
+                            std::fs::create_dir_all(&dir)?;
+                            // Append only: the audit (or a terminal answer) may be writing to the same file.
+                            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("extras"))?;
+                            for path in paths {
+                                writeln!(file, "{}", path.to_string_lossy())?;
+                            }
+                            Ok(())
+                        })();
+                        if let Err(e) = result {
+                            events.send(Event::Error(format!("Couldn't add extra folders to the audit: {e}")));
+                        }
                     }
                 }
-            }
-            ctx.request_repaint();
+                events.context.request_repaint();
+            });
         }
         self.follow_proof();
         // An answered card reaches bla on the next frame, even if nothing else moves.

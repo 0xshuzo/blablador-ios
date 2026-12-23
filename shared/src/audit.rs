@@ -408,6 +408,22 @@ fn s(v: &Value, key: &str) -> String {
     }
 }
 
+/// Resolves a reported path to one of the known files: exact match first, then a target-relative path with the same
+/// suffix, then any absolute extra file with that suffix. An empty known list accepts the path as written.
+fn resolve_known_file(file: &str, known_files: &[String]) -> Option<String> {
+    if known_files.is_empty() {
+        return Some(file.to_string());
+    }
+    if let Some(exact) = known_files.iter().find(|k| *k == file) {
+        return Some(exact.clone());
+    }
+    let suffix = format!("/{file}");
+    if let Some(relative) = known_files.iter().find(|k| !std::path::Path::new(k).is_absolute() && k.ends_with(&suffix)) {
+        return Some(relative.clone());
+    }
+    known_files.iter().find(|k| k.ends_with(&suffix)).cloned()
+}
+
 /// A hunter's findings. A finding without a file, a line and evidence is dropped: it is a guess, and checking guesses
 /// is where audits spend their money.
 pub fn parse_findings(answer: &str, finder: &str, lens: &str, known_files: &[String]) -> Vec<Finding> {
@@ -421,10 +437,7 @@ pub fn parse_findings(answer: &str, finder: &str, lens: &str, known_files: &[Str
             if file.is_empty() || line == 0 || evidence.len() < 8 {
                 return None;
             }
-            if !known_files.is_empty() && !known_files.iter().any(|k| k == &file || k.ends_with(&format!("/{file}"))) {
-                return None;
-            }
-            let file = known_files.iter().find(|k| *k == &file || k.ends_with(&format!("/{file}"))).cloned().unwrap_or(file);
+            let file = resolve_known_file(&file, known_files)?;
             Some(Finding {
                 id: String::new(),
                 title: s(f, "title"),
@@ -1004,6 +1017,17 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].file, "src/a.rs");
         assert_eq!(f[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn a_reported_suffix_prefers_the_target_file_over_an_extra_folder() {
+        let known = vec!["config/app.yaml".to_string(), "/extra/config/app.yaml".to_string()];
+        let answer = r#"[{"title":"Secret","severity":"high","file":"app.yaml","line":1,"evidence":"password = 'x'"}]"#;
+        let found = parse_findings(answer, "m1", "secrets", &known);
+        assert_eq!(found[0].file, "config/app.yaml", "relative target path wins over an extra absolute path");
+        let answer = r#"[{"title":"Secret","severity":"high","file":"/extra/config/app.yaml","line":1,"evidence":"password = 'x'"}]"#;
+        let found = parse_findings(answer, "m1", "secrets", &known);
+        assert_eq!(found[0].file, "/extra/config/app.yaml", "an exact extra path is kept");
     }
 
     #[test]
