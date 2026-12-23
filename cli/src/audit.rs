@@ -2118,12 +2118,12 @@ mod tests {
         let dotenv = dotenv.canonicalize().unwrap();
         let existing = list_files(&target);
         let extra = extra_files(&target, &[config.clone(), dotenv.clone(), target.clone()], &existing);
-        assert!(extra.iter().any(|(f, _)| f == &want_dotenv), "explicitly named dotenv is included: {extra:?}");
-        assert!(!extra.iter().any(|(f, _)| f.ends_with("config/.env")), "folder-scanned dotenv is excluded: {extra:?}");
-        assert!(extra.iter().any(|(f, _)| f.ends_with("/app.ini")), "gitignored ini config is still included: {extra:?}");
         let names: Vec<&str> = extra.iter().map(|(f, _)| f.as_str()).collect();
         let want_config = config.join("app.yaml").to_string_lossy().replace('\\', "/");
         let want_dotenv = dotenv.to_string_lossy().replace('\\', "/");
+        assert!(names.contains(&want_dotenv.as_str()), "explicitly named dotenv is included: {names:?}");
+        assert!(!extra.iter().any(|(f, _)| f.ends_with("config/.env")), "folder-scanned dotenv is excluded: {extra:?}");
+        assert!(extra.iter().any(|(f, _)| f.ends_with("/app.ini")), "gitignored ini config is still included: {extra:?}");
         assert!(names.contains(&want_config.as_str()), "{names:?}");
         assert!(names.iter().any(|n| n.ends_with("app.ini")), "ini config files are included: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with(".env")), "dotenv files are not swept in from a folder: {names:?}");
