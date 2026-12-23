@@ -680,9 +680,10 @@ impl App {
         let dir = dir.to_path_buf();
         let events = self.events.clone();
         let audit = self.audit.clone();
+        let generation = self.audit.generation();
         self.runtime.spawn(async move {
             use std::io::Write;
-            if !audit.running() {
+            if !audit.running() || audit.generation() != generation {
                 events.context.request_repaint();
                 return;
             }
@@ -703,6 +704,7 @@ impl App {
         let events = self.events.clone();
         let picking = self.audit_extras_picking.clone();
         let audit = self.audit.clone();
+        let generation = self.audit.generation();
         picking.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.runtime.spawn(async move {
             use std::io::Write;
@@ -713,7 +715,7 @@ impl App {
                 dialog.pick_files().await.map(|h| h.into_iter().map(|f| f.path().to_path_buf()).collect()).unwrap_or_default()
             };
             // The audit may have finished while the dialog was open: don't write into a finished audit's extras file.
-            if !picked.is_empty() && audit.running() {
+            if !picked.is_empty() && audit.running() && audit.generation() == generation {
                 let result = (|| -> std::io::Result<()> {
                     std::fs::create_dir_all(&dir)?;
                     // Append only: the audit (or a terminal answer) may be writing to the same file.
@@ -732,7 +734,9 @@ impl App {
                 }
             }
             // Release the buttons only after the paths were written, so Done cannot race ahead of the selection.
-            picking.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            if audit.generation() == generation {
+                picking.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
             events.context.request_repaint();
         });
     }
@@ -3039,6 +3043,7 @@ impl eframe::App for App {
         self.follow_audit();
         if let Some(dir) = self.audit.take_extras_prompt() {
             self.audit_extras_prompt = Some(dir);
+            self.audit_extras_picking.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         if !self.audit.running() {
             self.audit_extras_prompt = None;

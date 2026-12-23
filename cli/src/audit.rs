@@ -342,7 +342,9 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         }
     }
     if old_file_read {
-        let _ = std::fs::rename(state.dir().join("extras"), state.dir().join("extras.prev"));
+        let prev = state.dir().join("extras.prev");
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(state.dir().join("extras"), prev);
     }
     state.save();
     let lock_file = state.dir().join("running");
@@ -1082,7 +1084,12 @@ fn display_path(path: &Path) -> String {
 /// Kept out of `rules::is_code` so the main target does not start sending `.env` values to models by default.
 fn is_extra_config(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    name.starts_with(".env") || matches!(name.rsplit_once('.').map(|(_, e)| e), Some("env" | "ini" | "conf" | "cfg" | "properties"))
+    // Dotenv files are excluded from folder scans by default: they hold production secrets. Name one explicitly with
+    // --include to audit it.
+    if name.starts_with(".env") || name.ends_with(".env") || matches!(name.rsplit_once('.').map(|(_, e)| e), Some("env")) {
+        return false;
+    }
+    matches!(name.rsplit_once('.').map(|(_, e)| e), Some("ini" | "conf" | "cfg" | "properties"))
 }
 
 /// Files in an explicitly included folder, walked without gitignore filtering so a separate config repository keeps its
@@ -1366,13 +1373,23 @@ impl engine::Exec for Audit<'_> {
         // size limits and never grants a whole selected folder (which could hide ~/.ssh or .aws/credentials).
         let allow_file = {
             let s = self.runner.state.lock().unwrap();
-            let mut allowed: Vec<String> = s
-                .units
-                .iter()
-                .flat_map(|u| u.files.iter())
-                .filter(|f| Path::new(f).is_absolute())
-                .cloned()
-                .collect();
+            let target_c = s.target.canonicalize().unwrap_or_else(|_| s.target.clone());
+            let abs = |f: &str| {
+                let p = Path::new(f);
+                if p.is_absolute() {
+                    display_path(p)
+                } else {
+                    display_path(&target_c.join(p))
+                }
+            };
+            let mut allowed: Vec<String> = if s.units.is_empty() {
+                // The map runs before units exist: use the files it was given.
+                let mut files = list_files(&target_c);
+                files.extend(extra_files(&target_c, &s.extra, &files));
+                files.iter().map(|(f, _)| abs(f)).collect()
+            } else {
+                s.units.iter().flat_map(|u| u.files.iter()).map(|f| abs(f)).collect()
+            };
             // Explicitly named files stay readable even when they are already listed relative to the target.
             for p in &s.extra {
                 if p.is_file() {
@@ -2101,14 +2118,15 @@ mod tests {
         let dotenv = dotenv.canonicalize().unwrap();
         let existing = list_files(&target);
         let extra = extra_files(&target, &[config.clone(), dotenv.clone(), target.clone()], &existing);
-        assert!(extra.iter().any(|(f, _)| f.ends_with("/.env")), "gitignored extra config is still included: {extra:?}");
+        assert!(extra.iter().any(|(f, _)| f == &want_dotenv), "explicitly named dotenv is included: {extra:?}");
+        assert!(!extra.iter().any(|(f, _)| f.ends_with("config/.env")), "folder-scanned dotenv is excluded: {extra:?}");
         assert!(extra.iter().any(|(f, _)| f.ends_with("/app.ini")), "gitignored ini config is still included: {extra:?}");
         let names: Vec<&str> = extra.iter().map(|(f, _)| f.as_str()).collect();
         let want_config = config.join("app.yaml").to_string_lossy().replace('\\', "/");
         let want_dotenv = dotenv.to_string_lossy().replace('\\', "/");
         assert!(names.contains(&want_config.as_str()), "{names:?}");
         assert!(names.iter().any(|n| n.ends_with("app.ini")), "ini config files are included: {names:?}");
-        assert!(names.iter().any(|n| n.ends_with(".env")), "dotenv config files are included: {names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".env")), "dotenv files are not swept in from a folder: {names:?}");
         assert!(names.contains(&want_dotenv.as_str()), "an explicitly named file keeps any extension: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("logo.png")), "a folder adds code/config files only: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("src/a.rs")), "the target is not added twice: {names:?}");

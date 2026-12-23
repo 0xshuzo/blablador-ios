@@ -116,11 +116,12 @@ fn audit_args(args: &str, cwd: &std::path::Path) -> String {
     let mut cur = String::new();
     let mut quote_char: Option<char> = None;
     let mut started = false;
+    let mut prev: Option<char> = None;
     for c in whole.chars() {
         match quote_char {
             Some(q) if c == q => quote_char = None,
             Some(_) => cur.push(c),
-            None if (c == '\'' || c == '"') && !started => {
+            None if (c == '\'' || c == '"') && (!started || prev == Some('=')) => {
                 quote_char = Some(c);
                 started = true;
             }
@@ -135,6 +136,7 @@ fn audit_args(args: &str, cwd: &std::path::Path) -> String {
                 started = true;
             }
         }
+        prev = Some(c);
     }
     if started {
         words.push(cur);
@@ -156,6 +158,7 @@ mod tests {
         assert_eq!(super::audit_args(r#"--include "/path with spaces/cfg""#, &cwd), "'--include' '/path with spaces/cfg'");
         assert_eq!(super::audit_args("--include '~/My Project'", &cwd), "'--include' '~/My Project'");
         assert_eq!(super::audit_args("--include /Users/O'Brien/cfg", &cwd), "'--include' '/Users/O'\\''Brien/cfg'");
+        assert_eq!(super::audit_args(r#"--include="/path with spaces/cfg""#, &cwd), "'--include=/path with spaces/cfg'");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

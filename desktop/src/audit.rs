@@ -36,6 +36,8 @@ struct Shared {
     working: std::collections::BTreeMap<String, (String, String)>,
     /// Goes up with every change, so the chat rewrites the answer only when there is something new.
     version: u64,
+    /// Goes up each launch, so async extras pickers from an old audit don't write into a new one.
+    generation: u64,
 }
 
 #[derive(Default, Clone)]
@@ -208,6 +210,10 @@ impl Audit {
         self.shared.lock().unwrap().running
     }
 
+    pub fn generation(&self) -> u64 {
+        self.shared.lock().unwrap().generation
+    }
+
     /// The answer as it stands, the models' answers for its thinking section, its version, and whether it ended.
     pub fn answer(&self) -> (String, String, u64, bool) {
         let s = self.shared.lock().unwrap();
@@ -252,7 +258,8 @@ impl Audit {
     fn launch(&mut self, ctx: &egui::Context, api: &Api, folder: PathBuf, resume: Option<String>) {
         // A resumed audit keeps the steps it had shown, so the answer reads on from where it stopped.
         let events = if resume.as_deref().is_some_and(|r| !r.is_empty()) { std::mem::take(&mut self.shared.lock().unwrap().events) } else { Vec::new() };
-        *self.shared.lock().unwrap() = Shared { running: true, events, version: 1, ..Default::default() };
+        let generation = self.shared.lock().unwrap().generation.wrapping_add(1);
+        *self.shared.lock().unwrap() = Shared { running: true, events, version: 1, generation, ..Default::default() };
         self.folder = Some(folder.clone());
         let fail = |shared: &Arc<Mutex<Shared>>, text: String| {
             let mut s = shared.lock().unwrap();
