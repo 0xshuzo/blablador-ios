@@ -73,8 +73,9 @@ tagline from the release name for their banners. Check [Swift](../../Tests/Blabl
   in `update.rs`, `install.sh`, `apt.yml` and `blablador-review.yml`; add a new key there a release before it signs.
   `scripts/sign-release.sh` checks those local pins and also fetches and verifies the key pinned on the default branch
   of `HelmholtzAI-FZJ/blablador-review`'s `.github/workflows/blablador-review.yml` and `gitlab/blablador-review.yml`;
-  update all of them before signing. Consumers pinned to an older commit SHA (as the docs recommend) must re-pin to
-  the new upstream commit as part of the rotation.
+  update all of them before signing. Also update the two pinned commit SHAs in
+  `docs/development/ci-review.md` (the GitHub `uses:` example and the GitLab raw URL) to the new upstream commit, and
+  note that consumers pinned to an older SHA must re-pin as part of the rotation.
 - The signing script starts the [apt workflow](../../.github/workflows/apt.yml). It checks the signature,
   packages the existing Linux builds with the packaging script from `main`, and signs the packages in its `apt`
   environment, which only `main` may use. The Xbox workflow builds a separate UWP package.
