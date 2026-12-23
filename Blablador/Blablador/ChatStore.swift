@@ -1327,6 +1327,15 @@ final class ChatStore: ObservableObject {
 
     enum ApprovalChoice { case once, chat, always, deny }
 
+    /// What the approval card shows before the user asks for the rest: the detail cut to `limit` characters with an
+    /// explicit marker saying how much is hidden. The whole detail is kept, so what is approved is what executes.
+    nonisolated static func approvalPreview(_ detail: String, limit: Int = 2_000) -> (text: String, hidden: Int) {
+        guard detail.count > limit else { return (detail, 0) }
+        let shown = String(detail.prefix(limit))
+        let hidden = detail.count - limit
+        return (shown + "\n… [\(hidden) more characters hidden — show all before allowing]", hidden)
+    }
+
     /// Tool calls waiting for the user's OK, from any chat; the open chat shows its first one.
     @Published private(set) var approvals: [CommandApproval] = []
     private var approvalContinuations: [UUID: CheckedContinuation<ApprovalChoice, Never>] = [:]
@@ -1362,7 +1371,7 @@ final class ChatStore: ObservableObject {
         if chat != currentID || !Self.appIsActive {
             Notifier.notify(title: "Blablador needs your OK", body: title, chat: chat)
         }
-        let approval = CommandApproval(chat: chat, kind: kind, title: title, detail: String(detail.prefix(2_000)), icon: icon, confirm: confirm)
+        let approval = CommandApproval(chat: chat, kind: kind, title: title, detail: detail, icon: icon, confirm: confirm)
         guard !Task.isCancelled else { return false }
         // A reply or side question stopped while it waits takes its question away: a card answered later must not
         // start what was stopped.
