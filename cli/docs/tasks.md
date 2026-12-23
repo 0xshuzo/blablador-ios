@@ -111,10 +111,18 @@ when they split). It only reads; it never changes a file or runs the project. In
 bla audit                          # this folder
 bla audit ~/src/service --out audit.md   # also write audit.md and audit.sarif here
 bla audit --focus injection,files  # only some lenses (injection, access, secrets, files, memory, supply)
+bla audit --include ~/etc/app.yaml  # also audit config files or folders outside the project (repeatable)
 bla audit --all                    # every other chat model hunts too
 bla audit --roster                 # the models, which are online, how each has done so far
 bla audit --resume 20261201-140708-1a2b   # carry on after Ctrl-C
 ```
+
+Extra folders or files can be named with `--include PATH` (repeatable) or in `BLA_AUDIT_INCLUDE` (a path list
+separated by `:` on Unix and `;` on Windows). In the apps, the audit asks at the start for extra folders or files
+with a picker without stopping: the models keep reading the project while you choose, and the chosen paths are
+written to `extras` in the audit folder. The same file can be appended while any audit runs (one path per line), and
+a terminal run asks for paths on stderr when its input is a terminal. Explicitly named files are audited regardless
+of extension; extra folders contribute their code and config files.
 
 The report ends with **Fix it all**: one prompt to paste into bla (or the Mac app's agent mode) that fixes every finding, with a plan one of
 the models wrote from the code (shared causes fixed once, in an order that breaks nothing); it is also saved as

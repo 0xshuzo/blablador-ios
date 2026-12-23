@@ -26,6 +26,8 @@ struct Shared {
     progress: String,
     /// The report's Markdown and where it was written, once it is done.
     report: Option<(String, String)>,
+    /// Audit folder whose `extras` file should be filled from a folder picker (the audit asked for extra folders).
+    extras_prompt: Option<PathBuf>,
     stopped: bool,
     error: Option<String>,
     /// What each model answered, as (model · job, text): shown folded away, like a reply's thinking.
@@ -51,6 +53,11 @@ fn apply(s: &mut Shared, line: &str) {
             s.id = v["id"].as_str().map(String::from);
             let core: Vec<&str> = v["core"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect();
             s.events.push(format!("Models checking each other: {}", core.join(", ")));
+        }
+        "ask_extras" => {
+            if let Some(dir) = v["audit_dir"].as_str().filter(|d| !d.is_empty()) {
+                s.extras_prompt = Some(PathBuf::from(dir));
+            }
         }
         "event" => s.events.push(text()),
         "progress" => s.progress = text(),
@@ -211,6 +218,12 @@ impl Audit {
         self.folder.as_deref()
     }
 
+    /// Takes the audit's request for extra folders/files, once: the app opens a picker and writes the paths to the
+    /// audit's `extras` file while the models keep reading the target.
+    pub fn take_extras_prompt(&self) -> Option<PathBuf> {
+        self.shared.lock().unwrap().extras_prompt.take()
+    }
+
     /// Whether there is a stopped audit to carry on: this one, or the newest unfinished one on disk (started before
     /// the app was last opened, or in a terminal).
     pub fn resumable(&mut self) -> bool {
@@ -355,12 +368,15 @@ mod tests {
         let mut s = Shared { running: true, ..Default::default() };
         assert!(render(&s).contains("Starting"));
         apply(&mut s, r#"{"type":"start","id":"a1","core":["m1","m2"]}"#);
+        apply(&mut s, r#"{"type":"ask_extras","audit_dir":"/tmp/audit-a1"}"#);
+        assert_eq!(s.extras_prompt.as_deref(), Some(Path::new("/tmp/audit-a1")));
+        s.extras_prompt = None;
         apply(&mut s, r#"{"type":"event","text":"Audit 2/5: 6 hunting jobs"}"#);
         apply(&mut s, r#"{"type":"event","text":"  F1 high: SQL injection at db.py:3 (found by m1)"}"#);
         apply(&mut s, r#"{"type":"progress","text":"hunting 3/6","phase":2}"#);
         let text = render(&s);
         assert!(text.contains("\n**Audit 2/5: 6 hunting jobs**\n") && text.contains("- F1 high: SQL injection") && text.contains("_hunting 3/6…_"), "{text}");
-        assert_eq!(s.version, 4);
+        assert_eq!(s.version, 5, "start, ask_extras, two events, progress");
         apply(&mut s, r#"{"type":"output","label":"src (injection)","model":"m1","text":"No findings."}"#);
         assert!(!render(&s).contains("No findings."), "model answers stay out of the reply");
         assert_eq!(trace(&s), "**m1 · src (injection)**\n\nNo findings.");

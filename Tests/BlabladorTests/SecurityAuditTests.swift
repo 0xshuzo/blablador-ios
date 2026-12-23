@@ -13,6 +13,7 @@ final class SecurityAuditTests: XCTestCase {
 
     func testParsesEveryLine() {
         XCTAssertEqual(AuditLine.parse(#"{"type":"start","id":"20261201-1","dir":"/x","core":["a"],"extra":[]}"#), .start(id: "20261201-1", dir: "/x"))
+        XCTAssertEqual(AuditLine.parse(#"{"type":"ask_extras","id":"20261201-1","target":"/x","audit_dir":"/home/audits/1"}"#), .askExtras(id: "20261201-1", dir: "/home/audits/1"))
         XCTAssertEqual(AuditLine.parse(#"{"type":"event","text":"Audit 2/5: 40 jobs"}"#), .event("Audit 2/5: 40 jobs"))
         XCTAssertEqual(AuditLine.parse(#"{"type":"progress","text":"hunting 12/40","phase":2}"#), .progress("hunting 12/40", phase: 2))
         XCTAssertEqual(AuditLine.parse(##"{"type":"done","id":"i","report":"/r.md","sarif":"/s","confirmed":1,"undecided":2,"reported":3,"markdown":"# R"}"##),

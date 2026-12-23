@@ -21,8 +21,8 @@ use crate::plugins::{self, permissions::Mode};
 use crate::{engine, secret, util};
 use blablador_models::audit::{self as rules, Finding, Roster, Status, Track, Unit, Verdict};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +52,7 @@ finding must be confirmed from the code by two models that did not report it. No
 project's code is never run.
 
 Options:
+      --include PATH    also audit this folder or file (repeatable; may be outside PATH)
       --models A,B,…    the core models (hunt, verify, judge) instead of the curated ones
       --all             every other served chat model hunts too
       --focus L,…       only these lenses: injection, access, secrets, files, memory, supply
@@ -62,7 +63,11 @@ Options:
       --resume ID       carry on an interrupted audit
       --roster          show the models, which are served, and how each has done
   -t, --thinking        show what each model answered (hidden by default)
-      --json            JSON lines on stdout for the apps: start, event, progress, done, error";
+      --json            JSON lines on stdout for the apps: start, event, progress, done, error
+
+Extra folders or files (configuration kept outside the audited folder, for example) can be given with
+--include, in BLA_AUDIT_INCLUDE (a path list), or added while the audit runs by writing one path per line
+to extras in the audit folder (the apps ask for them with a folder picker; a terminal run asks too).";
 
 const UNIT_BYTES: u64 = 60_000;
 const MAX_FILE: u64 = 400_000;
@@ -79,6 +84,7 @@ const CHILD_OFF: &[&str] = &["skills", "memory", "checkpoints", "blablador", "mc
 #[derive(Default)]
 struct Options {
     target: Option<String>,
+    include: Vec<String>,
     models: Vec<String>,
     all: bool,
     focus: Vec<String>,
@@ -100,6 +106,8 @@ fn parse(argv: &[String]) -> Result<Options, String> {
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{a} needs a value"));
         match a.as_str() {
+            "--include" => o.include.push(value()?),
+            _ if a.starts_with("--include=") => o.include.push(a["--include=".len()..].to_string()),
             "--models" | "-m" => o.models = list(&value()?),
             "--all" => o.all = true,
             "--focus" => {
@@ -158,6 +166,9 @@ struct State {
     fix_plan: String,
     #[serde(default)]
     planned: bool,
+    /// Extra folders or files outside the target, selected at start or while the audit runs.
+    #[serde(default)]
+    extra: Vec<PathBuf>,
 }
 
 /// Where audits keep their folders: a work folder each, `BLA_HOME/work/audit/<id>/`.
@@ -266,7 +277,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    let state = if let Some(id) = &o.resume {
+    let mut state = if let Some(id) = &o.resume {
         let mut s = State::load(id)?;
         // Models set aside last time may be back: everyone gets another chance.
         s.unavailable.clear();
@@ -291,6 +302,11 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             ..Default::default()
         }
     };
+    for p in startup_extra(&o, cwd)? {
+        if !state.extra.contains(&p) {
+            state.extra.push(p);
+        }
+    }
     // One at a time, on this machine: two would share the same models and each take twice as long. Another bla's audit
     // is that bla's: it is not shown here, nor stopped from here. It is said, and this one does not start.
     if let Some((id, target)) = running() {
@@ -301,7 +317,8 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     let _ = std::fs::write(&lock_file, std::process::id().to_string());
     let _lock = Lock(lock_file);
     if o.json {
-        emit(serde_json::json!({"type": "start", "id": state.id, "dir": state.target, "core": state.roster.core, "extra": state.roster.extra}));
+        emit(serde_json::json!({"type": "start", "id": state.id, "dir": state.target, "audit_dir": state.dir(), "core": state.roster.core, "extra": state.roster.extra}));
+        emit(serde_json::json!({"type": "ask_extras", "id": state.id, "target": state.target, "audit_dir": state.dir()}));
     }
     eprintln!("Audit {} of {}", state.id, state.target.display());
     say(&format!("core: {}", state.roster.core.join(", ")));
@@ -320,11 +337,33 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             eprintln!("\nStopping after the jobs that are running; Ctrl-C again quits at once.");
         });
     }
-    let files = list_files(&state.target);
-    if files.is_empty() {
+    if all_files(&state).is_empty() {
         return Err("No source files to audit here.".into());
     }
-    let known: Vec<String> = files.iter().map(|(f, _)| f.clone()).collect();
+    let extras_file = state.dir().join("extras");
+    if !o.json {
+        tell(&state, &format!("Extra folders or files? Add --include PATH, or paths in {} while it runs.", extras_file.display()));
+    }
+    // A terminal run can ask for extra folders without holding up the models: a reader thread appends what is typed
+    // to the audit's extras file, which the audit polls.
+    if !o.json && std::io::stdin().is_terminal() {
+        let file = extras_file.clone();
+        eprintln!("Extra folders or files to audit? Type a path and press Enter (empty to skip). The audit is running meanwhile.");
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines().map_while(Result::ok) {
+                let line = line.trim();
+                if line.is_empty() {
+                    break;
+                }
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+                    let _ = writeln!(f, "{line}");
+                }
+                eprintln!("Added to the audit: {line} (another path, or Enter to continue)");
+            }
+        });
+    }
     let state = Arc::new(Mutex::new(state));
     // Jobs left half-done by an earlier, interrupted run are not running now.
     let dir = state.lock().unwrap().dir();
@@ -349,6 +388,14 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     let workers = if o.jobs > 0 { o.jobs } else { (state.lock().unwrap().roster.all().len() + 1) * per_model };
     let run = Runner { state: state.clone(), cancel: cancel.clone(), workers, per_model };
 
+    // Resuming an audit that had already passed hunting with new extra folders/files: add them as units and go back
+    // to hunting only the unhunted ones, then verify and judge as usual.
+    if (3..5).contains(&phase(&state)) && !cancel.load(Ordering::Relaxed) && refresh_extra(&state) {
+        let mut s = state.lock().unwrap();
+        s.phase = 2;
+        s.save();
+    }
+
     if phase(&state) == 0 {
         if o.scanners {
             let target = state.lock().unwrap().target.clone();
@@ -357,15 +404,45 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         }
         advance(&state, 1);
     }
+    // Extra folders selected after start (the apps' picker, a terminal answer, or a script writing the extras file)
+    // are picked up before the map and while hunting; models keep reading the target while the question is open.
     if phase(&state) == 1 && !cancel.load(Ordering::Relaxed) {
+        refresh_extra(&state);
+        let files = all_files(&state.lock().unwrap());
         run.map(&files);
         advance(&state, 2);
     }
+    let watch_stop = Arc::new(AtomicBool::new(false));
+    let watcher = (phase(&state) == 2 && !cancel.load(Ordering::Relaxed)).then(|| {
+        let state = state.clone();
+        let stop = watch_stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                refresh_extra(&state);
+            }
+        })
+    });
     if phase(&state) == 2 && !cancel.load(Ordering::Relaxed) {
-        run.hunt(&known);
+        loop {
+            refresh_extra(&state);
+            let before = state.lock().unwrap().hunted.len();
+            let ran = run.hunt();
+            let after = state.lock().unwrap().hunted.len();
+            if cancel.load(Ordering::Relaxed) || !ran || after == before {
+                break;
+            }
+        }
         if !cancel.load(Ordering::Relaxed) {
             advance(&state, 3);
         }
+    }
+    watch_stop.store(true, Ordering::Relaxed);
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
     }
     if phase(&state) == 3 && !cancel.load(Ordering::Relaxed) {
         run.verify();
@@ -776,6 +853,140 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
     }
 }
 
+/// A folder or file given to --include / BLA_AUDIT_INCLUDE: resolved and required to exist.
+fn extra_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("--include wants a folder or file".into());
+    }
+    let path = util::resolve(cwd, raw);
+    let path = path.canonicalize().map_err(|_| format!("No folder or file {}", path.display()))?;
+    if !path.is_dir() && !path.is_file() {
+        return Err(format!("{} is neither a folder nor a file.", path.display()));
+    }
+    Ok(path)
+}
+
+/// Extra folders/files from the command line and BLA_AUDIT_INCLUDE, deduplicated.
+fn startup_extra(o: &Options, cwd: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    for raw in &o.include {
+        push(extra_path(raw, cwd)?);
+    }
+    if let Some(list) = std::env::var_os("BLA_AUDIT_INCLUDE") {
+        for raw in std::env::split_paths(&list) {
+            let raw = raw.to_string_lossy();
+            if raw.trim().is_empty() {
+                continue;
+            }
+            push(extra_path(&raw, cwd)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Paths written into the audit's `extras` file, one per line (relative ones from the current folder).
+fn read_extra_file(dir: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(dir.join("extras")) else { return Vec::new() };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|line| extra_path(line, &cwd).ok())
+        .collect()
+}
+
+/// A file's identity on disk, for avoiding duplicates between the target and extra folders.
+fn file_key(target: &Path, file: &str) -> PathBuf {
+    let p = Path::new(file);
+    let path = if p.is_absolute() { p.to_path_buf() } else { target.join(p) };
+    path.canonicalize().unwrap_or(path)
+}
+
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Files from extra folders (code/config files) and explicitly named extra files (any extension), excluding files
+/// already in `existing`.
+fn extra_files(target: &Path, extra: &[PathBuf], existing: &[(String, u64)]) -> Vec<(String, u64)> {
+    let mut known: HashSet<PathBuf> = existing.iter().map(|(f, _)| file_key(target, f)).collect();
+    let mut out = Vec::new();
+    for extra in extra {
+        let Ok(canon) = extra.canonicalize() else { continue };
+        if canon == target {
+            continue;
+        }
+        if canon.is_dir() {
+            for (rel, size) in list_files(&canon) {
+                let full = canon.join(&rel);
+                if known.insert(file_key(target, &full.to_string_lossy())) {
+                    out.push((display_path(&full), size));
+                }
+            }
+        } else if canon.is_file() {
+            let Ok(meta) = std::fs::metadata(&canon) else { continue };
+            if meta.len() == 0 || meta.len() > MAX_FILE {
+                continue;
+            }
+            if known.insert(file_key(target, &canon.to_string_lossy())) {
+                out.push((display_path(&canon), meta.len()));
+            }
+        }
+    }
+    out
+}
+
+/// All files for the map: the target's code plus any extra folders/files.
+fn all_files(state: &State) -> Vec<(String, u64)> {
+    let mut files = list_files(&state.target);
+    files.extend(extra_files(&state.target, &state.extra, &files));
+    files
+}
+
+/// Reads new paths from the audit's `extras` file, adds their files as new units (priority 3, not in the map), saves
+/// the state and tells the chats what was added. Safe to call from the watcher thread.
+fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
+    let dir = state.lock().unwrap().dir();
+    let from_file = read_extra_file(&dir);
+    let mut s = state.lock().unwrap();
+    let mut extra_changed = false;
+    for p in from_file {
+        if !s.extra.contains(&p) {
+            s.extra.push(p);
+            extra_changed = true;
+        }
+    }
+    if s.units.is_empty() {
+        if extra_changed {
+            s.save();
+        }
+        return false;
+    }
+    let existing: Vec<(String, u64)> = s.units.iter().flat_map(|u| u.files.iter().map(|f| (f.clone(), 0u64))).collect();
+    let new_files = extra_files(&s.target, &s.extra, &existing);
+    if new_files.is_empty() {
+        if extra_changed {
+            s.save();
+        }
+        return false;
+    }
+    let mut units = rules::units(&new_files, UNIT_BYTES);
+    for u in &mut units {
+        u.priority = 3;
+    }
+    let names: Vec<String> = new_files.iter().map(|(f, _)| f.clone()).collect();
+    s.units.extend(units);
+    s.save();
+    tell(&s, &format!("Added {} file(s) from extra folders or files: {}", new_files.len(), util::clip(&names.join(", "), 300)));
+    true
+}
+
 /// Phase 0: whatever scanners are installed, each as leads by file.
 fn scanners(root: &Path, cancel: &AtomicBool) -> BTreeMap<String, Vec<String>> {
     let mut leads: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1030,7 +1241,7 @@ impl Runner {
         say(&format!("  {} units", s.units.len()));
     }
 
-    fn hunt(&self, known: &[String]) {
+    fn hunt(&self) -> bool {
         let s = self.state.lock().unwrap().clone();
         let hunters = s.roster.all();
         let mut jobs = Vec::new();
@@ -1066,11 +1277,13 @@ impl Runner {
                 if skipped > 0 { format!(" ({skipped} over the budget left out)") } else { String::new() }
             ),
         );
+        let ran = !jobs.is_empty();
         self.run(jobs, |job, done| {
             let mut s = self.state.lock().unwrap();
             if let Some((model, answer)) = done {
                 let lens = job.key.split('-').nth(2).unwrap_or_default();
-                let found = rules::parse_findings(&answer, &model, lens, known);
+                let known: Vec<String> = s.units.iter().flat_map(|u| u.files.iter().cloned()).collect();
+                let found = rules::parse_findings(&answer, &model, lens, &known);
                 let before: Vec<String> = s.findings.iter().map(|f| format!("{}:{}", f.id, f.finders.len())).collect();
                 let mut all = std::mem::take(&mut s.findings);
                 all.extend(found);
@@ -1095,6 +1308,7 @@ impl Runner {
             }
             s.save();
         });
+        ran
     }
 
     fn verify(&self) {
@@ -1579,6 +1793,70 @@ mod tests {
         assert_eq!((o.target.as_deref(), o.models.len(), o.jobs, o.budget), (Some("src"), 2, 64, 150));
         assert_eq!(parse(&[]).unwrap().jobs, 0, "no -j: every model at once");
         assert!(parse(&["--focus".into(), "vibes".into()]).is_err());
+        let o = parse(&["src".into(), "--include".into(), "cfg".into(), "--include=more.yaml".into()]).unwrap();
+        assert_eq!(o.include, ["cfg", "more.yaml"]);
+    }
+
+    /// Extra folders add their code/config files as absolute paths; explicitly named files (any extension) are
+    /// included too, and files already in the target are not duplicated.
+    #[test]
+    fn extra_folders_and_files_are_added_without_duplicating_the_target() {
+        let root = std::env::temp_dir().join(format!("bla-audit-extra-{}", util::random_hex(6)));
+        let target = root.join("project");
+        let config = root.join("config");
+        std::fs::create_dir_all(target.join("src")).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(target.join("src/a.rs"), "fn a() {}").unwrap();
+        std::fs::write(config.join("app.yaml"), "name: demo\n").unwrap();
+        std::fs::write(config.join("logo.png"), "not code").unwrap();
+        let dotenv = root.join(".env.example");
+        std::fs::write(&dotenv, "A=1\n").unwrap();
+        let target = target.canonicalize().unwrap();
+        let config = config.canonicalize().unwrap();
+        let dotenv = dotenv.canonicalize().unwrap();
+        let existing = list_files(&target);
+        let extra = extra_files(&target, &[config.clone(), dotenv.clone(), target.clone()], &existing);
+        let names: Vec<&str> = extra.iter().map(|(f, _)| f.as_str()).collect();
+        let want_config = config.join("app.yaml").to_string_lossy().replace('\\', "/");
+        let want_dotenv = dotenv.to_string_lossy().replace('\\', "/");
+        assert!(names.contains(&want_config.as_str()), "{names:?}");
+        assert!(names.contains(&want_dotenv.as_str()), "an explicitly named file keeps any extension: {names:?}");
+        assert!(!names.iter().any(|n| n.ends_with("logo.png")), "a folder adds code/config files only: {names:?}");
+        assert!(!names.iter().any(|n| n.ends_with("src/a.rs")), "the target is not added twice: {names:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A path written to the audit's `extras` file while it runs becomes new units in the saved state.
+    #[test]
+    fn an_extras_file_adds_units_while_the_audit_runs() {
+        let root = std::env::temp_dir().join(format!("bla-audit-live-{}", util::random_hex(6)));
+        let target = root.join("project");
+        let config = root.join("config");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(target.join("a.rs"), "fn a() {}").unwrap();
+        std::fs::write(config.join("settings.yaml"), "x: 1\n").unwrap();
+        let target = target.canonicalize().unwrap();
+        let config = config.canonicalize().unwrap();
+        let id = format!("20990101-000000-{}", util::random_hex(4));
+        let state = Arc::new(Mutex::new(State {
+            id: id.clone(),
+            target: target.clone(),
+            units: rules::units(&list_files(&target), UNIT_BYTES),
+            ..Default::default()
+        }));
+        let dir = state.lock().unwrap().dir();
+        state.lock().unwrap().save();
+        std::fs::write(dir.join("extras"), format!("{}\n", config.display())).unwrap();
+        assert!(refresh_extra(&state), "new units are added");
+        let s = state.lock().unwrap();
+        let want = config.join("settings.yaml").to_string_lossy().replace('\\', "/");
+        assert!(s.extra.contains(&config), "{:?}", s.extra);
+        assert!(s.units.iter().flat_map(|u| &u.files).any(|f| f == &want), "{:?}", s.units);
+        drop(s);
+        assert!(!refresh_extra(&state), "a second poll adds nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

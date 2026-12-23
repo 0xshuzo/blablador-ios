@@ -5,6 +5,8 @@ import SwiftUI
 /// One JSON line of `bla audit <DIR> --json`.
 enum AuditLine: Equatable {
     case start(id: String, dir: String)
+    /// The audit asks for extra folders/files to include; the app shows a folder picker while the audit runs.
+    case askExtras(id: String, dir: String)
     case event(String)
     /// A model's full answer to one job: kept out of the reply, in its thinking trace.
     case output(label: String, model: String, text: String)
@@ -26,6 +28,7 @@ enum AuditLine: Equatable {
         func int(_ key: String) -> Int { (object[key] as? NSNumber)?.intValue ?? 0 }
         switch type {
         case "start": return .start(id: id, dir: object["dir"] as? String ?? "")
+        case "ask_extras": return .askExtras(id: id, dir: object["audit_dir"] as? String ?? "")
         case "event": return .event(text)
         case "output": return .output(label: object["label"] as? String ?? "", model: object["model"] as? String ?? "", text: text)
         case "working":
@@ -192,6 +195,9 @@ final class SecurityAudit: ObservableObject {
 
     private var process: Process?
     private var buffer = Data()
+    /// The audit's extra-folder question is asked once per run, and only one picker is open at a time.
+    private var extrasAsked = false
+    private var extrasPanelOpen = false
     private var sawJSON = false
     /// What bla last wrote to stderr: when it refuses without a JSON line (another audit is running, no key), that is
     /// what to show, not a guess that this bla cannot audit.
@@ -229,6 +235,7 @@ final class SecurityAudit: ObservableObject {
         working = [:]
         phase = nil; progress = ""; result = nil; stopped = false; error = nil
         buffer = Data(); sawJSON = false; refusal = ""
+        extrasAsked = false
         guard let bla = Self.executable else { error = Self.cannotAudit; show(finished: true); return }
 
         let process = Process()
@@ -290,6 +297,11 @@ final class SecurityAudit: ObservableObject {
         sawJSON = true
         switch line {
         case let .start(id, _): auditID = id
+        case let .askExtras(_, dir):
+            if !extrasAsked, !dir.isEmpty {
+                extrasAsked = true
+                askExtraFolders(URL(fileURLWithPath: dir))
+            }
         case let .event(text): events.append(text); show()
         case let .output(label, model, text): outputs.append((label, model, text)); show()
         case let .working(key, label, model, text): working[key] = (label, model, text); show()
@@ -305,6 +317,32 @@ final class SecurityAudit: ObservableObject {
             if !id.isEmpty { auditID = id }
             stopped = true
         case let .error(text): error = text
+        }
+    }
+
+    /// Asks for extra folders or files to include in the audit, without stopping it: the panel is non-blocking and
+    /// the models keep reading the target while it is open. The chosen paths are appended to the audit's `extras` file,
+    /// which the running audit polls.
+    private func askExtraFolders(_ dir: URL) {
+        guard !extrasPanelOpen else { return }
+        extrasPanelOpen = true
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add to audit"
+        panel.message = "Choose extra folders or files to audit (optional). The audit keeps running while you choose."
+        panel.begin { [weak self] response in
+            Task { @MainActor [weak self] in
+                self?.extrasPanelOpen = false
+                guard response == .OK, !panel.urls.isEmpty else { return }
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let file = dir.appendingPathComponent("extras")
+                let existing = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+                let added = panel.urls.map(\.path).joined(separator: "\n") + "\n"
+                let text = existing.isEmpty || existing.hasSuffix("\n") ? existing + added : existing + "\n" + added
+                try? text.write(to: file, atomically: true, encoding: .utf8)
+            }
         }
     }
 

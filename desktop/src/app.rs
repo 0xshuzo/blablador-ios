@@ -2931,6 +2931,29 @@ impl eframe::App for App {
             self.record(question, answer);
         }
         self.follow_audit();
+        if let Some(dir) = self.audit.take_extras_prompt() {
+            if let Some(paths) = rfd::FileDialog::new()
+                .set_title("Extra folders or files to audit (optional)")
+                .pick_files_or_folders()
+            {
+                if !paths.is_empty() {
+                    let file = dir.join("extras");
+                    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    for path in paths {
+                        text.push_str(&path.to_string_lossy());
+                        text.push('\n');
+                    }
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = std::fs::write(&file, text) {
+                        self.error = Some(format!("Couldn't add extra folders to the audit: {e}"));
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
         self.follow_proof();
         // An answered card reaches bla on the next frame, even if nothing else moves.
         if self.proof_question.is_some() {
