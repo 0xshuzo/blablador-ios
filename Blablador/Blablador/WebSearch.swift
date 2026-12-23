@@ -279,18 +279,9 @@ enum WebPage {
     /// The page's main text: the <article> or <main> element when there is one, without scripts, menus and footers;
     /// headings, list items and paragraphs kept on their own lines.
     static func readableText(_ html: String) -> String {
-        var body = html
-        for tag in ["article", "main"] {
-            if let range = html.range(of: "<\(tag)[\\s>][\\s\\S]*</\(tag)>", options: [.regularExpression, .caseInsensitive]),
-               html[range].count > 500 {
-                body = String(html[range])
-                break
-            }
-        }
-        for tag in ["script", "style", "noscript", "svg", "nav", "footer", "header", "aside", "form", "template", "iframe"] {
-            body = body.replacingOccurrences(of: "<\(tag)[\\s>][\\s\\S]*?</\(tag)>", with: " ", options: [.regularExpression, .caseInsensitive])
-        }
-        body = body.replacingOccurrences(of: #"<!--[\s\S]*?-->"#, with: " ", options: .regularExpression)
+        var body = mainElement(html) ?? html
+        body = removingElements(body, tags: ["script", "style", "noscript", "svg", "nav", "footer", "header", "aside", "form", "template", "iframe"])
+        body = removingComments(body)
         body = body.replacingOccurrences(of: #"<h[1-6][^>]*>"#, with: "\n\n## ", options: [.regularExpression, .caseInsensitive])
         body = body.replacingOccurrences(of: #"<li[^>]*>"#, with: "\n- ", options: [.regularExpression, .caseInsensitive])
         body = body.replacingOccurrences(of: #"<(br|/p|/div|/h[1-6]|/tr|/li|/section|/table|p|div|tr)[^>]*>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
@@ -313,6 +304,86 @@ enum WebPage {
             result.append(line)
         }
         return result.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The first `<article>` or `<main>` element when it is substantial enough to be the page's text, found by linear
+    /// scans (not a dot-all regex, which backtracks quadratically when closing tags are missing).
+    private static func mainElement(_ html: String) -> String? {
+        for tag in ["article", "main"] {
+            let open = "<\(tag)"
+            var search = html.startIndex..<html.endIndex
+            while let start = html.range(of: open, options: .caseInsensitive, range: search)?.lowerBound {
+                let after = html.index(start, offsetBy: open.count)
+                guard after < html.endIndex, html[after].isWhitespace || html[after] == ">" else {
+                    search = after..<html.endIndex
+                    continue
+                }
+                let close = "</\(tag)"
+                if let end = html.range(of: close, options: [.caseInsensitive, .backwards], range: after..<html.endIndex)?.lowerBound,
+                   let endClose = html[end...].firstIndex(of: ">") {
+                    let slice = html[start...endClose]
+                    if slice.count > 500 { return String(slice) }
+                }
+                search = after..<html.endIndex
+            }
+        }
+        return nil
+    }
+
+    /// Removes elements of the given tag names (with their content) in one linear pass; a tag with no closing tag is
+    /// left as ordinary text, so malformed HTML can't make the scan quadratic.
+    private static func removingElements(_ html: String, tags: Set<String>) -> String {
+        var result = String()
+        result.reserveCapacity(html.utf8.count)
+        var index = html.startIndex
+        while index < html.endIndex {
+            guard let lt = html[index...].firstIndex(of: "<") else {
+                result.append(contentsOf: html[index...])
+                break
+            }
+            result.append(contentsOf: html[index..<lt])
+            var nameEnd = html.index(after: lt)
+            while nameEnd < html.endIndex, html[nameEnd].isLetter || html[nameEnd].isNumber {
+                nameEnd = html.index(after: nameEnd)
+            }
+            let name = html[html.index(after: lt)..<nameEnd].lowercased()
+            if tags.contains(name), nameEnd < html.endIndex,
+               html[nameEnd].isWhitespace || html[nameEnd] == ">" || html[nameEnd] == "/" {
+                let close = "</\(name)"
+                if let closing = html.range(of: close, options: .caseInsensitive, range: nameEnd..<html.endIndex)?.upperBound,
+                   let end = html[closing...].firstIndex(of: ">") {
+                    result.append(" ")
+                    index = html.index(after: end)
+                    continue
+                }
+            }
+            let next = html.index(after: lt)
+            result.append(contentsOf: html[lt..<next])
+            index = next
+        }
+        return result
+    }
+
+    /// Removes HTML comments in one linear pass.
+    private static func removingComments(_ html: String) -> String {
+        var result = String()
+        result.reserveCapacity(html.utf8.count)
+        var index = html.startIndex
+        while index < html.endIndex {
+            guard let start = html.range(of: "<!--", range: index..<html.endIndex)?.lowerBound else {
+                result.append(contentsOf: html[index...])
+                break
+            }
+            result.append(contentsOf: html[index..<start])
+            if let end = html.range(of: "-->", range: start..<html.endIndex)?.upperBound {
+                result.append(" ")
+                index = end
+            } else {
+                result.append(contentsOf: html[start...])
+                break
+            }
+        }
+        return result
     }
 
     static func decodeEntities(_ text: String) -> String {

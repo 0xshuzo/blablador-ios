@@ -174,7 +174,7 @@ enum AgentTools {
                 for candidate in ["AGENTS.md", "CLAUDE.md"] {
                     let url = folder.appendingPathComponent(candidate)
                     guard isInside(url.resolvingSymlinksInPath(), root),
-                          let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                          let text = readPrefix(url, maxBytes: 16_000) else { continue }
                     found.append((name, "\(name)/\(candidate) (instructions for this folder):\n" + String(text.prefix(3_000))))
                     break
                 }
@@ -257,15 +257,58 @@ enum AgentTools {
         return entries.isEmpty ? "(empty)" : entries.joined(separator: "\n")
     }
 
+    /// Reads at most `maxBytes` from the head of a file, for files whose whole contents must not be loaded (instructions,
+    /// overviews, project manifests). nil when the file can't be read.
+    static func readPrefix(_ url: URL, maxBytes: Int) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxBytes), !data.isEmpty else { return nil }
+        return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+    }
+
     private static func read(_ url: URL, offset: Int, limit: Int) throws -> String {
-        guard let data = FileManager.default.contents(atPath: url.path) else { throw ToolError(message: "File not found.") }
-        guard let text = String(data: data, encoding: .utf8) else { throw ToolError(message: "Not a UTF-8 text file.") }
-        let lines = text.components(separatedBy: "\n")
+        // Stream lines instead of loading the whole file: a multi-GB file in the workspace must not be read into memory.
+        guard let handle = try? FileHandle(forReadingFrom: url) else { throw ToolError(message: "File not found.") }
+        defer { try? handle.close() }
         let start = max(1, offset)
-        guard start <= lines.count else { return "(the file has \(lines.count) lines)" }
-        let end = min(lines.count, start + max(1, min(limit, 2_000)) - 1)
-        var output = (start...end).map { "\($0)\t\(lines[$0 - 1])" }.joined(separator: "\n")
-        if end < lines.count { output += "\n… (\(lines.count - end) more lines; read on with offset \(end + 1))" }
+        let wanted = max(1, min(limit, 2_000))
+        var buffer = Data()
+        var lineNumber = 0
+        var collected: [String] = []
+        var more = false
+        while !more {
+            let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            buffer.append(chunk)
+            while let newline = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: buffer.startIndex..<newline)
+                buffer.removeSubrange(buffer.startIndex...newline)
+                lineNumber += 1
+                if lineNumber >= start {
+                    guard let line = String(data: lineData, encoding: .utf8) else {
+                        throw ToolError(message: "Not a UTF-8 text file.")
+                    }
+                    collected.append(line)
+                    if collected.count >= wanted { more = true; break }
+                }
+            }
+            if buffer.count > 4 * 1024 * 1024 { throw ToolError(message: "A line of this file is too long to read.") }
+        }
+        if !more, !buffer.isEmpty {
+            lineNumber += 1
+            if lineNumber >= start {
+                guard let line = String(data: buffer, encoding: .utf8) else {
+                    throw ToolError(message: "Not a UTF-8 text file.")
+                }
+                collected.append(line)
+            }
+        }
+        guard !collected.isEmpty else {
+            return "(the file has \(lineNumber) lines)"
+        }
+        let end = start + collected.count - 1
+        var output = collected.enumerated().map { "\(start + $0.offset)\t\($0.element)" }.joined(separator: "\n")
+        if more || !buffer.isEmpty { output += "\n… (more lines; read on with offset \(end + 1))" }
         return truncated(output)
     }
 

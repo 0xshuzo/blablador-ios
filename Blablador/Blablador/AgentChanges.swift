@@ -8,13 +8,48 @@ struct FileChange: Codable, Hashable {
     var before: String?
     var after: String
     var undone = false
+    /// Line counts computed once, when the change is made or decoded, so SwiftUI bodies never diff the files again.
+    var added: Int?
+    var removed: Int?
 
     /// Files up to this size keep both versions; bigger ones show no diff and can't be undone.
     static let maxSize = 400_000
 
+    init(path: String, before: String?, after: String, undone: Bool = false, added: Int? = nil, removed: Int? = nil) {
+        self.path = path
+        self.before = before
+        self.after = after
+        self.undone = undone
+        if let added, let removed {
+            self.added = added
+            self.removed = removed
+        } else {
+            let lines = UnifiedDiff.lines(before ?? "", after)
+            self.added = lines.filter { $0.kind == .added }.count
+            self.removed = lines.filter { $0.kind == .removed }.count
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case path, before, after, undone, added, removed }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        before = try c.decodeIfPresent(String.self, forKey: .before)
+        after = try c.decode(String.self, forKey: .after)
+        undone = try c.decodeIfPresent(Bool.self, forKey: .undone) ?? false
+        if let added = try c.decodeIfPresent(Int.self, forKey: .added), let removed = try c.decodeIfPresent(Int.self, forKey: .removed) {
+            self.added = added
+            self.removed = removed
+        } else {
+            let lines = UnifiedDiff.lines(before ?? "", after)
+            self.added = lines.filter { $0.kind == .added }.count
+            self.removed = lines.filter { $0.kind == .removed }.count
+        }
+    }
+
     var stats: (added: Int, removed: Int) {
-        let lines = UnifiedDiff.lines(before ?? "", after)
-        return (lines.filter { $0.kind == .added }.count, lines.filter { $0.kind == .removed }.count)
+        (added ?? 0, removed ?? 0)
     }
 }
 
@@ -93,6 +128,7 @@ enum UnifiedDiff {
 struct FileChangeView: View {
     let change: FileChange
     var onUndo: (() -> Void)?
+    @State private var lines: [UnifiedDiff.Line] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -124,7 +160,7 @@ struct FileChangeView: View {
             } else {
                 ScrollView(.horizontal) {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(UnifiedDiff.lines(change.before ?? "", change.after).prefix(800).enumerated()), id: \.offset) { _, line in
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                             row(line)
                         }
                     }
@@ -134,6 +170,13 @@ struct FileChangeView: View {
         }
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        .task(id: change) {
+            let change = change
+            let computed = await Task.detached(priority: .userInitiated) {
+                Array(UnifiedDiff.lines(change.before ?? "", change.after).prefix(800))
+            }.value
+            lines = computed
+        }
     }
 
     @ViewBuilder
@@ -296,7 +339,8 @@ enum ProjectOverview {
             found.append("Xcode: \(project) (xcodebuild -list shows schemes)")
         }
         if top.contains(where: { $0.hasPrefix("build.gradle") || $0 == "gradlew" }) { found.append("Gradle: ./gradlew build, ./gradlew test") }
-        if top.contains("package.json"), let data = FileManager.default.contents(atPath: root.appendingPathComponent("package.json").path),
+        if top.contains("package.json"), let text = AgentTools.readPrefix(root.appendingPathComponent("package.json"), maxBytes: 200_000),
+           let data = text.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let scripts = (json["scripts"] as? [String: Any])?.keys.sorted() ?? []
             found.append("npm: scripts " + (scripts.isEmpty ? "none" : scripts.joined(separator: ", ")) + " (npm run <name>)")
@@ -319,7 +363,7 @@ enum ProjectOverview {
         // A symlinked instruction or README file can point outside the workspace: only read files inside it.
         let url = root.appendingPathComponent(name)
         guard AgentTools.isInside(url.resolvingSymlinksInPath(), root),
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+              let text = AgentTools.readPrefix(url, maxBytes: limit * 4 + 1_024) else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return trimmed.count > limit ? String(trimmed.prefix(limit)) + "\n…" : trimmed

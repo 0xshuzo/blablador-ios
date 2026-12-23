@@ -125,7 +125,8 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
     }
 
     private nonisolated static func parse(_ raw: Any?) -> Swift.Result<Result, Error> {
-        guard let json = raw as? String, let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+        guard let json = raw as? String, json.count <= 40_000_000,
+              let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
             return .failure(RunnerError.failed("Python returned no result."))
         }
         var result = Result()
@@ -413,6 +414,7 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
         const value = await py.runPythonAsync(code, { globals });
         if (value !== undefined && value !== null) {
           result = String(value);
+          if (result.length > 100000) result = result.slice(0, 100000) + '\\n…';
           if (value.destroy) value.destroy();
         }
       } catch (e) {
@@ -425,10 +427,17 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
     if 'matplotlib.pyplot' in sys.modules:
         import io, base64
         import matplotlib.pyplot as plt
+        _total = 0
         for _number in plt.get_fignums():
+            if len(_figures) >= 8 or _total >= 12 * 1024 * 1024:
+                break
             _buffer = io.BytesIO()
             plt.figure(_number).savefig(_buffer, format='png', dpi=144, bbox_inches='tight')
-            _figures.append(base64.b64encode(_buffer.getvalue()).decode())
+            _encoded = base64.b64encode(_buffer.getvalue()).decode()
+            if len(_encoded) > 4 * 1024 * 1024 or _total + len(_encoded) > 12 * 1024 * 1024:
+                continue
+            _total += len(_encoded)
+            _figures.append(_encoded)
         plt.close('all')
     _figures
     `);

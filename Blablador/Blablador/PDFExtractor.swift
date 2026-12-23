@@ -140,6 +140,9 @@ enum PDFExtractor {
 
     /// Converts the HTML tables LightOnOCR emits into Markdown tables.
     static func markdownTables(_ text: String) -> String {
+        // Keep the table regexes bounded: an adversarial OCR reply with many unclosed <table tags would otherwise take
+        // quadratic time.
+        guard text.count <= 100_000 else { return String(text.prefix(100_000)) + "\n…" }
         let table = try! NSRegularExpression(pattern: #"<table[^>]*>([\s\S]*?)</table>"#, options: .caseInsensitive)
         let row = try! NSRegularExpression(pattern: #"<tr[^>]*>([\s\S]*?)</tr>"#, options: .caseInsensitive)
         let cell = try! NSRegularExpression(pattern: #"<t([hd])[^>]*>([\s\S]*?)</t[hd]>"#, options: .caseInsensitive)

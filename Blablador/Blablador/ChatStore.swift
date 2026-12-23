@@ -929,12 +929,18 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    /// A file's text for a diff or Undo, only when its size is within FileChange.maxSize (so a huge file isn't loaded).
+    private static func changeText(at url: URL) -> String? {
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize), size <= FileChange.maxSize * 4 else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
+
     /// Puts a file back to its state before (undo) or after (redo) a change, if nobody changed it since.
     static func apply(_ change: FileChange, undo: Bool, in folder: URL) throws {
         // A change outside the folder was allowed when it was made; undoing it needs no new OK.
         let url = try AgentTools.writable(AgentTools.resolve(change.path, in: folder, outside: change.path.hasPrefix("/") || change.path.hasPrefix("~")), in: folder)
         let exists = FileManager.default.fileExists(atPath: url.path)
-        let current = exists ? try? String(contentsOf: url, encoding: .utf8) : nil
+        let current = exists ? Self.changeText(at: url) : nil
         let expected = undo ? change.after : change.before
         guard current == expected else {
             throw AgentTools.ToolError(message: "\(change.path) was changed since, so it can't be \(undo ? "undone" : "redone") safely. Undo later changes to it first.")
@@ -1558,9 +1564,16 @@ final class ChatStore: ObservableObject {
             if name == "write_file" || name == "edit_file", let url = try? AgentTools.resolve(arguments["path"] as? String ?? "", in: folder, outside: outside != nil) {
                 target = url
                 existed = FileManager.default.fileExists(atPath: url.path)
-                before = existed ? try? String(contentsOf: url, encoding: .utf8) : nil
+                before = existed ? Self.changeText(at: url) : nil
             }
-            var output = try AgentTools.run(name, arguments, in: folder, outside: outside != nil)
+            // File reads and grep run off the main actor so a slow search never freezes the app.
+            let tool = name
+            let toolArguments = arguments
+            let folderURL = folder
+            let isOutside = outside != nil
+            var output = try await Task.detached(priority: .userInitiated) {
+                try AgentTools.run(tool, toolArguments, in: folderURL, outside: isOutside)
+            }.value
             if name == "read_file" {
                 // Instructions in the file's folder go along once per reply.
                 let nested = AgentTools.nestedInstructions(for: arguments["path"] as? String ?? "", in: folder, given: givenInstructions[replyID] ?? [])
@@ -1570,7 +1583,7 @@ final class ChatStore: ObservableObject {
                 }
             }
             // A file that couldn't be read as text before, or a very big one, gets no diff or Undo.
-            if let target, let after = try? String(contentsOf: target, encoding: .utf8), !existed || before != nil,
+            if let target, let after = Self.changeText(at: target), !existed || before != nil,
                after.count + (before?.count ?? 0) <= FileChange.maxSize {
                 step.change = FileChange(path: arguments["path"] as? String ?? target.lastPathComponent, before: before, after: after)
             }
