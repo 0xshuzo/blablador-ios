@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 struct SearchResult: Codable, Hashable {
     let title: String
@@ -186,6 +187,7 @@ enum WebPage {
     }
 
     /// The body of a request, streamed and stopped at `limit` bytes, so a huge answer is never read whole into memory.
+    /// This URLSession path is kept for tests (which stub URLSession); production reads use `pinnedData`.
     static func data(for request: URLRequest, limit: Int = maxBytes) async throws -> (Data, URLResponse) {
         let (bytes, response) = try await URLSession.shared.bytes(for: request, delegate: RedirectCheck())
         if response.expectedContentLength > Int64(limit) { throw PageError.tooLarge }
@@ -196,6 +198,167 @@ enum WebPage {
             if data.count > limit { throw PageError.tooLarge }
         }
         return (data, response)
+    }
+
+    /// Fetches a URL by connecting to the public addresses it was just checked to resolve to, with TLS SNI and the
+    /// original Host header. URLSession would resolve the name again on connect, which DNS rebinding can point at a
+    /// private address; this keeps the checked address and the connected address the same.
+    static func pinnedData(for request: URLRequest, limit: Int = maxBytes) async throws -> (Data, URLResponse) {
+        guard var url = request.url else { throw PageError.notAllowed }
+        var current = request
+        for _ in 0..<6 {
+            guard isPublic(url), let host = url.host(percentEncoded: false),
+                  let addresses = await PublicNet.publicAddresses(host) else { throw PageError.notAllowed }
+            let response = try await fetchPinned(current, url: url, host: host, addresses: addresses, limit: limit)
+            if (300..<400).contains(response.status), let location = response.headers["location"],
+               let next = URL(string: location, relativeTo: url)?.absoluteURL {
+                guard isPublic(next), let nextHost = next.host(percentEncoded: false), await PublicNet.resolvesPublic(nextHost) else {
+                    throw PageError.notAllowed
+                }
+                url = next
+                current.url = next
+                continue
+            }
+            let http = HTTPURLResponse(url: url, statusCode: response.status, httpVersion: "HTTP/1.1", headerFields: response.headers)!
+            return (response.body, http)
+        }
+        throw BlabladorAPIError.http(status: 310, body: "The page redirects too many times.")
+    }
+
+    struct PinnedResponse {
+        let status: Int
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private static func fetchPinned(_ request: URLRequest, url: URL, host: String, addresses: [String], limit: Int) async throws -> PinnedResponse {
+        var lastError: Error = PageError.notAllowed
+        let port = UInt16(url.port ?? 443)
+        for ip in addresses {
+            let tls = NWProtocolTLS.Options()
+            sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
+            let tcp = NWProtocolTCP.Options()
+            tcp.connectionTimeout = 20
+            let params = NWParameters(tls: tls, tcp: tcp)
+            let connection = NWConnection(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: port) ?? 443, using: params)
+            do {
+                try await waitReady(connection)
+                let raw = try await sendAndReceive(connection, request: request, url: url, host: host, limit: limit)
+                connection.cancel()
+                let parsed = try parseHTTP(raw, limit: limit)
+                return PinnedResponse(status: parsed.status, headers: parsed.headers, body: parsed.body)
+            } catch {
+                connection.cancel()
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private static func waitReady(_ connection: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let lock = NSLock()
+            var done = false
+            func finish(_ result: Result<Void, Error>) {
+                lock.lock()
+                if done { lock.unlock(); return }
+                done = true
+                lock.unlock()
+                continuation.resume(with: result)
+            }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(.success(()))
+                case let .failed(error): finish(.failure(error))
+                case let .waiting(error): finish(.failure(error))
+                case .cancelled: finish(.failure(URLError(.cancelled)))
+                default: break
+                }
+            }
+            connection.start(queue: .global(qos: .userInitiated))
+            DispatchQueue.global().asyncAfter(deadline: .now() + 15) { finish(.failure(URLError(.timedOut))) }
+        }
+    }
+
+    private static func sendAndReceive(_ connection: NWConnection, request: URLRequest, url: URL, host: String, limit: Int) async throws -> Data {
+        let method = request.httpMethod ?? "GET"
+        let path = (url.path.isEmpty ? "/" : url.path) + (url.query.map { "?\($0)" } ?? "")
+        let port = url.port ?? 443
+        let hostHeader = port == 443 ? host : "\(host):\(port)"
+        var head = "\(method) \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
+        for (key, value) in request.allHTTPHeaderFields ?? [:] where !["Host", "Connection", "Accept-Encoding"].contains(key) {
+            head += "\(key): \(value)\r\n"
+        }
+        head += "\r\n"
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: Data(head.utf8), completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+            })
+        }
+        var raw = Data()
+        while true {
+            let (chunk, complete) = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data?, Bool), Error>) in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, isComplete, error in
+                    if let error { continuation.resume(throwing: error) } else { continuation.resume(returning: (data, isComplete)) }
+                }
+            }
+            if let chunk, !chunk.isEmpty {
+                raw.append(chunk)
+                if raw.count > limit + 512 * 1024 { throw PageError.tooLarge }
+            }
+            if complete { break }
+            if let parsed = try? parseHTTP(raw, limit: limit), parsed.isComplete { break }
+        }
+        return raw
+    }
+
+    /// Parses an HTTP/1.1 response; `isComplete` is false while a Content-Length body or chunked body is still short.
+    static func parseHTTP(_ raw: Data, limit: Int) throws -> (status: Int, headers: [String: String], body: Data, isComplete: Bool) {
+        guard let headerEnd = raw.range(of: Data("\r\n\r\n".utf8)) else {
+            return (0, [:], Data(), false)
+        }
+        let head = String(decoding: raw[..<headerEnd.lowerBound], as: UTF8.self)
+        let lines = head.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first else { throw URLError(.badServerResponse) }
+        let parts = statusLine.split(separator: " ")
+        guard parts.count >= 2, let status = Int(parts[1]) else { throw URLError(.badServerResponse) }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers[key] = headers[key].map { $0 + ", " + value } ?? value
+        }
+        var body = Data(raw[headerEnd.upperBound...])
+        // A body without Content-Length or chunked encoding ends when the connection closes, which the caller knows.
+        var isComplete = status == 204 || status == 304
+        if headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
+            let decoded = try decodeChunked(body, limit: limit)
+            body = decoded.data
+            isComplete = decoded.complete
+        } else if let length = headers["content-length"].flatMap({ Int($0) }) {
+            if length > limit { throw PageError.tooLarge }
+            if body.count > length { body = body.prefix(length) }
+            isComplete = body.count >= length
+        }
+        if body.count > limit { throw PageError.tooLarge }
+        return (status, headers, body, isComplete)
+    }
+
+    private static func decodeChunked(_ data: Data, limit: Int) throws -> (data: Data, complete: Bool) {
+        var out = Data()
+        var rest = data
+        while true {
+            guard let lineEnd = rest.range(of: Data("\r\n".utf8)) else { return (out, false) }
+            let line = String(decoding: rest[..<lineEnd.lowerBound], as: UTF8.self).split(separator: ";").first ?? ""
+            guard let size = Int(line.trimmingCharacters(in: .whitespaces), radix: 16) else { throw URLError(.badServerResponse) }
+            rest = rest[lineEnd.upperBound...]
+            if size == 0 { return (out, true) }
+            if out.count + size > limit { throw PageError.tooLarge }
+            guard rest.count >= size + 2 else { return (out, false) }
+            out.append(rest.prefix(size))
+            rest = rest.dropFirst(size + 2)
+        }
     }
 
     static let tool: [String: Any] = [
@@ -242,7 +405,7 @@ enum WebPage {
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.setValue("Mozilla/5.0 (compatible; Blablador)", forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.5", forHTTPHeaderField: "Accept")
-        let (data, response) = try await WebPage.data(for: request)
+        let (data, response) = try await WebPage.pinnedData(for: request)
         let final = response.url ?? url
         guard isPublic(final) else { throw PageError.notAllowed }
         if let http = response as? HTTPURLResponse, (300..<400).contains(http.statusCode) {
@@ -386,17 +549,17 @@ enum PublicNet {
         return labels.count > 1 && !labels.allSatisfy(number)
     }
 
-    /// Whether every address the name looks up to is public.
-    static func resolvesPublic(_ host: String) async -> Bool {
+    /// The numeric public addresses the name resolves to, or nil when the lookup fails or any answer is private.
+    static func publicAddresses(_ host: String) async -> [String]? {
         var name = host
         if name.hasPrefix("["), name.hasSuffix("]") { name = String(name.dropFirst().dropLast()) }
         let lookup = name
         return await Task.detached {
             var hints = addrinfo(ai_flags: 0, ai_family: AF_UNSPEC, ai_socktype: SOCK_STREAM, ai_protocol: 0, ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
             var list: UnsafeMutablePointer<addrinfo>?
-            guard getaddrinfo(lookup, nil, &hints, &list) == 0, let first = list else { return false }
+            guard getaddrinfo(lookup, nil, &hints, &list) == 0, let first = list else { return nil }
             defer { freeaddrinfo(list) }
-            var found = 0
+            var found: [String] = []
             for entry in sequence(first: first, next: { $0.pointee.ai_next }) {
                 guard let address = entry.pointee.ai_addr else { continue }
                 let bytes: [UInt8]
@@ -405,11 +568,20 @@ enum PublicNet {
                 case AF_INET6: bytes = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { withUnsafeBytes(of: $0.pointee.sin6_addr) { Array($0) } }
                 default: continue
                 }
-                guard isPublic(bytes) else { return false }
-                found += 1
+                guard isPublic(bytes) else { return nil }
+                var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(address, socklen_t(entry.pointee.ai_addrlen), &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: buffer)
+                    if !ip.isEmpty, !found.contains(ip) { found.append(ip) }
+                }
             }
-            return found > 0
+            return found.isEmpty ? nil : found
         }.value
+    }
+
+    /// Whether every address the name looks up to is public.
+    static func resolvesPublic(_ host: String) async -> Bool {
+        await publicAddresses(host) != nil
     }
 }
 
