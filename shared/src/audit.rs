@@ -187,12 +187,16 @@ const CODE_EXT: &[&str] = &[
     "rs", "swift", "kt", "kts", "java", "c", "h", "cc", "cpp", "hpp", "m", "mm", "go", "py", "rb", "php", "js", "mjs",
     "cjs", "ts", "tsx", "jsx", "cs", "scala", "sh", "bash", "zsh", "ps1", "sql", "lua", "pl", "ex", "exs", "dart",
     "vue", "svelte", "html", "xml", "plist", "entitlements", "yml", "yaml", "toml", "json", "gradle", "tf", "dockerfile",
+    "env", "ini", "conf", "cfg", "properties",
 ];
 
 pub fn is_code(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    if name == "dockerfile" || name == "makefile" || name.ends_with(".lock") || name == "package-lock.json" {
-        return name == "dockerfile" || name == "makefile";
+    if name == "dockerfile" || name == "makefile" || name.starts_with(".env") {
+        return true;
+    }
+    if name.ends_with(".lock") || name == "package-lock.json" {
+        return false;
     }
     name.rsplit_once('.').is_some_and(|(_, ext)| CODE_EXT.contains(&ext))
 }
@@ -248,7 +252,8 @@ pub fn prioritise(units: &mut [Unit], map: &Value) {
     let list = map["priorities"].as_array().cloned().unwrap_or_default();
     for u in units.iter_mut() {
         for p in &list {
-            let path = p["path"].as_str().unwrap_or_default().trim_matches('/');
+            let path = p["path"].as_str().unwrap_or_default().trim_end_matches('/');
+            let path = path.strip_prefix("./").unwrap_or(path);
             let level = p["priority"].as_u64().unwrap_or(3) as u32;
             if !path.is_empty() && u.files.iter().any(|f| f == path || f.starts_with(&format!("{path}/")) || u.name.starts_with(path)) {
                 u.priority = u.priority.max(level);
@@ -408,8 +413,9 @@ fn s(v: &Value, key: &str) -> String {
     }
 }
 
-/// Resolves a reported path to one of the known files: exact match first, then a target-relative path with the same
-/// suffix, then any absolute extra file with that suffix. An empty known list accepts the path as written.
+/// Resolves a reported path to one of the known files: exact match first, then the first file with that suffix. The
+/// caller lists the hunted unit's files first, so a relative report from an extra folder resolves to its own file.
+/// An empty known list accepts the path as written.
 fn resolve_known_file(file: &str, known_files: &[String]) -> Option<String> {
     if known_files.is_empty() {
         return Some(file.to_string());
@@ -418,9 +424,6 @@ fn resolve_known_file(file: &str, known_files: &[String]) -> Option<String> {
         return Some(exact.clone());
     }
     let suffix = format!("/{file}");
-    if let Some(relative) = known_files.iter().find(|k| !std::path::Path::new(k).is_absolute() && k.ends_with(&suffix)) {
-        return Some(relative.clone());
-    }
     known_files.iter().find(|k| k.ends_with(&suffix)).cloned()
 }
 
@@ -994,6 +997,10 @@ mod tests {
         assert_eq!(u[1].files, ["src/a.rs", "src/b.rs"]);
         let mut u = u;
         prioritise(&mut u, &serde_json::json!({"priorities": [{"path": "src/c.rs", "priority": 5}]}));
+        let mut extra = vec![Unit { name: "/extra/config".into(), files: vec!["/extra/config/app.yaml".into()], bytes: 10, priority: 0 }];
+        prioritise(&mut extra, &serde_json::json!({"priorities": [{"path": "/extra/config", "priority": 5}]}));
+        assert_eq!(extra[0].priority, 5, "absolute extra paths keep their leading slash");
+        assert!(is_code(".env") && is_code("config/app.ini") && is_code(".env.local") && !is_code("logo.png"));
         assert_eq!(u[0].name, "src (2)");
     }
 
@@ -1021,10 +1028,13 @@ mod tests {
 
     #[test]
     fn a_reported_suffix_prefers_the_target_file_over_an_extra_folder() {
-        let known = vec!["config/app.yaml".to_string(), "/extra/config/app.yaml".to_string()];
+        let known = vec!["/extra/config/app.yaml".to_string(), "config/app.yaml".to_string()];
         let answer = r#"[{"title":"Secret","severity":"high","file":"app.yaml","line":1,"evidence":"password = 'x'"}]"#;
         let found = parse_findings(answer, "m1", "secrets", &known);
-        assert_eq!(found[0].file, "config/app.yaml", "relative target path wins over an extra absolute path");
+        assert_eq!(found[0].file, "/extra/config/app.yaml", "the unit's file listed first wins");
+        let known = vec!["config/app.yaml".to_string(), "/extra/config/app.yaml".to_string()];
+        let found = parse_findings(answer, "m1", "secrets", &known);
+        assert_eq!(found[0].file, "config/app.yaml", "and target-relative wins when listed first");
         let answer = r#"[{"title":"Secret","severity":"high","file":"/extra/config/app.yaml","line":1,"evidence":"password = 'x'"}]"#;
         let found = parse_findings(answer, "m1", "secrets", &known);
         assert_eq!(found[0].file, "/extra/config/app.yaml", "an exact extra path is kept");

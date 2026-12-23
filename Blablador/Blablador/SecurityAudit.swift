@@ -337,10 +337,10 @@ final class SecurityAudit: ObservableObject {
         panel.begin { [weak self] response in
             Task { @MainActor [weak self] in
                 self?.extrasPanelOpen = false
-                guard response == .OK, !panel.urls.isEmpty else { return }
+                let chosen = response == .OK ? panel.urls.map { $0.resolvingSymlinksInPath().path } : []
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 let file = dir.appendingPathComponent("extras")
-                let added = panel.urls.map { $0.resolvingSymlinksInPath().path }.joined(separator: "\n") + "\n"
+                let added = (chosen + ["# done"]).joined(separator: "\n") + "\n"
                 // O_APPEND: the audit (or a terminal answer) may be writing to the same file concurrently.
                 let fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
                 guard fd >= 0 else {

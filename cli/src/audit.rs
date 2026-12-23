@@ -172,9 +172,6 @@ struct State {
     /// Signature of the `extras` file last read, so the watcher doesn't list extra folders every half second.
     #[serde(skip)]
     extra_sig: Option<(u64, u128)>,
-    /// Units whose hunting jobs have all been answered; None on states saved before extra folders existed.
-    #[serde(default)]
-    hunted_units: Option<usize>,
     /// Units a hunting pass has considered (snapshot size), so new units trigger a hunt while failed ones don't loop.
     #[serde(default)]
     attempted_units: Option<usize>,
@@ -350,13 +347,14 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     if !o.json {
         tell(&state, &format!("Extra folders or files? Add --include PATH, or paths in {} while it runs.", extras_file.display()));
     }
+    // Checked once before the reader thread takes Stdin's lock, so the audit never waits on the terminal's input lock.
+    let stdin_terminal = !o.json && std::io::stdin().is_terminal();
     // A terminal run can ask for extra folders without holding up the models: a reader thread appends what is typed
     // to the audit's extras file, which the audit polls.
-    if !o.json && std::io::stdin().is_terminal() {
+    if stdin_terminal {
         let file = extras_file.clone();
         eprintln!("Extra folders or files to audit? Type a path and press Enter (empty to skip). The audit is running meanwhile.");
         std::thread::spawn(move || {
-            use std::io::Write;
             let stdin = std::io::stdin();
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             for line in stdin.lock().lines().map_while(Result::ok) {
@@ -371,19 +369,18 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
                         continue;
                     }
                 };
-                let result = std::fs::OpenOptions::new().create(true).append(true).open(&file).and_then(|mut f| writeln!(f, "{}", path.display()));
-                match result {
+                match append_extra(&file, &path.to_string_lossy()) {
                     Ok(()) => eprintln!("Added to the audit: {} (another path, or Enter to continue)", path.display()),
                     Err(e) => eprintln!("Couldn't add {} to the audit: {e}", path.display()),
                 }
             }
+            let _ = append_extra(&file, "# done");
         });
     }
     let state = Arc::new(Mutex::new(state));
     {
         let mut s = state.lock().unwrap();
-        if s.hunted_units.is_none() {
-            s.hunted_units = Some(completed_units(&s));
+        if s.attempted_units.is_none() {
             s.attempted_units = Some(s.units.len());
         }
     }
@@ -415,7 +412,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     if (3..5).contains(&phase(&state)) && !cancel.load(Ordering::Relaxed) {
         refresh_extra(&state);
         let mut s = state.lock().unwrap();
-        if s.hunted_units.unwrap_or(0) < s.units.len() {
+        if s.units.len() > s.attempted_units.unwrap_or(0) {
             s.phase = 2;
             s.planned = false;
             s.save();
@@ -437,16 +434,18 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         let mut files = all_files(&state.lock().unwrap());
         // If the target has no code yet, the picker/prompt may be the only source: wait a little for an extra path
         // instead of failing before the user can answer.
-        let interactive = o.json || std::io::stdin().is_terminal();
+        let interactive = o.json || stdin_terminal;
         if files.is_empty() && interactive {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while files.is_empty() && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+            while files.is_empty() && !cancel.load(Ordering::Relaxed) && !extras_done(&dir) {
                 std::thread::sleep(Duration::from_millis(200));
                 refresh_extra(&state);
                 files = all_files(&state.lock().unwrap());
             }
         }
         if files.is_empty() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             return Err("No source files to audit here.".into());
         }
         run.map(&files);
@@ -479,11 +478,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
                 }
             }
             if !cancel.load(Ordering::Relaxed) {
-                {
-                    let mut s = state.lock().unwrap();
-                    s.hunted_units = Some(completed_units(&s));
-                    s.save();
-                }
+                state.lock().unwrap().save();
                 advance(&state, 3);
             }
         }
@@ -959,6 +954,18 @@ fn startup_extra(o: &Options, cwd: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
+/// Whether the frontend finished asking for extra folders/files (wrote `# done` to the extras file).
+fn extras_done(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("extras")).ok().is_some_and(|t| t.lines().any(|l| l.trim() == "# done"))
+}
+
+/// Appends one line to the audit's `extras` file with O_APPEND-style append mode.
+fn append_extra(file: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    writeln!(f, "{line}")
+}
+
 /// Paths written into the audit's `extras` file, one per line (relative ones resolve against the audited target, so
 /// a resume from another folder finds the same files).
 fn read_extra_file(dir: &Path, target: &Path) -> Vec<PathBuf> {
@@ -1016,25 +1023,6 @@ fn all_files(state: &State) -> Vec<(String, u64)> {
     let mut files = list_files(&state.target);
     files.extend(extra_files(&state.target, &state.extra, &files));
     files
-}
-
-/// Units whose every hunting job got an answer. Failed or budget-skipped jobs leave their unit out, so a resume can
-/// pick them up without the phase-4 loop retrying failed jobs forever.
-fn completed_units(s: &State) -> usize {
-    let hunters = s.roster.all();
-    if hunters.is_empty() {
-        return s.units.len();
-    }
-    s.units
-        .iter()
-        .enumerate()
-        .filter(|(ui, u)| {
-            lenses_for(u, &s.focus).into_iter().enumerate().all(|(li, lens)| {
-                let copies = if u.priority >= 4 && li < 2 { 2 } else { 1 };
-                (0..copies).all(|c| s.hunted.contains(&format!("hunt-{ui}-{lens}-{c}")))
-            })
-        })
-        .count()
 }
 
 /// Reads new paths from the audit's `extras` file, adds their files as new units (priority 3, not in the map), saves
@@ -1387,7 +1375,15 @@ impl Runner {
             let mut s = self.state.lock().unwrap();
             if let Some((model, answer)) = done {
                 let lens = job.key.split('-').nth(2).unwrap_or_default();
-                let known: Vec<String> = s.units.iter().flat_map(|u| u.files.iter().cloned()).collect();
+                let ui = job.key.split('-').nth(1).and_then(|n| n.parse::<usize>().ok());
+                let mut known: Vec<String> = ui.and_then(|i| s.units.get(i)).map(|u| u.files.clone()).unwrap_or_default();
+                for u in &s.units {
+                    for f in &u.files {
+                        if !known.contains(f) {
+                            known.push(f.clone());
+                        }
+                    }
+                }
                 let found = rules::parse_findings(&answer, &model, lens, &known);
                 let before: Vec<String> = s.findings.iter().map(|f| format!("{}:{}", f.id, f.finders.len())).collect();
                 let mut all = std::mem::take(&mut s.findings);
@@ -1913,6 +1909,8 @@ mod tests {
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(target.join("src/a.rs"), "fn a() {}").unwrap();
         std::fs::write(config.join("app.yaml"), "name: demo\n").unwrap();
+        std::fs::write(config.join("app.ini"), "[demo]\n").unwrap();
+        std::fs::write(config.join(".env"), "A=1\n").unwrap();
         std::fs::write(config.join("logo.png"), "not code").unwrap();
         let dotenv = root.join(".env.example");
         std::fs::write(&dotenv, "A=1\n").unwrap();
@@ -1925,6 +1923,8 @@ mod tests {
         let want_config = config.join("app.yaml").to_string_lossy().replace('\\', "/");
         let want_dotenv = dotenv.to_string_lossy().replace('\\', "/");
         assert!(names.contains(&want_config.as_str()), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with("app.ini")), "ini config files are included: {names:?}");
+        assert!(names.iter().any(|n| n.ends_with(".env")), "dotenv config files are included: {names:?}");
         assert!(names.contains(&want_dotenv.as_str()), "an explicitly named file keeps any extension: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("logo.png")), "a folder adds code/config files only: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("src/a.rs")), "the target is not added twice: {names:?}");

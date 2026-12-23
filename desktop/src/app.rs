@@ -654,6 +654,9 @@ impl App {
                     if ui.button("Done").clicked() {
                         done = true;
                     }
+                    if ui.button("Skip").clicked() {
+                        done = true;
+                    }
                 });
             });
         if folders {
@@ -663,8 +666,27 @@ impl App {
             self.pick_audit_extras(&dir, false);
         }
         if done {
+            self.mark_audit_extras_done(&dir);
             self.audit_extras_prompt = None;
         }
+    }
+
+    /// Tells the running audit that the extras window is finished (so an empty target stops waiting for a pick).
+    fn mark_audit_extras_done(&self, dir: &std::path::Path) {
+        let dir = dir.to_path_buf();
+        let events = self.events.clone();
+        self.runtime.spawn(async move {
+            use std::io::Write;
+            let result = (|| -> std::io::Result<()> {
+                std::fs::create_dir_all(&dir)?;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("extras"))?;
+                writeln!(file, "# done")
+            })();
+            if let Err(e) = result {
+                events.send(Event::Error(format!("Couldn't finish the extra folders prompt: {e}")));
+            }
+            events.context.request_repaint();
+        });
     }
 
     fn pick_audit_extras(&self, dir: &std::path::Path, folders: bool) {
