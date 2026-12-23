@@ -50,7 +50,7 @@ final class AgentChangesTests: XCTestCase {
         // Any branch, or a detached HEAD as on a pull request in CI.
         XCTAssertTrue(overview.contains("Git: ## "))
         XCTAssertTrue(overview.contains("Swift package: swift build, swift test"))
-        XCTAssertTrue(overview.contains("AGENTS.md (the project's instructions"))
+        XCTAssertTrue(overview.contains("AGENTS.md (project instructions"))
         XCTAssertTrue(overview.contains("Blablador/"))
         XCTAssertLessThanOrEqual(overview.count, ProjectOverview.maxLength + 2)
     }
