@@ -2,7 +2,7 @@ name: Blablador Code Review
 
 # Runs automatically on every pull request, and again when a repository member
 # comments /blablador-review on a pull request. The review is done by Blablador
-# (bla) — no Claude/Anthropic action, model or token is used.
+# (bla).
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
