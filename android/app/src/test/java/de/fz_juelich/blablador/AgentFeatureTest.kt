@@ -137,12 +137,12 @@ class AgentFeatureTest {
     @Test
     fun whatsNewShowsOnceAfterAnUpdate() {
         val newest = de.fz_juelich.blablador.data.WhatsNew.releases.first().first
-        assertEquals("4.2.0", newest)
+        assertEquals("4.2.1", newest)
         assertNull(de.fz_juelich.blablador.data.WhatsNew.unseen(null, hasChats = false))
         assertEquals(newest, de.fz_juelich.blablador.data.WhatsNew.unseen(null, hasChats = true)?.first)
         assertEquals(newest, de.fz_juelich.blablador.data.WhatsNew.unseen("3.2", hasChats = true)?.first)
         assertEquals(newest, de.fz_juelich.blablador.data.WhatsNew.unseen("3.16.0", hasChats = true)?.first)
-        assertNull(de.fz_juelich.blablador.data.WhatsNew.unseen("4.2.0", hasChats = true))
+        assertNull(de.fz_juelich.blablador.data.WhatsNew.unseen("4.2.1", hasChats = true))
         assertTrue(de.fz_juelich.blablador.data.WhatsNew.compare("3.10", "3.9") > 0)
         assertEquals(3, de.fz_juelich.blablador.data.WhatsNew.releases.first().second.size)
     }

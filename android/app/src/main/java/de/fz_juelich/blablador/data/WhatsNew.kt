@@ -15,6 +15,17 @@ data class WhatsNewItem(val icon: String, val title: String, val text: String, v
 
 object WhatsNew {
     val releases: List<Pair<String, List<WhatsNewItem>>> = listOf(
+        "4.2.1" to listOf(
+            WhatsNewItem("check", "Security hardening",
+                "Web reads connect to the checked public address, large files and outputs are bounded, and package, " +
+                    "MCP, update and keychain checks are tighter."),
+            WhatsNewItem("answer", "The whole question is shown",
+                "Long questions — such as whether to publish an audit — wrap to the full width of the box and " +
+                    "scroll, with the choices always visible."),
+            WhatsNewItem("key", "Links open from the terminal",
+                "In bla, web links in answers and tool output can be clicked to open in your browser, like the PR# " +
+                    "link on the status bar."),
+        ),
         "4.2.0" to listOf(
             WhatsNewItem("branch", "Type codes in decisions",
                 "Decisions whose options carry a letter in brackets — Introverted (I), Sensing (S) — now put the " +

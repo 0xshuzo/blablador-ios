@@ -12,6 +12,19 @@ struct WhatsNewItem: Identifiable, Hashable {
 
 enum WhatsNew {
     static let releases: [(version: String, items: [WhatsNewItem])] = [
+        ("4.2.1", [
+            WhatsNewItem(icon: "questionmark.bubble", title: "The whole question is shown",
+                         text: "When bla asks you to choose — such as whether to publish an audit — the question now "
+                         + "wraps to the full width of the box and scrolls with PageUp/PageDown, with the choices "
+                         + "always visible."),
+            WhatsNewItem(icon: "link", title: "Links in answers open",
+                         text: "Web links in answers and tool output — Markdown links and bare addresses — can now be "
+                         + "clicked to open in your browser, like the PR# link on the status bar. Only http(s) links "
+                         + "open, and links under the corner logo or a completion popup are ignored."),
+            WhatsNewItem(icon: "lock.shield", title: "Security hardening",
+                         text: "Web reads connect to the checked public address, large files and outputs are bounded, "
+                         + "and package, MCP, update and keychain checks are tighter."),
+        ]),
         ("4.2.0", [
             WhatsNewItem(icon: "waveform", title: "Talk without covering the chat",
                          text: "Voice mode is now a compact bar docked above the message box: the orb, what was heard or "
