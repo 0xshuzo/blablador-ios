@@ -172,6 +172,10 @@ struct State {
     /// Signature of the `extras` file last read, so the watcher doesn't list extra folders every half second.
     #[serde(skip)]
     extra_sig: Option<(u64, u128)>,
+    /// Number of units hunting has accounted for (answered or attempted), so new extras trigger a new hunt while failed
+    /// jobs stay for a manual resume.
+    #[serde(default)]
+    hunted_units: usize,
 }
 
 /// Where audits keep their folders: a work folder each, `BLA_HOME/work/audit/<id>/`.
@@ -355,15 +359,24 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
         std::thread::spawn(move || {
             use std::io::Write;
             let stdin = std::io::stdin();
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             for line in stdin.lock().lines().map_while(Result::ok) {
                 let line = line.trim();
                 if line.is_empty() {
                     break;
                 }
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
-                    let _ = writeln!(f, "{line}");
+                let path = match extra_path(line, &cwd) {
+                    Ok(path) => path,
+                    Err(why) => {
+                        eprintln!("Not added: {why}");
+                        continue;
+                    }
+                };
+                let result = std::fs::OpenOptions::new().create(true).append(true).open(&file).and_then(|mut f| writeln!(f, "{}", path.display()));
+                match result {
+                    Ok(()) => eprintln!("Added to the audit: {} (another path, or Enter to continue)", path.display()),
+                    Err(e) => eprintln!("Couldn't add {} to the audit: {e}", path.display()),
                 }
-                eprintln!("Added to the audit: {line} (another path, or Enter to continue)");
             }
         });
     }
@@ -395,8 +408,8 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     // to hunting only the unhunted ones, then verify and judge as usual.
     if (3..5).contains(&phase(&state)) && !cancel.load(Ordering::Relaxed) {
         refresh_extra(&state);
-        if run.has_unhunted() {
-            let mut s = state.lock().unwrap();
+        let mut s = state.lock().unwrap();
+        if s.units.len() > s.hunted_units {
             s.phase = 2;
             s.planned = false;
             s.save();
@@ -446,6 +459,11 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
                 }
             }
             if !cancel.load(Ordering::Relaxed) {
+                {
+                    let mut s = state.lock().unwrap();
+                    s.hunted_units = s.units.len();
+                    s.save();
+                }
                 advance(&state, 3);
             }
         }
@@ -467,7 +485,11 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
                 let _ = w.join();
             }
             refresh_extra(&state);
-            if !cancel.load(Ordering::Relaxed) && run.has_unhunted() {
+            let new_units = {
+                let s = state.lock().unwrap();
+                s.units.len() > s.hunted_units
+            };
+            if !cancel.load(Ordering::Relaxed) && new_units {
                 let mut s = state.lock().unwrap();
                 s.phase = 2;
                 s.planned = false;
@@ -917,14 +939,14 @@ fn startup_extra(o: &Options, cwd: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-/// Paths written into the audit's `extras` file, one per line (relative ones from the current folder).
-fn read_extra_file(dir: &Path) -> Vec<PathBuf> {
+/// Paths written into the audit's `extras` file, one per line (relative ones resolve against the audited target, so
+/// a resume from another folder finds the same files).
+fn read_extra_file(dir: &Path, target: &Path) -> Vec<PathBuf> {
     let Ok(text) = std::fs::read_to_string(dir.join("extras")) else { return Vec::new() };
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|line| extra_path(line, &cwd).ok())
+        .filter_map(|line| extra_path(line, target).ok())
         .collect()
 }
 
@@ -979,7 +1001,10 @@ fn all_files(state: &State) -> Vec<(String, u64)> {
 /// Reads new paths from the audit's `extras` file, adds their files as new units (priority 3, not in the map), saves
 /// the state and tells the chats what was added. Safe to call from the watcher thread.
 fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
-    let dir = state.lock().unwrap().dir();
+    let (dir, target) = {
+        let s = state.lock().unwrap();
+        (s.dir(), s.target.clone())
+    };
     let sig = std::fs::metadata(dir.join("extras"))
         .ok()
         .map(|m| {
@@ -992,7 +1017,7 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
         return false;
     }
     s.extra_sig = Some(sig);
-    let from_file = read_extra_file(&dir);
+    let from_file = read_extra_file(&dir, &target);
     let mut extra_changed = false;
     for p in from_file {
         if !s.extra.contains(&p) {
@@ -1277,26 +1302,6 @@ impl Runner {
         s.threat_model = threat_model;
         s.units = units;
         say(&format!("  {} units", s.units.len()));
-    }
-
-    /// Whether some unit has a hunting job that has not been answered yet and the budget still allows one.
-    fn has_unhunted(&self) -> bool {
-        let s = self.state.lock().unwrap();
-        if s.budget <= s.hunted.len() || s.roster.all().is_empty() {
-            return false;
-        }
-        for (ui, u) in s.units.iter().enumerate() {
-            for (li, lens) in lenses_for(u, &s.focus).into_iter().enumerate() {
-                let copies = if u.priority >= 4 && li < 2 { 2 } else { 1 };
-                for c in 0..copies {
-                    let key = format!("hunt-{ui}-{lens}-{c}");
-                    if !s.hunted.contains(&key) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
     }
 
     fn hunt(&self) -> bool {
@@ -1881,6 +1886,22 @@ mod tests {
         assert!(names.contains(&want_dotenv.as_str()), "an explicitly named file keeps any extension: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("logo.png")), "a folder adds code/config files only: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("src/a.rs")), "the target is not added twice: {names:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Relative entries in `extras` resolve against the audited target, not the folder the resume happens to run in.
+    #[test]
+    fn relative_extras_resolve_against_the_target() {
+        let root = std::env::temp_dir().join(format!("bla-audit-rel-{}", util::random_hex(6)));
+        let target = root.join("project");
+        let config = target.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("app.yaml"), "x: 1\n").unwrap();
+        let dir = root.join("audit");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("extras"), "config\n").unwrap();
+        let target = target.canonicalize().unwrap();
+        assert_eq!(read_extra_file(&dir, &target), vec![target.join("config").canonicalize().unwrap()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

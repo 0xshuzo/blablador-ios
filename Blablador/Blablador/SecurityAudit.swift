@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Darwin
 import SwiftUI
 
 /// One JSON line of `bla audit <DIR> --json`.
@@ -338,15 +339,20 @@ final class SecurityAudit: ObservableObject {
                 guard response == .OK, !panel.urls.isEmpty else { return }
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 let file = dir.appendingPathComponent("extras")
-                let added = panel.urls.map(\.path).joined(separator: "\n") + "\n"
-                // Append only: the audit (or a terminal answer) may be writing to the same file.
-                if !FileManager.default.fileExists(atPath: file.path) {
-                    FileManager.default.createFile(atPath: file.path, contents: nil)
+                let added = panel.urls.map { $0.resolvingSymlinksInPath().path }.joined(separator: "\n") + "\n"
+                // O_APPEND: the audit (or a terminal answer) may be writing to the same file concurrently.
+                let fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+                guard fd >= 0 else {
+                    self?.events.append("Couldn't add extra folders to the audit: \(String(cString: strerror(errno)))")
+                    self?.show()
+                    return
                 }
-                if let handle = try? FileHandle(forWritingTo: file) {
-                    defer { try? handle.close() }
-                    _ = try? handle.seekToEnd()
-                    try? handle.write(contentsOf: Data(added.utf8))
+                let data = Data(added.utf8)
+                let written = data.withUnsafeBytes { write(fd, $0.baseAddress, data.count) }
+                close(fd)
+                if written != data.count {
+                    self?.events.append("Couldn't add extra folders to the audit: \(String(cString: strerror(errno)))")
+                    self?.show()
                 }
             }
         }
