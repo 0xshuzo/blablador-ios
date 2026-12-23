@@ -371,7 +371,8 @@ pub fn open_url(url: &str) -> bool {
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])
     } else if cfg!(windows) {
-        ("cmd", &["/C", "start", ""])
+        // No cmd.exe: it would parse & and other URL characters as commands. rundll32 opens the URL directly.
+        ("rundll32.exe", &["url.dll,FileProtocolHandler"])
     } else {
         ("xdg-open", &[])
     };

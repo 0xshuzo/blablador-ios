@@ -1890,9 +1890,14 @@ fn is_web_url(url: &str) -> bool {
 /// sentence punctuation and unmatched closing brackets are left after the URL.
 fn bare_url_parts(word: &str) -> Option<(&str, &str, &str)> {
     let lower = word.to_ascii_lowercase();
-    let at = lower.find("https://").or_else(|| lower.find("http://"))?;
+    let at = match (lower.find("https://"), lower.find("http://")) {
+        (Some(https), Some(http)) => https.min(http),
+        (Some(https), None) => https,
+        (None, Some(http)) => http,
+        (None, None) => return None,
+    };
     let tail = &word[at..];
-    let scheme = if tail.to_ascii_lowercase().starts_with("https://") { 8 } else { 7 };
+    let scheme = if lower[at..].starts_with("https://") { 8 } else { 7 };
     let mut depth = 0i32;
     let mut end = tail.len();
     for (i, c) in tail.char_indices().skip(scheme) {
@@ -1918,6 +1923,10 @@ fn bare_url_parts(word: &str) -> Option<(&str, &str, &str)> {
         } else {
             break;
         }
+    }
+    // A URL wrapped in single quotes (shell output, prose) leaves the closing quote outside the link.
+    if url_end > scheme && tail[..url_end].ends_with('\'') {
+        url_end -= 1;
     }
     if url_end <= scheme {
         return None;
@@ -4659,10 +4668,18 @@ mod tests {
         let row = kept.iter().find(|r| r.plain.contains("a_b_!")).unwrap();
         let at = row.plain.find("https://example.org/a_b_!").unwrap();
         assert_eq!(row.link_at(row.plain[..at].width()), Some("https://example.org/a_b_!"));
-        // Non-web schemes are never clickable.
+        // Non-web schemes are never clickable, but their destination stays visible.
         let file = render(&Item::new(Kind::Answer, "Open [x](file:///etc/passwd)"), 80, 0);
         assert!(file.iter().all(|r| r.links.is_empty()));
+        assert!(file.iter().any(|r| r.plain.contains("(file:///etc/passwd)")), "the destination is still shown");
         assert!(!crate::util::open_url("file:///etc/passwd"), "open_url refuses non-http(s) addresses");
+        // The earliest scheme wins, and a closing single quote is not part of the URL.
+        assert_eq!(bare_url_parts("http://example.com/?next=https://other"), Some(("", "http://example.com/?next=https://other", "")));
+        assert_eq!(bare_url_parts("'https://example.com'"), Some(("'", "https://example.com", "'")));
+        // An image nested in a non-web link is not made clickable on its own.
+        let nested = render(&Item::new(Kind::Answer, "[![alt](https://img.example/i.png)](file:///x)"), 80, 0);
+        assert!(nested.iter().all(|r| r.links.is_empty()));
+        assert!(nested.iter().any(|r| r.plain.contains("(file:///x)")), "the enclosing destination is shown");
     }
 
     #[test]

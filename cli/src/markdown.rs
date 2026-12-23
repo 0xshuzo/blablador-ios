@@ -35,7 +35,8 @@ struct Md {
     /// One per run in `runs`: the URL the run is part of, for clickable links.
     run_links: Vec<Option<String>>,
     styles: Vec<Style>,
-    links: Vec<String>,
+    /// Open non-table links/images: destination and whether it may be clicked (only http/https).
+    links: Vec<(String, bool)>,
     /// One per open link/image: whether it pushed onto `links` (a table link or an image inside a link does not).
     link_owned: Vec<bool>,
     lists: Vec<Option<u64>>,
@@ -90,7 +91,7 @@ impl Md {
             }
             return;
         }
-        let link = self.links.last().cloned();
+        let link = self.links.last().and_then(|(url, clickable)| clickable.then(|| url.clone()));
         // pulldown-cmark splits plain text at potential emphasis delimiters (underscores, asterisks), so adjacent
         // chunks with the same style are joined again: a bare URL with `_` in it must reach the wrapper as one word.
         if let (Some((last, last_style)), Some(last_link)) = (self.runs.last_mut(), self.run_links.last()) {
@@ -307,27 +308,36 @@ impl Md {
             Tag::Strong => self.push_style(|s| s.add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
             Tag::Link { dest_url, .. } => {
-                if self.table.is_some() || !super::is_web_url(&dest_url) {
-                    // Table cells carry no clickable ranges, and non-web destinations (file:, custom schemes) are not
-                    // clickable: don't make their labels look clickable.
+                if self.table.is_some() {
+                    // Table cells carry no clickable ranges, so don't make their labels look clickable.
                     self.push_style(|s| s);
                     self.link_owned.push(false);
                 } else {
-                    self.links.push(dest_url.to_string());
+                    let clickable = super::is_web_url(&dest_url);
+                    self.links.push((dest_url.to_string(), clickable));
                     self.link_owned.push(true);
-                    self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+                    if clickable {
+                        self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+                    } else {
+                        self.push_style(|s| s);
+                    }
                 }
             }
             Tag::Image { dest_url, .. } => {
-                if self.table.is_some() || self.links.last().is_some() || !super::is_web_url(&dest_url) {
+                if self.table.is_some() || self.links.last().is_some() {
                     // In a table there are no link ranges; inside a link the alt text belongs to the enclosing link,
                     // so it opens the page rather than the image's own address.
                     self.push_style(|s| s);
                     self.link_owned.push(false);
                 } else {
-                    self.links.push(dest_url.to_string());
+                    let clickable = super::is_web_url(&dest_url);
+                    self.links.push((dest_url.to_string(), clickable));
                     self.link_owned.push(true);
-                    self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+                    if clickable {
+                        self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+                    } else {
+                        self.push_style(|s| s);
+                    }
                 }
             }
             _ => {}
@@ -383,7 +393,7 @@ impl Md {
             TagEnd::Link | TagEnd::Image => {
                 self.styles.pop();
                 let owned = self.link_owned.pop().unwrap_or(false);
-                let url = if owned { self.links.pop().unwrap_or_default() } else { String::new() };
+                let url = if owned { self.links.pop().map(|(url, _)| url).unwrap_or_default() } else { String::new() };
                 let shown: String = match self.table.as_ref() {
                     Some(t) => t.rows.last().and_then(|r| r.last()).map(|c| c.iter().map(|(t, _)| t.as_str()).collect()).unwrap_or_default(),
                     None => self.runs.iter().map(|(t, _)| t.as_str()).collect(),
