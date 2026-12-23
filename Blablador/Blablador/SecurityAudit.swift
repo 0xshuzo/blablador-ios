@@ -199,6 +199,7 @@ final class SecurityAudit: ObservableObject {
     /// The audit's extra-folder question is asked once per run, and only one picker is open at a time.
     private var extrasAsked = false
     private var extrasPanelOpen = false
+    private var extrasPanel: NSOpenPanel?
     private var sawJSON = false
     /// What bla last wrote to stderr: when it refuses without a JSON line (another audit is running, no key), that is
     /// what to show, not a guess that this bla cannot audit.
@@ -238,6 +239,8 @@ final class SecurityAudit: ObservableObject {
         buffer = Data(); sawJSON = false; refusal = ""
         extrasAsked = false
         extrasPanelOpen = false
+        extrasPanel?.cancel(nil)
+        extrasPanel = nil
         guard let bla = Self.executable else { error = Self.cannotAudit; show(finished: true); return }
 
         let process = Process()
@@ -299,9 +302,9 @@ final class SecurityAudit: ObservableObject {
         sawJSON = true
         switch line {
         case let .start(id, _): auditID = id
-        case let .askExtras(_, dir):
+        case let .askExtras(id, dir):
             if !extrasAsked, !dir.isEmpty {
-                askExtraFolders(URL(fileURLWithPath: dir))
+                askExtraFolders(URL(fileURLWithPath: dir), id: id)
             }
         case let .event(text): events.append(text); show()
         case let .output(label, model, text): outputs.append((label, model, text)); show()
@@ -324,11 +327,12 @@ final class SecurityAudit: ObservableObject {
     /// Asks for extra folders or files to include in the audit, without stopping it: the panel is non-blocking and
     /// the models keep reading the target while it is open. The chosen paths are appended to the audit's `extras` file,
     /// which the running audit polls.
-    private func askExtraFolders(_ dir: URL) {
+    private func askExtraFolders(_ dir: URL, id: String) {
         guard !extrasPanelOpen else { return }
         extrasAsked = true
         extrasPanelOpen = true
         let panel = NSOpenPanel()
+        extrasPanel = panel
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
@@ -336,7 +340,11 @@ final class SecurityAudit: ObservableObject {
         panel.message = "Choose extra folders or files to audit (optional). The audit keeps running while you choose."
         panel.begin { [weak self] response in
             Task { @MainActor [weak self] in
-                self?.extrasPanelOpen = false
+                guard let self else { return }
+                self.extrasPanelOpen = false
+                if self.extrasPanel === panel { self.extrasPanel = nil }
+                // The audit may have finished or a new one started while the panel was open.
+                guard self.running, self.auditID == id else { return }
                 let chosen = response == .OK ? panel.urls.map { $0.resolvingSymlinksInPath().path } : []
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 let file = dir.appendingPathComponent("extras")
@@ -344,8 +352,8 @@ final class SecurityAudit: ObservableObject {
                 // O_APPEND: the audit (or a terminal answer) may be writing to the same file concurrently.
                 let fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
                 guard fd >= 0 else {
-                    self?.events.append("Couldn't add extra folders to the audit: \(String(cString: strerror(errno)))")
-                    self?.show()
+                    self.events.append("Couldn't add extra folders to the audit: \(String(cString: strerror(errno)))")
+                    self.show()
                     return
                 }
                 let data = Data(added.utf8)
@@ -353,8 +361,8 @@ final class SecurityAudit: ObservableObject {
                 let savedErrno = errno
                 close(fd)
                 if written != data.count {
-                    self?.events.append("Couldn't add extra folders to the audit: \(String(cString: strerror(savedErrno)))")
-                    self?.show()
+                    self.events.append("Couldn't add extra folders to the audit: \(String(cString: strerror(savedErrno)))")
+                    self.show()
                 }
             }
         }
@@ -370,6 +378,9 @@ final class SecurityAudit: ObservableObject {
     private func finished(status: Int32) {
         if !buffer.isEmpty { handle(String(decoding: buffer, as: UTF8.self)); buffer = Data() }
         running = false
+        extrasPanel?.cancel(nil)
+        extrasPanel = nil
+        extrasPanelOpen = false
         process = nil
         // bla said why it would not run: that, rather than a guess that this bla cannot audit.
         if status != 0, !sawJSON, error == nil { error = refusal.isEmpty ? Self.cannotAudit : refusal }

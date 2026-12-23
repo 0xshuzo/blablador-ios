@@ -679,8 +679,13 @@ impl App {
     fn mark_audit_extras_done(&self, dir: &std::path::Path) {
         let dir = dir.to_path_buf();
         let events = self.events.clone();
+        let audit = self.audit.clone();
         self.runtime.spawn(async move {
             use std::io::Write;
+            if !audit.running() {
+                events.context.request_repaint();
+                return;
+            }
             let result = (|| -> std::io::Result<()> {
                 std::fs::create_dir_all(&dir)?;
                 let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("extras"))?;
@@ -697,6 +702,7 @@ impl App {
         let dir = dir.to_path_buf();
         let events = self.events.clone();
         let picking = self.audit_extras_picking.clone();
+        let audit = self.audit.clone();
         picking.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.runtime.spawn(async move {
             use std::io::Write;
@@ -706,7 +712,8 @@ impl App {
             } else {
                 dialog.pick_files().await.map(|h| h.into_iter().map(|f| f.path().to_path_buf()).collect()).unwrap_or_default()
             };
-            if !picked.is_empty() {
+            // The audit may have finished while the dialog was open: don't write into a finished audit's extras file.
+            if !picked.is_empty() && audit.running() {
                 let result = (|| -> std::io::Result<()> {
                     std::fs::create_dir_all(&dir)?;
                     // Append only: the audit (or a terminal answer) may be writing to the same file.

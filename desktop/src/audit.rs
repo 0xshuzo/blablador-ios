@@ -38,7 +38,7 @@ struct Shared {
     version: u64,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Audit {
     folder: Option<PathBuf>,
     shared: Arc<Mutex<Shared>>,

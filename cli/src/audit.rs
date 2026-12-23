@@ -321,7 +321,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     }
     // Old extras (paths and any # done marker) are folded into the state and the file moved aside before the new
     // run advertises it: no truncation of a file another process may still be appending to, and a resume asks again.
-    let old_extras = read_extra_file(&state.dir(), &state.target);
+    let (old_extras, _) = read_extra_file(&state.dir(), &state.target);
     for p in old_extras {
         if !state.extra.contains(&p) {
             state.extra.push(p);
@@ -441,7 +441,16 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     // are picked up before the map and while hunting; models keep reading the target while the question is open.
     if phase(&state) == 1 && !cancel.load(Ordering::Relaxed) {
         refresh_extra(&state);
-        let mut files = all_files(&state.lock().unwrap());
+        // The target is listed once; an empty target waits for extras without respawning git/walk every 200 ms.
+        let target = state.lock().unwrap().target.clone();
+        let target_files = list_files(&target);
+        let with_extras = |state: &Arc<Mutex<State>>, target_files: &[(String, u64)]| {
+            let s = state.lock().unwrap();
+            let mut files = target_files.to_vec();
+            files.extend(extra_files(&s.target, &s.extra, &files));
+            files
+        };
+        let mut files = with_extras(&state, &target_files);
         // If the target has no code yet, the picker/prompt may be the only source: wait a little for an extra path
         // instead of failing before the user can answer.
         let interactive = o.json || stdin_terminal;
@@ -452,7 +461,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             while files.is_empty() && !cancel.load(Ordering::Relaxed) && !extras_done(&dir) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(200));
                 refresh_extra(&state);
-                files = all_files(&state.lock().unwrap());
+                files = with_extras(&state, &target_files);
             }
         }
         if files.is_empty() {
@@ -983,13 +992,17 @@ fn append_extra(file: &Path, line: &str) -> std::io::Result<()> {
 
 /// Paths written into the audit's `extras` file, one per line (relative ones resolve against the audited target, so
 /// a resume from another folder finds the same files).
-fn read_extra_file(dir: &Path, target: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(dir.join("extras")) else { return Vec::new() };
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|line| extra_path(line, target).ok())
-        .collect()
+fn read_extra_file(dir: &Path, target: &Path) -> (Vec<PathBuf>, bool) {
+    let Ok(text) = std::fs::read_to_string(dir.join("extras")) else { return (Vec::new(), true) };
+    let mut paths = Vec::new();
+    let mut all_ok = true;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        match extra_path(line, target) {
+            Ok(path) => paths.push(path),
+            Err(_) => all_ok = false,
+        }
+    }
+    (paths, all_ok)
 }
 
 /// A file's identity on disk, for avoiding duplicates between the target and extra folders.
@@ -1008,9 +1021,11 @@ fn display_path(path: &Path) -> String {
 fn extra_files(target: &Path, extra: &[PathBuf], existing: &[(String, u64)]) -> Vec<(String, u64)> {
     let mut known: HashSet<PathBuf> = existing.iter().map(|(f, _)| file_key(target, f)).collect();
     let mut out = Vec::new();
+    let target_canon = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
     for extra in extra {
         let Ok(canon) = extra.canonicalize() else { continue };
-        if canon == target {
+        // An extra equal to or containing the target would re-expose the target's ignored secrets (e.g. .env).
+        if target_canon.starts_with(&canon) {
             continue;
         }
         if canon.is_dir() {
@@ -1054,12 +1069,14 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
             (m.len(), modified)
         })
         .unwrap_or((0, 0));
+    let (from_file, all_ok) = read_extra_file(&dir, &target);
     let mut s = state.lock().unwrap();
-    if s.extra_sig == Some(sig) {
+    if s.extra_sig == Some(sig) && all_ok {
         return false;
     }
-    s.extra_sig = Some(sig);
-    let from_file = read_extra_file(&dir, &target);
+    if all_ok {
+        s.extra_sig = Some(sig);
+    }
     let mut extra_changed = false;
     for p in from_file {
         if !s.extra.contains(&p) {
@@ -1242,8 +1259,21 @@ impl engine::Exec for Audit<'_> {
         let live_file = working.join(format!("{name}.json"));
         let head = serde_json::json!({"key": job.key, "label": job.label, "model": model});
         let prompt = self.prompts.get(&job.key).map(String::as_str).unwrap_or_default();
-        // Only explicitly included extra paths get the secret-read exception; the target keeps its default checks.
-        let roots = self.runner.state.lock().unwrap().extra.clone();
+        // Only the extra files actually selected for audit get the secret-read exception, not whole trees and never the
+        // target (unless a file inside it was explicitly included, which shows up as an absolute extra unit file).
+        let roots: Vec<PathBuf> = {
+            let s = self.runner.state.lock().unwrap();
+            let mut roots: Vec<PathBuf> = s
+                .units
+                .iter()
+                .flat_map(|u| u.files.iter())
+                .filter(|f| Path::new(f).is_absolute())
+                .map(PathBuf::from)
+                .collect();
+            roots.sort();
+            roots.dedup();
+            roots
+        };
         let result = ask(model, prompt, &self.target, &roots, &log, None, &self.runner.cancel, stop, Some((live_file.clone(), head)));
         let _ = std::fs::remove_file(&live_file);
         if let Some(n) = self.running.lock().unwrap().get_mut(&job.key) {
@@ -1988,7 +2018,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("extras"), "config\n").unwrap();
         let target = target.canonicalize().unwrap();
-        assert_eq!(read_extra_file(&dir, &target), vec![target.join("config").canonicalize().unwrap()]);
+        assert_eq!(read_extra_file(&dir, &target).0, vec![target.join("config").canonicalize().unwrap()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
