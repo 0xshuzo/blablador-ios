@@ -562,6 +562,8 @@ struct State {
     steering: Vec<String>,
     question: Option<Question>,
     choice: Option<Choice>,
+    /// First question line shown in the choice box when a long question needs scrolling.
+    choice_scroll: usize,
     /// The agents working for this conversation right now, as name and what each is doing. Refreshed on the
     /// clock rather than on every keystroke: it comes off disk, and only changes when an agent does.
     /// How far the mailbox has been taken in but not yet written down as read. Kept apart from `inbox_at`
@@ -662,6 +664,7 @@ impl State {
             steering: Vec::new(),
             question: None,
             choice: None,
+            choice_scroll: 0,
             viewing: None,
             jobs: Vec::new(),
             read_to: 0,
@@ -998,6 +1001,7 @@ impl Screen {
             steering: Vec::new(),
             question: None,
             choice: None,
+            choice_scroll: 0,
             viewing: None,
             jobs: Vec::new(),
             read_to: 0,
@@ -1609,6 +1613,7 @@ impl Ui for Screen {
         let options = options.to_vec();
         self.with(|s| {
             s.choice = Some(Choice { text: question.to_string(), options, answer: send });
+            s.choice_scroll = 0;
             s.selected_button = 0;
             s.top = None;
         });
@@ -1794,6 +1799,26 @@ impl Wrap {
     }
 
     fn word(&mut self, word: &str, style: Style) {
+        // A bare URL in ordinary text is clickable, and keeps its whole address even when wrapping splits the word
+        // across rows: the link range on each row carries the full URL.
+        if self.current_link.is_none() {
+            if let Some((prefix, url, suffix)) = bare_url_parts(word) {
+                if !prefix.is_empty() {
+                    self.word_plain(prefix, style);
+                }
+                let previous = self.current_link.replace(url.to_string());
+                self.word_plain(url, style);
+                self.current_link = previous;
+                if !suffix.is_empty() {
+                    self.word_plain(suffix, style);
+                }
+                return;
+            }
+        }
+        self.word_plain(word, style);
+    }
+
+    fn word_plain(&mut self, word: &str, style: Style) {
         let w = word.width();
         let space = word.chars().all(char::is_whitespace);
         if space && self.col == self.indent && !self.rows.is_empty() {
@@ -1846,6 +1871,45 @@ impl Wrap {
         }
         self.rows
     }
+}
+
+/// Splits a whitespace-delimited word into text before a bare http(s) URL, the URL, and text after it. Trailing
+/// sentence punctuation and unmatched closing brackets are left after the URL.
+fn bare_url_parts(word: &str) -> Option<(&str, &str, &str)> {
+    let lower = word.to_ascii_lowercase();
+    let at = lower.find("https://").or_else(|| lower.find("http://"))?;
+    let tail = &word[at..];
+    let scheme = if tail.to_ascii_lowercase().starts_with("https://") { 8 } else { 7 };
+    let mut depth = 0i32;
+    let mut end = tail.len();
+    for (i, c) in tail.char_indices().skip(scheme) {
+        match c {
+            '<' | '>' | '"' | '`' | '|' => {
+                end = i;
+                break;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => {
+                end = i;
+                break;
+            }
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    let mut url_end = end;
+    while url_end > scheme {
+        let last = tail[..url_end].chars().next_back().unwrap_or(' ');
+        if ".,;:!?'*_".contains(last) {
+            url_end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if url_end <= scheme {
+        return None;
+    }
+    Some((&word[..at], &tail[..url_end], &tail[url_end..]))
 }
 
 fn wrapped(text: &str, width: usize, first: (&str, Style), rest: (&str, Style), style: Style) -> Vec<Row> {
@@ -2065,59 +2129,7 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             rows.extend(wrapped(&item.text, width, ("✗ ", Style::default().fg(Color::Red)), ("  ", Style::default()), Style::default().fg(Color::Red)))
         }
     }
-    linkify(&mut rows);
     rows
-}
-
-/// Adds clickable ranges for bare http(s) addresses in rendered rows (model answers, tool output, notices), skipping
-/// ranges that a Markdown link already covers. The URL stops at whitespace or a closing delimiter, and trailing
-/// sentence punctuation is left out.
-fn linkify(rows: &mut [Row]) {
-    for row in rows {
-        let mut found: Vec<LinkSpan> = Vec::new();
-        let lower = row.plain.to_ascii_lowercase();
-        let mut from = 0;
-        while let Some(rel) = lower[from..].find("http") {
-            let at = from + rel;
-            let rest = &lower[at..];
-            let scheme = if rest.starts_with("https://") {
-                8
-            } else if rest.starts_with("http://") {
-                7
-            } else {
-                from = at + 4;
-                continue;
-            };
-            let end = row.plain[at + scheme..]
-                .char_indices()
-                .find(|(_, c)| c.is_whitespace() || "<>\"`|)]}".contains(*c))
-                .map(|(i, _)| at + scheme + i)
-                .unwrap_or(row.plain.len());
-            let mut url_end = end;
-            while url_end > at + scheme {
-                let last = row.plain[..url_end].chars().next_back().unwrap_or(' ');
-                if ".,;:!?'*_".contains(last) {
-                    url_end -= last.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            if url_end > at + scheme {
-                let start_col = row.plain[..at].width();
-                let end_col = row.plain[..url_end].width();
-                let overlaps = row.links.iter().any(|l| start_col < l.end && end_col > l.start)
-                    || found.iter().any(|l| start_col < l.end && end_col > l.start);
-                if !overlaps {
-                    found.push(LinkSpan { start: start_col, end: end_col, url: row.plain[at..url_end].to_string() });
-                }
-                from = url_end;
-            } else {
-                from = at + scheme;
-            }
-        }
-        row.links.extend(found);
-        row.links.sort_by_key(|l| l.start);
-    }
 }
 
 // ---------- The input box ----------
@@ -2297,19 +2309,16 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     let status_h = if s.busy || s.toast.is_some() { 1 } else { 0 };
     let voice_h = if s.voice.is_some() { 1 } else { 0 };
     let question_h = if s.question.is_some() { 5 } else { 0 };
-    // The question wraps inside the box: a long question (an audit's publishing question, for one) must be shown
-    // whole, not clipped to one line.
+    // The question wraps by display width inside the box: a long question (an audit's publishing question, for one)
+    // must be shown whole, not clipped to one line. The box height is bounded so the options stay on screen; a longer
+    // question scrolls with PageUp/PageDown.
     let choice_width = area.width.saturating_sub(2).max(10) as usize;
     let choice_lines: Vec<String> = s
         .choice
         .as_ref()
-        .map(|c| crate::picker::wrap(&clean(&c.text), choice_width))
+        .map(|c| wrap_question(&c.text, choice_width))
         .unwrap_or_default();
-    let choice_h = if s.choice.is_some() {
-        (choice_lines.len() + s.choice.as_ref().map(|c| c.options.len()).unwrap_or(0) + 3) as u16
-    } else {
-        0
-    };
+    let choice_options = s.choice.as_ref().map(|c| c.options.len()).unwrap_or(0);
     let queue_h = (s.queued.len() + s.steering.len()).min(3) as u16;
     // main, plus whatever agents are working right now. Nothing is shown when nothing is running: a strip that
     // is always there is furniture, and the point is to notice when something else is going on.
@@ -2320,6 +2329,14 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     // leave it.
     let running = strip(s);
     let agents_h = if running.is_empty() { 0 } else { running.len() as u16 + 1 };
+    let choice_h = if s.choice.is_some() {
+        let other_below = status_h + voice_h + question_h + agents_h + queue_h + input_rows + 3;
+        let max_h = area.height.saturating_sub(other_below + 1).max(choice_options as u16 + 4);
+        let max_question = max_h.saturating_sub(choice_options as u16 + 3).max(1) as usize;
+        (choice_lines.len().min(max_question) + choice_options + 3) as u16
+    } else {
+        0
+    };
     bottom.push((status_h, "status"));
     let below = status_h + voice_h + question_h + choice_h + agents_h + queue_h + input_rows + 2 + 1;
     let transcript = Rect { x: 0, y: 0, width: area.width, height: area.height.saturating_sub(below) };
@@ -2699,20 +2716,28 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     // A question from the model, with its own options.
     if let Some(c) = &s.choice {
         let r = Rect { x: 0, y, width: area.width, height: choice_h };
+        let inner = block_inner(r);
+        let lines = wrap_question(&c.text, inner.width.max(10) as usize);
+        let shown = (inner.height.saturating_sub(c.options.len() as u16 + 1)).max(1) as usize;
+        let max_scroll = lines.len().saturating_sub(shown);
+        let scroll = s.choice_scroll.min(max_scroll);
+        let title = if max_scroll > 0 {
+            format!(" Which? ({}-{} of {}, PgUp/PgDn) ", scroll + 1, scroll + shown, lines.len())
+        } else {
+            " Which? ".to_string()
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(ACCENT))
-            .title(Span::styled(" Which? ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
-        let inner = block.inner(r);
+            .title(Span::styled(title, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
         frame.render_widget(block, r);
         // The question is the model's text, so it is cleaned before it is drawn: it must not redraw this box.
-        let lines = crate::picker::wrap(&clean(&c.text), inner.width.max(10) as usize);
-        for (i, line) in lines.iter().enumerate() {
+        for (i, line) in lines.iter().skip(scroll).take(shown).enumerate() {
             let rect = Rect { x: inner.x, y: inner.y + i as u16, width: inner.width, height: 1 };
             frame.render_widget(Paragraph::new(Span::styled(line.clone(), Style::default().add_modifier(Modifier::BOLD))), rect);
         }
-        let options_y = inner.y + lines.len() as u16 + 1;
+        let options_y = inner.y + shown as u16 + 1;
         for (i, option) in c.options.iter().enumerate() {
             let style = if i == s.selected_button { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
             let row = Rect { y: options_y + i as u16, height: 1, ..inner };
@@ -3411,6 +3436,7 @@ fn answer(s: &mut State, a: Approval) {
 
 /// Answers an open question, by the index of an option or not at all.
 fn chose(s: &mut State, which: Option<usize>) {
+    s.choice_scroll = 0;
     if let Some(c) = s.choice.take() {
         let picked = which.and_then(|i| c.options.get(i).cloned());
         let said = picked.clone().unwrap_or_else(|| "left to the model".to_string());
@@ -3457,6 +3483,8 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                     chose(s, Some(i));
                 }
             }
+            KeyCode::PageUp => s.choice_scroll = s.choice_scroll.saturating_sub(1),
+            KeyCode::PageDown => s.choice_scroll += 1,
             KeyCode::Enter => {
                 let i = s.selected_button.min(most);
                 chose(s, Some(i))
@@ -3464,8 +3492,6 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             // Declining is an answer too: the model is told to decide for itself rather than left waiting.
             KeyCode::Esc => chose(s, None),
             KeyCode::Char('c') if ctrl => chose(s, None),
-            KeyCode::PageUp => scroll(s, -(s.hits.transcript.height as isize - 2)),
-            KeyCode::PageDown => scroll(s, s.hits.transcript.height as isize - 2),
             _ => {}
         }
         return;
@@ -4045,6 +4071,25 @@ fn history(s: &mut State, step: isize) {
     s.browsing = Some((next, typed));
 }
 
+/// The inside of a one-cell-bordered box.
+fn block_inner(r: Rect) -> Rect {
+    Rect {
+        x: r.x.saturating_add(1),
+        y: r.y.saturating_add(1),
+        width: r.width.saturating_sub(2),
+        height: r.height.saturating_sub(2),
+    }
+}
+
+/// Wraps a question by terminal display columns, using the same wrapping as transcript text (wide characters count
+/// as two columns).
+fn wrap_question(text: &str, width: usize) -> Vec<String> {
+    let mut w = Wrap::new(width.max(10), ("", Style::default()), ("", Style::default()));
+    w.text(&clean(text), Style::default());
+    let rows = w.finish();
+    if rows.is_empty() { vec![String::new()] } else { rows.into_iter().map(|r| r.plain).collect() }
+}
+
 fn inside(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
@@ -4601,6 +4646,72 @@ mod tests {
         assert_eq!(transcript_link(&s, 1 + col as u16, 5).as_deref(), Some("https://example.org/page"));
         assert!(transcript_link(&s, col as u16, 5).is_none(), "the left margin is not the link");
         assert!(transcript_link(&s, 1 + col as u16, 6).is_none(), "another row has no link there");
+    }
+
+    #[test]
+    fn a_wrapped_url_stays_clickable_on_every_row() {
+        let url = "https://example.org/a/very/long/path/that/wraps/across/several/rows";
+        let item = Item::new(Kind::Answer, format!("Open {url} now"));
+        let rows = render(&item, 30, 0);
+        let linked: Vec<&Row> = rows.iter().filter(|r| !r.links.is_empty()).collect();
+        assert!(linked.len() >= 2, "the long URL wraps across rows: {:?}", rows.iter().map(|r| &r.plain).collect::<Vec<_>>());
+        for row in &linked {
+            for link in &row.links {
+                assert_eq!(link.url, url, "every wrapped piece opens the whole URL");
+                assert_eq!(row.link_at(link.start), Some(url));
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_question_scrolls_while_options_stay_on_screen() {
+        let (tx, _rx) = channel();
+        let mut s = State::empty();
+        s.choice = Some(Choice {
+            text: format!("{} FINAL_MARKER", "a long question that keeps going ".repeat(20)),
+            options: vec!["Yes, publish".into(), "No, keep local".into()],
+            answer: tx,
+        });
+        let (w, h) = (40u16, 16u16);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        let screen = |s: &mut State, terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>| -> String {
+            terminal.draw(|f| draw(f, s, 0)).unwrap();
+            let b = terminal.backend().buffer().clone();
+            (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+        let first = screen(&mut s, &mut terminal);
+        assert!(first.contains("Yes, publish") && first.contains("No, keep local"), "options are visible:\n{first}");
+        assert!(first.contains("PgUp/PgDn"), "a long question says it can scroll:\n{first}");
+        s.choice_scroll = usize::MAX;
+        let last = screen(&mut s, &mut terminal);
+        assert!(last.contains("FINAL_MARKER"), "scrolled to the end of the question:\n{last}");
+        assert!(last.contains("Yes, publish") && last.contains("No, keep local"), "options stay visible while scrolling:\n{last}");
+    }
+
+    #[test]
+    fn wide_characters_wrap_by_display_width_in_the_choice_box() {
+        let (tx, _rx) = channel();
+        let mut s = State::empty();
+        s.choice = Some(Choice {
+            text: format!("{} END", "这是一个很长的问题，用来检查宽字符换行是否按显示列计算。".repeat(3)),
+            options: vec!["Yes".into(), "No".into()],
+            answer: tx,
+        });
+        let (w, h) = (30u16, 20u16);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut s, 0)).unwrap();
+        let b = terminal.backend().buffer().clone();
+        let screen: String = (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("END"), "wide characters don't push the end off the box:\n{screen}");
+        assert!(screen.contains("Yes") && screen.contains("No"));
+    }
+
+    #[test]
+    fn a_markdown_link_in_a_table_is_not_a_fake_clickable_label() {
+        let rows = markdown("| Link |\n|---|\n| [docs](https://example.org/docs) |", 60, "● ", Style::default());
+        assert!(rows.iter().all(|r| r.links.is_empty()), "table rows carry no link ranges");
+        let label = rows.iter().find(|r| r.plain.contains("docs")).expect("the label is rendered");
+        assert!(label.line.spans.iter().all(|s| s.style.fg != Some(LINK)), "the table label is not styled like a clickable link");
     }
 
     #[test]

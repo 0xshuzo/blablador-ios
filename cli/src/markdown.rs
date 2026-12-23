@@ -295,8 +295,13 @@ impl Md {
             Tag::Strong => self.push_style(|s| s.add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                self.links.push(dest_url.to_string());
-                self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+                if self.table.is_some() {
+                    // Table cells carry no clickable ranges, so don't make their labels look clickable.
+                    self.push_style(|s| s);
+                } else {
+                    self.links.push(dest_url.to_string());
+                    self.push_style(|s| s.fg(LINK).add_modifier(Modifier::UNDERLINED));
+                }
             }
             _ => {}
         }
@@ -350,7 +355,7 @@ impl Md {
             }
             TagEnd::Link | TagEnd::Image => {
                 self.styles.pop();
-                let url = self.links.pop().unwrap_or_default();
+                let url = if self.table.is_some() { String::new() } else { self.links.pop().unwrap_or_default() };
                 let shown: String = match self.table.as_ref() {
                     Some(t) => t.rows.last().and_then(|r| r.last()).map(|c| c.iter().map(|(t, _)| t.as_str()).collect()).unwrap_or_default(),
                     None => self.runs.iter().map(|(t, _)| t.as_str()).collect(),
