@@ -178,6 +178,9 @@ struct State {
     /// Unresolved paths from the extras file, retried on later polls without re-walking folders.
     #[serde(default)]
     pending_extra: Vec<String>,
+    /// Number of `extra` paths already turned into units, so resume materialises new ones once.
+    #[serde(default)]
+    extra_materialized: usize,
 }
 
 /// Where audits keep their folders: a work folder each, `BLA_HOME/work/audit/<id>/`.
@@ -1044,8 +1047,9 @@ fn extra_files(target: &Path, extra: &[PathBuf], existing: &[(String, u64)]) -> 
     let target_canon = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
     for extra in extra {
         let Ok(canon) = extra.canonicalize() else { continue };
-        // An extra equal to or containing the target would re-expose the target's ignored secrets (e.g. .env).
-        if target_canon.starts_with(&canon) {
+        // An extra equal to, containing or inside the target would re-expose the target's ignored secrets (e.g. .env)
+        // because extra folders are walked without gitignore filtering.
+        if target_canon.starts_with(&canon) || canon.starts_with(&target_canon) {
             continue;
         }
         if canon.is_dir() {
@@ -1068,13 +1072,6 @@ fn extra_files(target: &Path, extra: &[PathBuf], existing: &[(String, u64)]) -> 
     out
 }
 
-/// All files for the map: the target's code plus any extra folders/files.
-fn all_files(state: &State) -> Vec<(String, u64)> {
-    let mut files = list_files(&state.target);
-    files.extend(extra_files(&state.target, &state.extra, &files));
-    files
-}
-
 /// Reads new paths from the audit's `extras` file, adds their files as new units (priority 3, not in the map), saves
 /// the state and tells the chats what was added. Safe to call from the watcher thread.
 fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
@@ -1091,7 +1088,7 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
         .unwrap_or((0, 0));
     let mut s = state.lock().unwrap();
     let same = s.extra_sig == Some(sig);
-    if same && s.pending_extra.is_empty() {
+    if same && s.pending_extra.is_empty() && s.extra.len() == s.extra_materialized {
         return false;
     }
     let mut extra_changed = false;
@@ -1128,24 +1125,24 @@ fn refresh_extra(state: &Arc<Mutex<State>>) -> bool {
             Err(_) => s.pending_extra.push(line),
         }
     }
-    if !extra_changed && !pending_resolved {
-        if file_changed {
+    if s.units.is_empty() {
+        if extra_changed || file_changed {
             s.save();
         }
         return false;
     }
-    if s.units.is_empty() {
-        if extra_changed {
+    let materialise = extra_changed || pending_resolved || s.extra.len() != s.extra_materialized;
+    if !materialise {
+        if file_changed {
             s.save();
         }
         return false;
     }
     let existing: Vec<(String, u64)> = s.units.iter().flat_map(|u| u.files.iter().map(|f| (f.clone(), 0u64))).collect();
     let new_files = extra_files(&s.target, &s.extra, &existing);
+    s.extra_materialized = s.extra.len();
     if new_files.is_empty() {
-        if extra_changed {
-            s.save();
-        }
+        s.save();
         return false;
     }
     let mut units = rules::units(&new_files, UNIT_BYTES);
@@ -1322,11 +1319,13 @@ impl engine::Exec for Audit<'_> {
                 .collect();
             allowed.sort();
             allowed.dedup();
-            let path = s.dir().join("allowed-extras");
+            // Per-attempt file: concurrent jobs never rewrite a file another child is reading.
+            let path = s.dir().join(format!("allowed-{}.txt", util::random_hex(6)));
             let _ = std::fs::write(&path, allowed.join("\n"));
             path
         };
         let result = ask(model, prompt, &self.target, &allow_file, &log, None, &self.runner.cancel, stop, Some((live_file.clone(), head)));
+        let _ = std::fs::remove_file(&allow_file);
         let _ = std::fs::remove_file(&live_file);
         if let Some(n) = self.running.lock().unwrap().get_mut(&job.key) {
             *n -= 1;
@@ -2051,6 +2050,10 @@ mod tests {
         assert!(names.contains(&want_dotenv.as_str()), "an explicitly named file keeps any extension: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("logo.png")), "a folder adds code/config files only: {names:?}");
         assert!(!names.iter().any(|n| n.ends_with("src/a.rs")), "the target is not added twice: {names:?}");
+        // An extra folder inside the target is skipped so its gitignored files are not exposed.
+        std::fs::write(target.join(".env"), "SECRET=1\n").unwrap();
+        let inside = extra_files(&target, &[target.join("config")], &existing);
+        assert!(inside.is_empty(), "extras inside the target are skipped: {inside:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2067,6 +2070,38 @@ mod tests {
         std::fs::write(dir.join("extras"), "config\n").unwrap();
         let target = target.canonicalize().unwrap();
         assert_eq!(read_extra_file(&dir, &target).unwrap().0, vec![target.join("config").canonicalize().unwrap()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Resume materialises extra paths already in state.extra even if the extras file did not change in this poll.
+    #[test]
+    fn resume_materialises_extra_paths_already_in_state() {
+        let root = std::env::temp_dir().join(format!("bla-audit-resume-{}", util::random_hex(6)));
+        let target = root.join("project");
+        let config = root.join("config");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(target.join("a.rs"), "fn a() {}").unwrap();
+        std::fs::write(config.join("settings.yaml"), "x: 1\n").unwrap();
+        let target = target.canonicalize().unwrap();
+        let config = config.canonicalize().unwrap();
+        let id = format!("20990101-000002-{}", util::random_hex(4));
+        let state = Arc::new(Mutex::new(State {
+            id: id.clone(),
+            target: target.clone(),
+            units: rules::units(&list_files(&target), UNIT_BYTES),
+            extra: vec![config.clone()],
+            phase: 2,
+            ..Default::default()
+        }));
+        let dir = state.lock().unwrap().dir();
+        state.lock().unwrap().save();
+        assert!(refresh_extra(&state), "extra path from state becomes a unit on resume");
+        let s = state.lock().unwrap();
+        let want = config.join("settings.yaml").to_string_lossy().replace('\\', "/");
+        assert!(s.units.iter().flat_map(|u| &u.files).any(|f| f == &want), "{:?}", s.units);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
     }
 
