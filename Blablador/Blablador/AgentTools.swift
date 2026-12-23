@@ -367,6 +367,22 @@ enum AgentTools {
         var timedOut = false
     }
 
+    /// Bounded output collected off the main thread while a child process runs.
+    private final class OutputBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = Data()
+        func append(_ chunk: Data, cap: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            if value.count < cap { value.append(chunk.prefix(cap - value.count)) }
+        }
+        var data: Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
     private static func execute(_ executable: String, _ arguments: [String], in root: URL, timeout: TimeInterval) throws -> ExecutionResult {
 #if os(macOS)
         let process = Process()
@@ -378,12 +394,15 @@ enum AgentTools {
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
-        // Read while running so a full pipe can't block the process.
-        var data = Data()
+        // Read while running so a full pipe can't block the process; keep at most 2 MB in memory.
+        let box = OutputBox()
         let reader = DispatchQueue(label: "agent.output")
         let done = DispatchSemaphore(value: 0)
         reader.async {
-            data = pipe.fileHandleForReading.readDataToEndOfFile()
+            while true {
+                guard let chunk = try? pipe.fileHandleForReading.read(upToCount: 64 * 1024), !chunk.isEmpty else { break }
+                box.append(chunk, cap: 2 * 1024 * 1024)
+            }
             done.signal()
         }
         var timedOut = false
@@ -397,8 +416,9 @@ enum AgentTools {
             Thread.sleep(forTimeInterval: 0.05)
         }
         process.waitUntilExit()
-        done.wait()
-        return ExecutionResult(output: String(decoding: data, as: UTF8.self), status: process.terminationStatus, timedOut: timedOut)
+        // A grandchild that inherited the pipe can keep it open after the process exits; do not wait forever for EOF.
+        _ = done.wait(timeout: .now() + 1)
+        return ExecutionResult(output: String(decoding: box.data, as: UTF8.self), status: process.terminationStatus, timedOut: timedOut)
 #else
         throw ToolError(message: "Not available on this device.")
 #endif
