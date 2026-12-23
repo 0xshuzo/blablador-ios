@@ -5,12 +5,15 @@ import UIKit
 
 enum BlabladorAPIError: LocalizedError {
     case missingAPIKey
+    case badEndpoint(String)
     case http(status: Int, body: String)
 
     var errorDescription: String? {
         switch self {
         case .missingAPIKey:
             return "No API key set. Add your Blablador API key in Settings."
+        case let .badEndpoint(why):
+            return why
         case let .http(status, body):
             return "Server returned \(status). \(body)"
         }
@@ -96,7 +99,13 @@ struct BlabladorAPI {
 
     private func request(path: String) throws -> URLRequest {
         guard !apiKey.isEmpty else { throw BlabladorAPIError.missingAPIKey }
-        var request = URLRequest(url: Self.baseURL.appendingPathComponent(path))
+        let url = Self.baseURL
+        let host = url.host?.lowercased() ?? ""
+        let local = ["localhost", "127.0.0.1", "::1"].contains(host)
+        guard url.scheme?.lowercased() == "https" || (url.scheme?.lowercased() == "http" && local) else {
+            throw BlabladorAPIError.badEndpoint("The API endpoint must use https (http is only allowed for localhost).")
+        }
+        var request = URLRequest(url: url.appendingPathComponent(path))
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -155,6 +164,10 @@ struct BlabladorAPI {
         if let (data, response) = try? await URLSession.shared.data(for: tokenRequest),
            (response as? HTTPURLResponse)?.statusCode == 200, let name = Self.tokenUserName(data) {
             return name
+        }
+        // A token-generator key ("blablador-…") is not a Codebase token: never send it to Codebase.
+        if apiKey.hasPrefix("blablador-") {
+            throw BlabladorAPIError.http(status: 0, body: "The token generator didn't answer with a name.")
         }
         var request = URLRequest(url: URL(string: "https://codebase.helmholtz.cloud/api/v4/user")!)
         request.setValue(apiKey, forHTTPHeaderField: "PRIVATE-TOKEN")
@@ -300,7 +313,17 @@ struct BlabladorAPI {
         request.httpBody = try JSONSerialization.data(withJSONObject: ["model": model, "input": texts])
         let (data, response) = try await URLSession.shared.data(for: request)
         try Self.validate(response, body: String(data: data.prefix(500), encoding: .utf8) ?? "")
-        return try JSONDecoder().decode(Response.self, from: data).data.sorted { $0.index < $1.index }.map(\.embedding)
+        let items = try JSONDecoder().decode(Response.self, from: data).data
+        let expected = Set(0 ..< texts.count)
+        guard items.count == texts.count, Set(items.map(\.index)) == expected else {
+            throw BlabladorAPIError.http(status: 0, body: "The embedding service returned \(items.count) vectors for \(texts.count) passages.")
+        }
+        let vectors = items.sorted { $0.index < $1.index }.map(\.embedding)
+        let dimension = vectors.first?.count ?? 0
+        guard dimension > 0, vectors.allSatisfy({ $0.count == dimension }) else {
+            throw BlabladorAPIError.http(status: 0, body: "The embedding service returned vectors of different sizes.")
+        }
+        return vectors
     }
 
     /// Returns document indices, most relevant first.
@@ -315,7 +338,12 @@ struct BlabladorAPI {
         request.httpBody = try JSONSerialization.data(withJSONObject: ["model": Self.rerankModel, "query": query, "documents": documents])
         let (data, response) = try await URLSession.shared.data(for: request)
         try Self.validate(response, body: String(data: data.prefix(500), encoding: .utf8) ?? "")
-        return try JSONDecoder().decode(Response.self, from: data).results.sorted { $0.relevance_score > $1.relevance_score }.map(\.index)
+        // A remote reranker's indices are data: ignore any that does not name one of the documents we sent.
+        var seen = Set<Int>()
+        return try JSONDecoder().decode(Response.self, from: data).results
+            .filter { $0.index >= 0 && $0.index < documents.count && seen.insert($0.index).inserted }
+            .sorted { $0.relevance_score > $1.relevance_score }
+            .map(\.index)
     }
 
     /// Speaks `text` with Drama 3, either with a built-in voice or cloned from a reference recording.

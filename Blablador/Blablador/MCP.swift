@@ -113,7 +113,8 @@ final class MCPProcess: @unchecked Sendable {
     func write(_ message: [String: Any]) throws {
         var data = try JSONSerialization.data(withJSONObject: message)
         data.append(0x0A)
-        try input.write(contentsOf: data)
+        // Two tool calls in one round would otherwise write to the same pipe concurrently and interleave their bytes.
+        try lock.withLock { try input.write(contentsOf: data) }
     }
 
     func request(_ message: [String: Any], id: Int) async throws -> [String: Any] {
@@ -160,9 +161,18 @@ enum MCPError: LocalizedError {
     }
 }
 
+/// Refuses every HTTP redirect. The server URL is checked before sending (https, or http only to localhost); a
+/// redirect could otherwise take the JSON-RPC request to a private address or a plain-http host.
+private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// JSON-RPC over HTTP POST; answers come as JSON or as a server-sent event stream.
 actor MCPClient {
     let server: MCPServer
+    private let noRedirects = NoRedirects()
     private var sessionID: String?
     private var initialized = false
     private var nextID = 1
@@ -176,7 +186,12 @@ actor MCPClient {
         try await initializeIfNeeded()
         var tools: [MCPTool] = []
         var cursor: String?
+        var seenCursors = Set<String>()
+        var pages = 0
         repeat {
+            if let cursor, !seenCursors.insert(cursor).inserted { break }
+            pages += 1
+            if pages > 100 { break }
             let result = try await call("tools/list", cursor.map { ["cursor": $0] } ?? [:])
             for item in result["tools"] as? [[String: Any]] ?? [] {
                 guard let name = item["name"] as? String else { continue }
@@ -270,8 +285,9 @@ actor MCPClient {
         if let sessionID { request.setValue(sessionID, forHTTPHeaderField: "Mcp-Session-Id") }
         request.httpBody = try JSONSerialization.data(withJSONObject: message)
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let (bytes, response) = try await URLSession.shared.bytes(for: request, delegate: noRedirects)
         let http = response as? HTTPURLResponse
+        let maxResponseBytes = 8 * 1024 * 1024
         if let session = http?.value(forHTTPHeaderField: "Mcp-Session-Id") { sessionID = session }
         if let status = http?.statusCode, !(200..<300).contains(status) {
             var body = ""
@@ -282,11 +298,15 @@ actor MCPClient {
         guard expectsAnswer else { return nil }
         let id = message["id"] as? Int
         if http?.value(forHTTPHeaderField: "Content-Type")?.contains("text/event-stream") == true {
-            // Read events until the one answering this request.
+            // Read events until the one answering this request, bounded so a chatty server cannot grow memory forever.
             var data = ""
+            var read = 0
             for try await line in bytes.lines {
+                read += line.utf8.count + 1
+                if read > maxResponseBytes { throw MCPError.rpc("The MCP server sent more than 8 MB.") }
                 if line.hasPrefix("data:") {
                     data += String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    if data.count > maxResponseBytes { throw MCPError.rpc("The MCP server sent more than 8 MB.") }
                     if let object = try? JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any] {
                         data = ""
                         if object["id"] as? Int == id || (object["result"] != nil || object["error"] != nil) && object["id"] == nil { return object }
@@ -298,7 +318,10 @@ actor MCPClient {
             return nil
         }
         var data = Data()
-        for try await byte in bytes { data.append(byte) }
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count > maxResponseBytes { throw MCPError.rpc("The MCP server sent more than 8 MB.") }
+        }
         if let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] { return object }
         // Some servers answer a single request with a one-element batch.
         return (try JSONSerialization.jsonObject(with: data) as? [[String: Any]])?.first

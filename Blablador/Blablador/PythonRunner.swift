@@ -63,8 +63,9 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
     func run(_ code: String, files: [String: Data] = [:], session: UUID? = nil) async throws -> Result {
         // Each chat gets a Python of its own: modules a model patched or broke in one chat (numpy, once) and the
         // files it wrote must not turn up in another.
-        // A run of another chat finishes first rather than being killed by the switch.
-        while inFlight, let session, session != self.session { try await Task.sleep(for: .milliseconds(200)) }
+        // One run at a time: the page has one Python and one set of variables, and a run of another chat finishes
+        // first rather than being killed by the switch.
+        while inFlight { try await Task.sleep(for: .milliseconds(200)) }
         if let session, session != self.session {
             if webView != nil { AppLog.python.info("new chat: starting a fresh Python") }
             kill()
@@ -86,16 +87,18 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
             let finish: @MainActor (Swift.Result<Result, Error>) -> Void = { outcome in
                 guard !settled else { return }
                 settled = true
+                self.activeFinish = nil
                 let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
                 switch outcome {
                 case let .success(result):
                     AppLog.python.info("run \(id) finished in \(seconds, privacy: .public) s: \(result.output.count) characters out, \(result.images.count) figures, files \(result.files.map(\.name).joined(separator: ", "), privacy: .public)")
-                    if let error = result.error { AppLog.python.error("run \(id) raised: \(error.suffix(800), privacy: .public)") }
+                    if let error = result.error { AppLog.python.error("run \(id) raised: \(error.suffix(800), privacy: .private)") }
                 case let .failure(error):
                     AppLog.python.error("run \(id) ended after \(seconds, privacy: .public) s: \(error.localizedDescription, privacy: .public)")
                 }
                 continuation.resume(with: outcome)
             }
+            activeFinish = { outcome in finish(outcome) }
             let timer = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: Self.timeout)
                 guard !Task.isCancelled else { return }
@@ -139,6 +142,9 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
     private var runID = 0
     private var session: UUID?
     private var inFlight = false
+    /// The finish of the run in flight, so a kill (timeout, restart, process death) settles it instead of leaking
+    /// its continuation.
+    private var activeFinish: (@MainActor (Swift.Result<Result, Error>) -> Void)?
 
     /// The WebContent process running Python now, for tests.
     var processIdentifier: Int32? {
@@ -153,6 +159,8 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
     /// view stops it promptly; the WebContent process has to go.
     private func kill() {
         AppLog.python.error("killing the Pyodide process \(self.processIdentifier ?? 0)")
+        activeFinish?(.failure(RunnerError.failed("Python was stopped.")))
+        activeFinish = nil
         if let webView {
             webView.navigationDelegate = nil
 #if os(macOS)
@@ -210,6 +218,9 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
         webView?.removeFromSuperview()
         webView = nil
         ready = false
+        // A reset while someone waits for Pyodide to start must wake them instead of leaving them waiting forever.
+        readyWaiters.forEach { $0.resume(throwing: RunnerError.failed("Python was restarted.")) }
+        readyWaiters = []
     }
 
     /// Only the page itself loads: an address the code goes to could carry what it knows. (The page's own address leads

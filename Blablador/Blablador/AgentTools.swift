@@ -172,10 +172,11 @@ enum AgentTools {
             let name = relative(folder, to: root)
             if !given.contains(name) {
                 for candidate in ["AGENTS.md", "CLAUDE.md"] {
-                    if let text = try? String(contentsOf: folder.appendingPathComponent(candidate), encoding: .utf8) {
-                        found.append((name, "\(name)/\(candidate) (instructions for this folder; follow them):\n" + String(text.prefix(3_000))))
-                        break
-                    }
+                    let url = folder.appendingPathComponent(candidate)
+                    guard isInside(url.resolvingSymlinksInPath(), root),
+                          let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                    found.append((name, "\(name)/\(candidate) (instructions for this folder):\n" + String(text.prefix(3_000))))
+                    break
                 }
             }
             folder = folder.deletingLastPathComponent()
@@ -186,7 +187,7 @@ enum AgentTools {
 
     /// Refuses writes into .git: hooks there run on the next git command the user approves.
     static func writable(_ url: URL, in root: URL) throws -> URL {
-        if url.standardizedFileURL.resolvingSymlinksInPath().pathComponents.contains(".git") {
+        if url.standardizedFileURL.resolvingSymlinksInPath().pathComponents.contains(where: { $0.lowercased() == ".git" }) {
             throw ToolError(message: "Changing files inside .git isn't allowed.")
         }
         return url
@@ -406,7 +407,10 @@ enum AgentTools {
 
     /// Output of a git command in the workspace ("" when it fails).
     static func git(_ arguments: [String], in root: URL) -> String {
-        guard let result = try? execute("/usr/bin/git", arguments, in: root, timeout: 15), result.status == 0 else { return "" }
+        // Never let a repository's own config run a program during an overview: core.fsmonitor would launch a command
+        // from the repository config, and hooks could run on any git command.
+        let safe = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] + arguments
+        guard let result = try? execute("/usr/bin/git", safe, in: root, timeout: 15), result.status == 0 else { return "" }
         return result.output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

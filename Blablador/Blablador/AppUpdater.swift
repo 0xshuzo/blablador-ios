@@ -205,10 +205,18 @@ final class AppUpdater: ObservableObject {
             guard let expected, expected == actual else { throw UpdateError("The download doesn't match its checksum.") }
 
             state = .installing
+            // Refuse archives with absolute or parent-relative entries before anything is extracted: ditto would
+            // otherwise write outside the work folder.
+            let listing = try runOutput("/usr/bin/unzip", ["-Z1", zip.path])
+            guard Self.safeArchiveEntries(listing) else { throw UpdateError("The update archive contains unsafe paths.") }
             let work = FileManager.default.temporaryDirectory.appendingPathComponent("BlabladorUpdate-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
             try run("/usr/bin/ditto", ["-x", "-k", zip.path, work.path])
             let newApp = work.appendingPathComponent("Blablador.app")
+            let workPath = work.resolvingSymlinksInPath().path + "/"
+            guard newApp.resolvingSymlinksInPath().path.hasPrefix(workPath) else {
+                throw UpdateError("The update archive contains unsafe paths.")
+            }
             let kind = try FileManager.default.attributesOfItem(atPath: newApp.path)[.type] as? FileAttributeType
             guard kind == .typeDirectory, let info = Bundle(url: newApp),
                   info.bundleIdentifier == Bundle.main.bundleIdentifier,
@@ -275,9 +283,11 @@ final class AppUpdater: ObservableObject {
             return
         }
         do {
+            // Brew fetched and unpacked the app; check that what is now on disk is still signed by our team.
+            try Self.verifySignature(of: Bundle.main.bundleURL)
             try reopen()
         } catch {
-            state = .failed("Updated to \(installed). Quit Blablador and open it again to use it.")
+            state = .failed("Updated to \(installed), but the new copy could not be verified. Quit Blablador and open it again to check.")
         }
     }
 
@@ -307,12 +317,29 @@ final class AppUpdater: ObservableObject {
     }
 
     private func run(_ tool: String, _ arguments: [String]) throws {
+        _ = try runOutput(tool, arguments)
+    }
+
+    private func runOutput(_ tool: String, _ arguments: [String]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
         try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw UpdateError("Couldn't unpack the update.") }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Whether every entry of an archive listing stays inside the folder it is extracted into.
+    nonisolated static func safeArchiveEntries(_ listing: String) -> Bool {
+        for line in listing.split(whereSeparator: \.isNewline) {
+            let entry = String(line)
+            if entry.hasPrefix("/") || entry.split(separator: "/").contains("..") { return false }
+        }
+        return true
     }
 #endif
 

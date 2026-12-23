@@ -1334,6 +1334,15 @@ final class ChatStore: ObservableObject {
 
     enum ApprovalChoice { case once, chat, always, deny }
 
+    /// What the approval card shows before the user asks for the rest: the detail cut to `limit` characters with an
+    /// explicit marker saying how much is hidden. The whole detail is kept, so what is approved is what executes.
+    nonisolated static func approvalPreview(_ detail: String, limit: Int = 2_000) -> (text: String, hidden: Int) {
+        guard detail.count > limit else { return (detail, 0) }
+        let shown = String(detail.prefix(limit))
+        let hidden = detail.count - limit
+        return (shown + "\n… [\(hidden) more characters hidden — show all before allowing]", hidden)
+    }
+
     /// Tool calls waiting for the user's OK, from any chat; the open chat shows its first one.
     @Published private(set) var approvals: [CommandApproval] = []
     private var approvalContinuations: [UUID: CheckedContinuation<ApprovalChoice, Never>] = [:]
@@ -1369,7 +1378,7 @@ final class ChatStore: ObservableObject {
         if chat != currentID || !Self.appIsActive {
             Notifier.notify(title: "Blablador needs your OK", body: title, chat: chat)
         }
-        let approval = CommandApproval(chat: chat, kind: kind, title: title, detail: String(detail.prefix(2_000)), icon: icon, confirm: confirm)
+        let approval = CommandApproval(chat: chat, kind: kind, title: title, detail: detail, icon: icon, confirm: confirm)
         guard !Task.isCancelled else { return false }
         // A reply or side question stopped while it waits takes its question away: a card answered later must not
         // start what was stopped.
@@ -1476,8 +1485,9 @@ final class ChatStore: ObservableObject {
         }
         let shown = (try? JSONSerialization.data(withJSONObject: arguments, options: [.prettyPrinted, .sortedKeys]))
             .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-        if ToolPermissions.shared.rule("mcp:\(tool.server)") != .allow { updateMessage(replyID) { $0.status = "Waiting for approval…" } }
-        guard await authorize("mcp:\(tool.server)", chat: chatID, title: "Let \(server?.name ?? "this server") use \(tool.name)?", detail: shown, icon: "puzzlepiece.extension") else {
+        let permission = "mcp:\(tool.server):\(tool.name)"
+        if ToolPermissions.shared.rule(permission) != .allow { updateMessage(replyID) { $0.status = "Waiting for approval…" } }
+        guard await authorize(permission, chat: chatID, title: "Let \(server?.name ?? "this server") use \(tool.name)?", detail: shown, icon: "puzzlepiece.extension") else {
             finish(.denied, "Not run.")
             return ("The user declined this tool call. Ask what to do instead or continue without it.", .denied)
         }
@@ -1711,15 +1721,16 @@ final class ChatStore: ObservableObject {
                     }
                 }
                 if !contextNotes.isEmpty { Self.appendToLastUser(&wire, contextNotes.joined(separator: "\n\n")) }
-                // PDFs, pictures and knowledge excerpts come from outside the chat; see runTurn's memory lock.
-                let outsideContent = (chat(chatID)?.isMemoryLocked ?? false) || folder != nil || conversation.messages.contains { !$0.documents.isEmpty || !$0.images.isEmpty }
-                    || message(reply.id)?.citations.isEmpty == false
                 var tools = tools
-                let mcpTools = await MCPLibrary.shared.availableTools().filter { ToolPermissions.shared.rule("mcp:\($0.server)") != .never }
+                let mcpTools = await MCPLibrary.shared.availableTools().filter { ToolPermissions.shared.rule("mcp:\($0.server):\($0.name)") != .never }
                 if !mcpTools.isEmpty {
                     tools += mcpTools.map(\.definition)
                     wire[0]["content"] = (wire[0]["content"] as? String ?? "") + "\n\nTools named <service>__<tool> belong to services the user connected (MCP). Use them when they fit the request."
                 }
+                // PDFs, knowledge excerpts and MCP server metadata (tool names, descriptions and schemas come from the
+                // connected service) are outside content; see runTurn's memory lock and new-address approval.
+                let outsideContent = (chat(chatID)?.isMemoryLocked ?? false) || folder != nil || conversation.messages.contains { !$0.documents.isEmpty || !$0.images.isEmpty }
+                    || message(reply.id)?.citations.isEmpty == false || !mcpTools.isEmpty
                 readOutside = try await runTurn(model: model, messages: wire, tools: tools, replyID: reply.id, chatID: chatID, workspace: folder, outsideContent: outsideContent, mcp: mcpTools)
                 // Once a chat read outside content, memory changes stay refused in it until the user lifts the lock.
                 if readOutside, !disappearing, chat(chatID)?.memoryLocked != true, !library.memoryResumed.contains(chatID) { updateChat(chatID) { $0.memoryLocked = true } }
@@ -2127,10 +2138,16 @@ final class ChatStore: ObservableObject {
                     case let .finished(reason):
                         finishReason = reason
                     case let .usage(prompt, completion):
-                        usageTokens += completion
+                        // A server-supplied count must not overflow the totals and crash the app.
+                        let prompt = min(max(prompt, 0), 1_000_000_000)
+                        let completion = min(max(completion, 0), 1_000_000_000)
+                        usageTokens = min(usageTokens + completion, Int.max / 2)
                         updateMessage(replyID) {
-                            $0.trace?.promptTokens += prompt
-                            $0.trace?.completionTokens += completion
+                            if var trace = $0.trace {
+                                trace.promptTokens = min(trace.promptTokens + prompt, Int.max / 2)
+                                trace.completionTokens = min(trace.completionTokens + completion, Int.max / 2)
+                                $0.trace = trace
+                            }
                         }
                     }
                 }
@@ -2254,7 +2271,16 @@ final class ChatStore: ObservableObject {
                 let started = Date()
                 var traced = TraceCall(tool: call.name, arguments: call.arguments)
                 updateMessage(replyID) { $0.trace?.calls.append(traced) }
-                let (output, state) = await execute(call.name, arguments, replyID: replyID, chatID: chatID, workspace: workspace, mcp: mcp, outsideContent: &outsideContent, known: known)
+                // The model may name a tool that was not offered for this chat (disabled, ephemeral, or absent): it is
+                // not run, whatever the model says.
+                let offered = Set(tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
+                let (output, state): (String, AgentStep.State)
+                if offered.contains(call.name) {
+                    (output, state) = await execute(call.name, arguments, replyID: replyID, chatID: chatID, workspace: workspace, mcp: mcp, outsideContent: &outsideContent, known: known)
+                } else {
+                    output = "The tool \(call.name) is not available in this chat, so it was not run."
+                    state = .denied
+                }
                 known.result(tool: call.name, arguments: call.arguments, output: output)
                 traced.result = String(output.prefix(4_000))
                 traced.seconds = Date().timeIntervalSince(started)
@@ -2365,7 +2391,7 @@ final class ChatStore: ObservableObject {
         let (output, state) = await executeTool(name, arguments, replyID: replyID, chatID: chatID, workspace: workspace, mcp: mcp, outsideContent: &outsideContent, known: known)
         let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
         if state == .failed {
-            AppLog.tools.error("\(name, privacy: .public) failed after \(seconds, privacy: .public) s: \(output.suffix(600), privacy: .public)")
+            AppLog.tools.error("\(name, privacy: .public) failed after \(seconds, privacy: .public) s: \(output.suffix(600), privacy: .private)")
         } else {
             AppLog.tools.info("\(name, privacy: .public) \(String(describing: state), privacy: .public) after \(seconds, privacy: .public) s, \(output.count) characters back")
         }
@@ -2487,6 +2513,9 @@ final class ChatStore: ObservableObject {
             return ("Google Drive tools work on the Mac only.", .failed)
 #endif
         } else if SystemActions.names.contains(name) {
+            guard SystemActions.enabled else {
+                return ("The user turned off timers, alarms, Shortcuts and AppleScript in Settings, so \(name) was not run.", .denied)
+            }
             // What a shortcut or script returns can be anything on the Mac (mail, messages, web pages).
             if name == "run_shortcut" || name == "run_applescript" || name == "identify_song" { outsideContent = true }
             updateMessage(replyID) {

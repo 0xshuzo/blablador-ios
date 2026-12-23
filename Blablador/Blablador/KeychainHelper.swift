@@ -153,8 +153,8 @@ enum Keychain {
     static func update(_ attributes: [String: Any]) -> OSStatus {
         var changes = attributes
         var lookup = attributes
-        // kSecAttrAccessible is not searchable: it can be changed, not used to find the entry.
-        changes.removeValue(forKey: kSecAttrAccessible as String)
+        // kSecAttrAccessible is not searchable, so it is not part of the lookup, but it can and must be changed on
+        // an existing entry.
         lookup.removeValue(forKey: kSecAttrAccessible as String)
         lookup.removeValue(forKey: kSecValueData as String)
 #if os(macOS)
@@ -343,12 +343,12 @@ enum EncryptedStorage {
 
     /// False when the Keychain can't be read right now (as opposed to having no key yet).
     private static var keychainAvailable: Bool {
-        let status = Keychain.copy(query(returnData: false), accessible: kSecAttrAccessibleAfterFirstUnlock).status
+        let status = Keychain.copy(query(returnData: false), accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly).status
         return status == errSecSuccess || status == errSecItemNotFound
     }
 
     private static func key(create: Bool) -> SymmetricKey? {
-        let (status, data) = Keychain.copy(query(returnData: true), accessible: kSecAttrAccessibleAfterFirstUnlock)
+        let (status, data) = Keychain.copy(query(returnData: true), accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
         if status == errSecItemNotFound, let adopted = legacyKey() {
             // A key this app saved before it had an account of its own: keep the files it can still read.
             store(adopted)
@@ -364,7 +364,7 @@ enum EncryptedStorage {
 
     /// The key in the old account, if it holds raw 32 bytes. A base64 value there is the desktop app's, not ours.
     private static func legacyKey() -> SymmetricKey? {
-        guard let data = Keychain.copy(legacyQuery(), accessible: kSecAttrAccessibleAfterFirstUnlock).data,
+        guard let data = Keychain.copy(legacyQuery(), accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly).data,
               data.count == 32 else { return nil }
         return SymmetricKey(data: data)
     }
