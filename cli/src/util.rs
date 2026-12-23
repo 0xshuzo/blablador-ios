@@ -363,6 +363,11 @@ fn which(name: &str) -> Vec<PathBuf> {
 /// a locked-down session must still be able to paste a key, so the caller prints the address either way.
 /// Windows goes through ShellExecute via `start`, which needs `cmd /C` to exist as a built-in.
 pub fn open_url(url: &str) -> bool {
+    // Only web pages: a file: or custom-scheme address from untrusted text must not launch a local handler.
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return false;
+    }
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])
     } else if cfg!(windows) {

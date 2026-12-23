@@ -90,8 +90,17 @@ impl Md {
             }
             return;
         }
+        let link = self.links.last().cloned();
+        // pulldown-cmark splits plain text at potential emphasis delimiters (underscores, asterisks), so adjacent
+        // chunks with the same style are joined again: a bare URL with `_` in it must reach the wrapper as one word.
+        if let (Some((last, last_style)), Some(last_link)) = (self.runs.last_mut(), self.run_links.last()) {
+            if *last_style == style && *last_link == link {
+                last.push_str(t);
+                return;
+            }
+        }
         self.runs.push((t.into(), style));
-        self.run_links.push(self.links.last().cloned());
+        self.run_links.push(link);
     }
 
     /// The prefix pieces for the next row; the first row of a nesting level shows its marker once.
@@ -298,8 +307,9 @@ impl Md {
             Tag::Strong => self.push_style(|s| s.add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT)),
             Tag::Link { dest_url, .. } => {
-                if self.table.is_some() {
-                    // Table cells carry no clickable ranges, so don't make their labels look clickable.
+                if self.table.is_some() || !super::is_web_url(&dest_url) {
+                    // Table cells carry no clickable ranges, and non-web destinations (file:, custom schemes) are not
+                    // clickable: don't make their labels look clickable.
                     self.push_style(|s| s);
                     self.link_owned.push(false);
                 } else {
@@ -309,7 +319,7 @@ impl Md {
                 }
             }
             Tag::Image { dest_url, .. } => {
-                if self.table.is_some() || self.links.last().is_some() {
+                if self.table.is_some() || self.links.last().is_some() || !super::is_web_url(&dest_url) {
                     // In a table there are no link ranges; inside a link the alt text belongs to the enclosing link,
                     // so it opens the page rather than the image's own address.
                     self.push_style(|s| s);

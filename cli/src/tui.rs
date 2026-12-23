@@ -564,6 +564,9 @@ struct State {
     choice: Option<Choice>,
     /// First question line shown in the choice box when a long question needs scrolling.
     choice_scroll: usize,
+    /// How many question lines the choice box shows at once, and how far it can scroll (set by draw).
+    choice_visible: usize,
+    choice_max_scroll: usize,
     /// The agents working for this conversation right now, as name and what each is doing. Refreshed on the
     /// clock rather than on every keystroke: it comes off disk, and only changes when an agent does.
     /// How far the mailbox has been taken in but not yet written down as read. Kept apart from `inbox_at`
@@ -665,6 +668,8 @@ impl State {
             question: None,
             choice: None,
             choice_scroll: 0,
+            choice_visible: 0,
+            choice_max_scroll: 0,
             viewing: None,
             jobs: Vec::new(),
             read_to: 0,
@@ -1002,6 +1007,8 @@ impl Screen {
             question: None,
             choice: None,
             choice_scroll: 0,
+            choice_visible: 0,
+            choice_max_scroll: 0,
             viewing: None,
             jobs: Vec::new(),
             read_to: 0,
@@ -1873,6 +1880,12 @@ impl Wrap {
     }
 }
 
+/// Whether a URL may be handed to the browser: only http(s), never a local file or custom scheme.
+fn is_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 /// Splits a whitespace-delimited word into text before a bare http(s) URL, the URL, and text after it. Trailing
 /// sentence punctuation and unmatched closing brackets are left after the URL.
 fn bare_url_parts(word: &str) -> Option<(&str, &str, &str)> {
@@ -1900,7 +1913,7 @@ fn bare_url_parts(word: &str) -> Option<(&str, &str, &str)> {
     let mut url_end = end;
     while url_end > scheme {
         let last = tail[..url_end].chars().next_back().unwrap_or(' ');
-        if ".,;:!?'*_".contains(last) {
+        if ".,;:?".contains(last) {
             url_end -= last.len_utf8();
         } else {
             break;
@@ -2722,6 +2735,8 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         let max_scroll = lines.len().saturating_sub(shown);
         let scroll = s.choice_scroll.min(max_scroll);
         s.choice_scroll = scroll;
+        s.choice_visible = shown;
+        s.choice_max_scroll = max_scroll;
         let title = if max_scroll > 0 {
             format!(" Which? ({}-{} of {}, PgUp/PgDn) ", scroll + 1, scroll + shown, lines.len())
         } else {
@@ -3484,8 +3499,12 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                     chose(s, Some(i));
                 }
             }
-            KeyCode::PageUp => s.choice_scroll = s.choice_scroll.saturating_sub(1),
-            KeyCode::PageDown => s.choice_scroll += 1,
+            KeyCode::PageUp if s.choice_max_scroll > 0 => {
+                s.choice_scroll = s.choice_scroll.saturating_sub(s.choice_visible.max(1))
+            }
+            KeyCode::PageDown if s.choice_max_scroll > 0 => s.choice_scroll += s.choice_visible.max(1),
+            KeyCode::PageUp => scroll(s, -(s.hits.transcript.height as isize - 2)),
+            KeyCode::PageDown => scroll(s, s.hits.transcript.height as isize - 2),
             KeyCode::Enter => {
                 let i = s.selected_button.min(most);
                 chose(s, Some(i))
@@ -4127,7 +4146,8 @@ fn transcript_link(s: &State, x: u16, y: u16) -> Option<String> {
     let &(item, r) = s.hits.visible.get(screen_row)?;
     let row = s.items.get(item)?.cache.as_ref()?.1.get(r)?;
     let col = x.saturating_sub(t.x + 1) as usize;
-    row.link_at(col).map(str::to_string)
+    let url = row.link_at(col)?;
+    is_web_url(url).then(|| url.to_string())
 }
 
 /// A click on the PR# link: the page to open and the number it shows, if that is what was clicked.
@@ -4634,6 +4654,15 @@ mod tests {
         let col = bare.plain[..at].width();
         assert_eq!(bare.link_at(col), Some("https://example.org/a"));
         assert_eq!(bare.link_at(col + "https://example.org/a".len()), None, "the sentence's full stop is not part of the link");
+        // Legal URL characters at the end are kept; only sentence punctuation is trimmed.
+        let kept = render(&Item::new(Kind::Answer, "See https://example.org/a_b_! now"), 80, 0);
+        let row = kept.iter().find(|r| r.plain.contains("a_b_!")).unwrap();
+        let at = row.plain.find("https://example.org/a_b_!").unwrap();
+        assert_eq!(row.link_at(row.plain[..at].width()), Some("https://example.org/a_b_!"));
+        // Non-web schemes are never clickable.
+        let file = render(&Item::new(Kind::Answer, "Open [x](file:///etc/passwd)"), 80, 0);
+        assert!(file.iter().all(|r| r.links.is_empty()));
+        assert!(!crate::util::open_url("file:///etc/passwd"), "open_url refuses non-http(s) addresses");
     }
 
     #[test]
@@ -4697,7 +4726,25 @@ mod tests {
         let (lines, _rx) = channel();
         let cancel = AtomicBool::new(false);
         key(&mut s, KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), &lines, &cancel);
-        assert!(s.choice_scroll < at_end, "PageUp moves back from the end at once, not through an oversized count");
+        assert_eq!(s.choice_scroll, at_end.saturating_sub(s.choice_visible), "PageUp moves a page back from the end");
+    }
+
+    #[test]
+    fn page_keys_scroll_the_transcript_when_the_question_fits() {
+        let (tx, _rx) = channel();
+        let mut s = State::empty();
+        s.choice = Some(Choice { text: "Short?".into(), options: vec!["Yes".into(), "No".into()], answer: tx });
+        let (w, h) = (40u16, 16u16);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut s, 0)).unwrap();
+        assert_eq!(s.choice_max_scroll, 0);
+        s.hits.total = 40;
+        s.hits.transcript = Rect { x: 0, y: 0, width: 40, height: 10 };
+        let (lines, _rx) = channel();
+        let cancel = AtomicBool::new(false);
+        key(&mut s, KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), &lines, &cancel);
+        assert!(s.top.is_some(), "PageUp still scrolls the conversation behind a short question");
+        assert_eq!(s.choice_scroll, 0);
     }
 
     #[test]
