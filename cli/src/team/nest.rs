@@ -1281,6 +1281,7 @@ mod tests {
         let root = temp("handed");
         let mut parent = Plan {
             task: "Fix the parser; run `make lint` when done.".into(),
+            approvals: Some(vec!["Fix the parser; run `make lint` when done.".into()]),
             check: "cargo test".into(),
             depth: 1,
             voters: Some(3),

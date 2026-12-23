@@ -111,6 +111,8 @@ pub fn status_text(dir: &Path) -> String {
 /// What a team is started with.
 pub struct Start<'a> {
     pub task: &'a str,
+    /// The user's own message that started this team (never the model's `task` argument): what may approve check commands.
+    pub approvals: &'a [String],
     pub recipe: Option<&'a crate::recipe::Recipe>,
     pub cwd: &'a Path,
     pub model: &'a str,
@@ -145,6 +147,7 @@ pub fn start(s: Start) -> Result<String, String> {
     let _ = std::fs::write(dir.join("title"), crate::util::clip(task, 80));
     let setting = settings.team_models.clone();
     let mut plan = new_plan(&s, task, owner, &setting);
+    plan.approvals = if s.approvals.is_empty() { None } else { Some(s.approvals.to_vec()) };
     plan.recipes = recipes;
     // Requests on one model at once, across the whole tree: a rule of the run, fixed now like the others (0: no limit).
     plan.per_model = Some(settings.per_model());
@@ -1943,7 +1946,7 @@ mod tests {
         let mut theirs = recipe(None);
         theirs.origin = crate::recipe::Origin::Package { name: "p".into(), dir: PathBuf::from("/p"), source: Some("https://example.org/p".into()) };
         let picks = BTreeMap::new();
-        let s = Start { task: "t", recipe: Some(&theirs), cwd: Path::new("."), model: "m", models: &[], picks: &picks };
+        let s = Start { task: "t", approvals: &[], recipe: Some(&theirs), cwd: Path::new("."), model: "m", models: &[], picks: &picks };
         assert!(new_plan(&s, "t", "me".into(), &[]).from_package);
         let mine = recipe(None);
         assert!(!new_plan(&Start { recipe: Some(&mine), ..s }, "t", "me".into(), &[]).from_package);
@@ -1958,7 +1961,7 @@ mod tests {
         .unwrap();
         let with = recipe(Some(spec.clone()));
         let picks = BTreeMap::new();
-        let s = Start { task: "t", recipe: Some(&with), cwd: Path::new("."), model: "m", models: &[], picks: &picks };
+        let s = Start { task: "t", approvals: &[], recipe: Some(&with), cwd: Path::new("."), model: "m", models: &[], picks: &picks };
         let plan = new_plan(&s, "t", "me".into(), &[]);
         assert_eq!(plan.spec.as_ref(), Some(&spec), "the spec is copied: the run never reads the recipe again");
         assert!(plan.units.len() == 1 && plan.units[0].fixed && plan.units[0].kind == "explore" && plan.units[0].goal == "Read.\n\nThe parser.");
@@ -1987,7 +1990,7 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let task = format!("pick test {}", crate::util::random_hex(6));
         let picks: BTreeMap<String, String> = [("x".to_string(), "c".to_string()), ("y".to_string(), "a".to_string())].into();
-        let s = Start { task: &task, recipe: Some(&r), cwd: &cwd, model: "m", models: &[], picks: &picks };
+        let s = Start { task: &task, approvals: &[], recipe: Some(&r), cwd: &cwd, model: "m", models: &[], picks: &picks };
         let refused = start(s).unwrap_err();
         assert!(refused.contains("unit x may run only on a, b; c is not one of them"), "{refused}");
         assert!(refused.contains("unit y runs on models a, b in that order, which is not a choice"), "{refused}");
@@ -1998,7 +2001,7 @@ mod tests {
         let with = |planner: &str| {
             let spec: Spec = serde_json::from_str(&format!(r#"{{"planner": {planner}}}"#)).unwrap();
             new_plan(
-                &Start { task: "t", recipe: Some(&recipe(Some(spec))), cwd: Path::new("."), model: "m", models: &[], picks: &picks },
+                &Start { task: "t", approvals: &[], recipe: Some(&recipe(Some(spec))), cwd: Path::new("."), model: "m", models: &[], picks: &picks },
                 "t",
                 "me".into(),
                 &[],

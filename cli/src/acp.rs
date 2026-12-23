@@ -79,9 +79,18 @@ impl Pending {
         }
     }
 
+    /// Wakes every question with a null result (a no): used on session/cancel and when the client goes away, so a turn
+    /// blocked in `ask` returns instead of waiting forever.
+    fn cancel_all(&self) {
+        let waiters: Vec<Sender<Value>> = self.waiting.lock().unwrap().drain().map(|(_, tx)| tx).collect();
+        for tx in waiters {
+            let _ = tx.send(json!({"result": Value::Null}));
+        }
+    }
+
     /// The client is gone: every question is a no.
     fn close(&self) {
-        self.waiting.lock().unwrap().clear();
+        self.cancel_all();
     }
 }
 
@@ -228,6 +237,7 @@ fn read(pending: Pending, cancel: Arc<AtomicBool>) -> Receiver<Value> {
             }
             if message["method"] == "session/cancel" {
                 cancel.store(true, Ordering::Relaxed);
+                pending.cancel_all();
             }
             if tx.send(message).is_err() {
                 break;
@@ -307,7 +317,15 @@ pub fn serve(agent: &mut Agent) {
                     out.error(&id, -32602, "no such session: start one with session/new or session/load");
                     continue;
                 }
-                agent.cancel.store(false, Ordering::Relaxed);
+                // A cancel the reader already saw (prompt then cancel in quick succession) must not be wiped: end this
+                // prompt at once instead of running a turn that can no longer be cancelled.
+                if agent.cancel.swap(false, Ordering::Relaxed) {
+                    out.result(&id, json!({"stopReason": "cancelled"}));
+                    while let Ok(m) = incoming.try_recv() {
+                        queued.push_back(m);
+                    }
+                    continue;
+                }
                 let question = prompt_text(&params["prompt"]);
                 let mut ui = AcpUi { out: &out, pending: &pending, session: agent.session.id.clone(), calls: 0, open: Vec::new(), reply_open: false };
                 let stop = prompt(agent, &question, &mut ui);
@@ -343,7 +361,7 @@ fn prompt(agent: &mut Agent, question: &str, ui: &mut AcpUi) -> &'static str {
             None => {}
         }
     }
-    match agent.turn(&question, ui) {
+    match agent.turn_cancellable(&question, ui) {
         Ok(()) => "end_turn",
         Err(e) => {
             ui.error(&e);
@@ -355,6 +373,17 @@ fn prompt(agent: &mut Agent, question: &str, ui: &mut AcpUi) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancel_wakes_a_pending_question_as_a_no() {
+        let pending = Pending::default();
+        let (tx, rx) = channel();
+        pending.waiting.lock().unwrap().insert(7, tx);
+        pending.cancel_all();
+        let message = rx.recv().expect("the waiter is woken");
+        assert_eq!(answer(message.get("result")), Approval::No);
+        assert!(pending.waiting.lock().unwrap().is_empty(), "the waiter is removed");
+    }
 
     #[test]
     fn a_permission_is_yes_only_when_an_allow_was_picked() {

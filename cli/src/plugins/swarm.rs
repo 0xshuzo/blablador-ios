@@ -817,6 +817,8 @@ struct TeamStart {
     model: String,
     cwd: PathBuf,
     project_trusted: bool,
+    /// The user's last message, as they typed it: what may approve a check command, never the model's task argument.
+    user_words: Arc<Mutex<String>>,
 }
 
 impl Tool for TeamStart {
@@ -886,7 +888,9 @@ impl Tool for TeamStart {
             Value::Null => Default::default(),
             _ => return ToolOutput::err("Give picks as an object: a unit's id, or planner, to a model."),
         };
-        match crate::team::start(crate::team::Start { task, recipe: recipe.as_ref(), cwd: &cwd, model: &self.model, models: &models, picks: &picks }) {
+        let words = self.user_words.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let approvals = if words.trim().is_empty() { Vec::new() } else { vec![words] };
+        match crate::team::start(crate::team::Start { task, approvals: &approvals, recipe: recipe.as_ref(), cwd: &cwd, model: &self.model, models: &models, picks: &picks }) {
             // One typed /swarm, one team; a start that failed can be tried again.
             Ok(t) => {
                 crate::team::use_team(&crate::plugins::skills::gate_key(""));
@@ -906,7 +910,8 @@ impl Plugin for Swarm {
     }
     /// With `teamStart: auto`, each message the conversation gets lets its model start one team, as a typed /swarm does.
     /// Only the conversation's own model: its helpers and a team's agents never start teams.
-    fn user_prompt(&self, session: &Session, _text: &mut String) -> Result<(), String> {
+    fn user_prompt(&self, session: &Session, text: &mut String) -> Result<(), String> {
+        *self.user_words.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
         if self.teams_auto && self.member.is_none() && own_depth() == 0 {
             crate::team::allow_team(&crate::plugins::skills::gate_key(session.id));
         }
@@ -939,7 +944,13 @@ impl Plugin for Swarm {
         }
         // Starting a team is the conversation's: an agent that is itself someone's helper does not start teams.
         if depth == 0 {
-            tools.push(Arc::new(TeamStart { auto: self.teams_auto, model: self.model.clone(), cwd: self.cwd.clone(), project_trusted: self.project_trusted }));
+            tools.push(Arc::new(TeamStart {
+                auto: self.teams_auto,
+                model: self.model.clone(),
+                cwd: self.cwd.clone(),
+                project_trusted: self.project_trusted,
+                user_words: self.user_words.clone(),
+            }));
         }
         tools
     }
@@ -997,6 +1008,8 @@ pub struct Swarm {
     member: Option<(Board, String, bool)>,
     /// `teamStart: auto`: the conversation's model may start one team by itself for each message.
     teams_auto: bool,
+    /// The user's last message, as typed: the only words that may approve a team check command.
+    user_words: Arc<Mutex<String>>,
 }
 
 impl Swarm {
@@ -1009,7 +1022,7 @@ impl Swarm {
             }
             _ => None,
         };
-        Swarm { model: model.into(), permissions, max_agents, max_depth, cwd: cwd.to_path_buf(), project_trusted, member, teams_auto: false }
+        Swarm { model: model.into(), permissions, max_agents, max_depth, cwd: cwd.to_path_buf(), project_trusted, member, teams_auto: false, user_words: Arc::new(Mutex::new(String::new())) }
     }
 
     /// `teamStart: auto`: the model may start one team by itself for each message the conversation gets.
@@ -1033,7 +1046,7 @@ mod tests {
         assert_eq!(team_folder(None, &project).unwrap(), project);
         let proof = crate::recipe::built_in().into_iter().find(|r| r.name == "proof").unwrap();
         assert!(proof.team_in_work);
-        let schema = TeamStart { auto: false, model: "m".into(), cwd: project.clone(), project_trusted: false }.parameters();
+        let schema = TeamStart { auto: false, model: "m".into(), cwd: project.clone(), project_trusted: false, user_words: Arc::new(Mutex::new(String::new())) }.parameters();
         assert!(schema["properties"].get("folder").is_none(), "the model cannot name a folder");
     }
 
