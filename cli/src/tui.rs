@@ -242,11 +242,31 @@ impl Item {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkSpan {
+    /// Display columns in the row, start inclusive, end exclusive.
+    start: usize,
+    end: usize,
+    url: String,
+}
+
 struct Row {
     line: Line<'static>,
     /// The same row as plain text, for copying.
     plain: String,
+    /// Clickable link ranges in display columns.
+    links: Vec<LinkSpan>,
+}
+
+impl Row {
+    fn new(line: Line<'static>, plain: String) -> Row {
+        Row { line, plain, links: Vec::new() }
+    }
+
+    /// The link under a display column, if any.
+    fn link_at(&self, col: usize) -> Option<&str> {
+        self.links.iter().find(|l| col >= l.start && col < l.end).map(|l| l.url.as_str())
+    }
 }
 
 struct Question {
@@ -418,6 +438,8 @@ struct Hits {
     picks: Vec<(Rect, usize)>,
     /// For each transcript row on screen: which item and which absolute row.
     rows: Vec<(usize, usize)>,
+    /// For each transcript row on screen: which item and which row within that item's rendered rows.
+    visible: Vec<(usize, usize)>,
     total: usize,
     top: usize,
     /// The PR# link on the status line, when there is an open pull request.
@@ -1713,6 +1735,8 @@ struct Wrap {
     plain: String,
     col: usize,
     indent: usize,
+    links: Vec<LinkSpan>,
+    current_link: Option<String>,
 }
 
 impl Wrap {
@@ -1724,7 +1748,7 @@ impl Wrap {
     fn spans(width: usize, first: &[(String, Style)], rest: &[(String, Style)]) -> Wrap {
         let pw = |p: &[(String, Style)]| p.iter().map(|(t, _)| t.width()).sum::<usize>();
         let width = width.max(pw(first).max(pw(rest)) + 8);
-        let mut w = Wrap { width, rest: rest.to_vec(), rows: Vec::new(), spans: Vec::new(), plain: String::new(), col: 0, indent: 0 };
+        let mut w = Wrap { width, rest: rest.to_vec(), rows: Vec::new(), spans: Vec::new(), plain: String::new(), col: 0, indent: 0, links: Vec::new(), current_link: None };
         w.start(first);
         w
     }
@@ -1744,18 +1768,29 @@ impl Wrap {
     fn newline(&mut self) {
         let spans = std::mem::take(&mut self.spans);
         let plain = std::mem::take(&mut self.plain);
-        self.rows.push(Row { line: Line::from(spans), plain });
+        let links = std::mem::take(&mut self.links);
+        self.rows.push(Row { line: Line::from(spans), plain, links });
         let p = self.rest.clone();
         self.start(&p);
     }
 
     fn put(&mut self, text: &str, style: Style) {
+        let start = self.col;
         match self.spans.last_mut() {
             Some(last) if last.style == style && self.col > self.indent => last.content.to_mut().push_str(text),
             _ => self.spans.push(Span::styled(text.to_string(), style)),
         }
         self.plain.push_str(text);
         self.col += text.width();
+        if let Some(url) = &self.current_link {
+            let end = self.col;
+            if end > start {
+                match self.links.last_mut() {
+                    Some(last) if last.end == start && last.url == *url => last.end = end,
+                    _ => self.links.push(LinkSpan { start, end, url: url.clone() }),
+                }
+            }
+        }
     }
 
     fn word(&mut self, word: &str, style: Style) {
@@ -1784,6 +1819,11 @@ impl Wrap {
     }
 
     fn text(&mut self, text: &str, style: Style) {
+        self.text_linked(text, style, None);
+    }
+
+    fn text_linked(&mut self, text: &str, style: Style, link: Option<&str>) {
+        self.current_link = link.map(str::to_string);
         let mut start = 0;
         let mut space = None;
         for (i, c) in text.char_indices() {
@@ -1797,6 +1837,7 @@ impl Wrap {
         if start < text.len() {
             self.word(&text[start..], style);
         }
+        self.current_link = None;
     }
 
     fn finish(mut self) -> Vec<Row> {
@@ -1822,7 +1863,7 @@ mod md;
 use md::markdown;
 
 fn blank() -> Row {
-    Row { line: Line::default(), plain: String::new() }
+    Row::new(Line::default(), String::new())
 }
 
 fn elapsed(d: Duration) -> String {
@@ -2006,7 +2047,7 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             }
             // Room for the picture: drawn over these rows (see draw), so they must stay the item's last.
             if let Some((_, shown)) = item.picture.as_ref().and_then(|p| p.shown.as_ref()) {
-                rows.extend((0..shown.size().height).map(|_| Row { line: Line::from(""), plain: String::new() }));
+                rows.extend((0..shown.size().height).map(|_| Row::new(Line::from(""), String::new())));
             }
         }
         Kind::Output => rows.extend(wrapped(&item.text, width, ("", Style::default()), ("", Style::default()), Style::default())),
@@ -2014,7 +2055,7 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             if let Some(page) = &item.page {
                 for line in crate::picker::body_lines(page, width, false, None) {
                     let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-                    rows.push(Row { line, plain });
+                    rows.push(Row::new(line, plain));
                 }
             }
         }
@@ -2024,7 +2065,59 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             rows.extend(wrapped(&item.text, width, ("✗ ", Style::default().fg(Color::Red)), ("  ", Style::default()), Style::default().fg(Color::Red)))
         }
     }
+    linkify(&mut rows);
     rows
+}
+
+/// Adds clickable ranges for bare http(s) addresses in rendered rows (model answers, tool output, notices), skipping
+/// ranges that a Markdown link already covers. The URL stops at whitespace or a closing delimiter, and trailing
+/// sentence punctuation is left out.
+fn linkify(rows: &mut [Row]) {
+    for row in rows {
+        let mut found: Vec<LinkSpan> = Vec::new();
+        let lower = row.plain.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find("http") {
+            let at = from + rel;
+            let rest = &lower[at..];
+            let scheme = if rest.starts_with("https://") {
+                8
+            } else if rest.starts_with("http://") {
+                7
+            } else {
+                from = at + 4;
+                continue;
+            };
+            let end = row.plain[at + scheme..]
+                .char_indices()
+                .find(|(_, c)| c.is_whitespace() || "<>\"`|)]}".contains(*c))
+                .map(|(i, _)| at + scheme + i)
+                .unwrap_or(row.plain.len());
+            let mut url_end = end;
+            while url_end > at + scheme {
+                let last = row.plain[..url_end].chars().next_back().unwrap_or(' ');
+                if ".,;:!?'*_".contains(last) {
+                    url_end -= last.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if url_end > at + scheme {
+                let start_col = row.plain[..at].width();
+                let end_col = row.plain[..url_end].width();
+                let overlaps = row.links.iter().any(|l| start_col < l.end && end_col > l.start)
+                    || found.iter().any(|l| start_col < l.end && end_col > l.start);
+                if !overlaps {
+                    found.push(LinkSpan { start: start_col, end: end_col, url: row.plain[at..url_end].to_string() });
+                }
+                from = url_end;
+            } else {
+                from = at + scheme;
+            }
+        }
+        row.links.extend(found);
+        row.links.sort_by_key(|l| l.start);
+    }
 }
 
 // ---------- The input box ----------
@@ -2204,7 +2297,19 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     let status_h = if s.busy || s.toast.is_some() { 1 } else { 0 };
     let voice_h = if s.voice.is_some() { 1 } else { 0 };
     let question_h = if s.question.is_some() { 5 } else { 0 };
-    let choice_h = s.choice.as_ref().map(|c| c.options.len() as u16 + 4).unwrap_or(0);
+    // The question wraps inside the box: a long question (an audit's publishing question, for one) must be shown
+    // whole, not clipped to one line.
+    let choice_width = area.width.saturating_sub(2).max(10) as usize;
+    let choice_lines: Vec<String> = s
+        .choice
+        .as_ref()
+        .map(|c| crate::picker::wrap(&clean(&c.text), choice_width))
+        .unwrap_or_default();
+    let choice_h = if s.choice.is_some() {
+        (choice_lines.len() + s.choice.as_ref().map(|c| c.options.len()).unwrap_or(0) + 3) as u16
+    } else {
+        0
+    };
     let queue_h = (s.queued.len() + s.steering.len()).min(3) as u16;
     // main, plus whatever agents are working right now. Nothing is shown when nothing is running: a strip that
     // is always there is furniture, and the point is to notice when something else is going on.
@@ -2292,6 +2397,7 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             let y = transcript.y + screen_row as u16;
             frame.buffer_mut().set_line(transcript.x + 1, y, &row.line, width as u16);
             hits.rows.push((item, top + screen_row));
+            hits.visible.push((item, r));
             if let Some((a, b)) = selection {
                 let abs = top + screen_row;
                 if abs >= a.row && abs <= b.row {
@@ -2601,10 +2707,15 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         let inner = block.inner(r);
         frame.render_widget(block, r);
         // The question is the model's text, so it is cleaned before it is drawn: it must not redraw this box.
-        frame.render_widget(Paragraph::new(Span::styled(clean(&c.text), Style::default().add_modifier(Modifier::BOLD))), Rect { height: 1, ..inner });
+        let lines = crate::picker::wrap(&clean(&c.text), inner.width.max(10) as usize);
+        for (i, line) in lines.iter().enumerate() {
+            let rect = Rect { x: inner.x, y: inner.y + i as u16, width: inner.width, height: 1 };
+            frame.render_widget(Paragraph::new(Span::styled(line.clone(), Style::default().add_modifier(Modifier::BOLD))), rect);
+        }
+        let options_y = inner.y + lines.len() as u16 + 1;
         for (i, option) in c.options.iter().enumerate() {
             let style = if i == s.selected_button { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
-            let row = Rect { y: inner.y + 2 + i as u16, height: 1, ..inner };
+            let row = Rect { y: options_y + i as u16, height: 1, ..inner };
             if row.y < inner.bottom() {
                 let label = format!(" {}. {} ", i + 1, clean(option));
                 frame.buffer_mut().set_string(row.x, row.y, &label, style);
@@ -3955,6 +4066,19 @@ fn bar_to(s: &mut State, y: u16) {
     }
 }
 
+/// The URL of a link in the transcript under a screen cell, if any.
+fn transcript_link(s: &State, x: u16, y: u16) -> Option<String> {
+    let t = s.hits.transcript;
+    if !inside(t, x, y) || x < t.x + 1 {
+        return None;
+    }
+    let screen_row = y.saturating_sub(t.y) as usize;
+    let &(item, r) = s.hits.visible.get(screen_row)?;
+    let row = s.items.get(item)?.cache.as_ref()?.1.get(r)?;
+    let col = x.saturating_sub(t.x + 1) as usize;
+    row.link_at(col).map(str::to_string)
+}
+
 /// A click on the PR# link: the page to open and the number it shows, if that is what was clicked.
 fn pr_click(s: &State, x: u16, y: u16) -> Option<(String, u64)> {
     let rect = s.hits.pr?;
@@ -4060,6 +4184,14 @@ fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
                 s.cursor = input_index(s, x, y);
                 s.input_anchor = Some(s.cursor);
                 s.dragging = Some(Drag::Input);
+                return;
+            }
+            if let Some(url) = transcript_link(s, x, y) {
+                s.toast("Opening the link in your browser.");
+                // In the background: launching the browser must not hold up drawing.
+                std::thread::spawn(move || {
+                    crate::util::open_url(&url);
+                });
                 return;
             }
             if inside(s.hits.transcript, x, y) {
@@ -4414,6 +4546,61 @@ mod tests {
     #[test]
     fn cleans_escape_codes() {
         assert_eq!(clean("\u{1b}[31mred\u{1b}[0m\tx\r\n"), "red    x\n");
+    }
+
+    #[test]
+    fn a_long_question_is_wrapped_whole_in_the_choice_box() {
+        let (tx, _rx) = channel();
+        let question = "Should I file sanitized issues and push fixes publicly to the repository for audit \
+            20261222-181826-4aaf, or keep the report local? This is the last sentence marker.";
+        let mut s = State::empty();
+        s.choice = Some(Choice { text: question.into(), options: vec!["Yes, publish".into(), "No, keep local".into()], answer: tx });
+        let (w, h) = (60u16, 24u16);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &mut s, 0)).unwrap();
+        let b = terminal.backend().buffer().clone();
+        let screen: String = (0..h)
+            .map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("Should I file sanitized issues"), "the beginning is shown:\n{screen}");
+        assert!(screen.contains("last sentence marker"), "the whole question is shown, not clipped to one line:\n{screen}");
+        assert!(screen.contains("Yes, publish") && screen.contains("No, keep local"), "both options are shown:\n{screen}");
+    }
+
+    #[test]
+    fn links_in_answers_and_bare_urls_are_clickable() {
+        let item = Item::new(
+            Kind::Answer,
+            "See [PR #351](https://github.com/surak/blablador-ios/pull/351) and https://example.org/a.",
+        );
+        let rows = render(&item, 100, 0);
+        let pr = rows.iter().find(|r| r.plain.contains("PR #351")).expect("the markdown link is rendered");
+        let at = pr.plain.find("PR #351").unwrap();
+        assert_eq!(pr.link_at(pr.plain[..at].width()), Some("https://github.com/surak/blablador-ios/pull/351"));
+        let bare = rows.iter().find(|r| r.plain.contains("https://example.org/a")).expect("the bare URL is rendered");
+        let at = bare.plain.find("https://example.org/a").unwrap();
+        let col = bare.plain[..at].width();
+        assert_eq!(bare.link_at(col), Some("https://example.org/a"));
+        assert_eq!(bare.link_at(col + "https://example.org/a".len()), None, "the sentence's full stop is not part of the link");
+    }
+
+    #[test]
+    fn a_click_on_a_transcript_link_finds_its_url() {
+        let mut item = Item::new(Kind::Answer, "Open https://example.org/page now");
+        let rows = render(&item, 80, 0);
+        let (index, row) = rows.iter().enumerate().find(|(_, r)| r.plain.contains("https://example.org/page")).unwrap();
+        let at = row.plain.find("https://example.org/page").unwrap();
+        let col = row.plain[..at].width();
+        item.cache = Some((80, rows));
+        let mut s = State::empty();
+        s.items.push(item);
+        s.hits.transcript = Rect { x: 0, y: 5, width: 80, height: 10 };
+        s.hits.visible.push((0, index));
+        // Drawn at transcript.x + 1, so column 0 of the row is screen column 1.
+        assert_eq!(transcript_link(&s, 1 + col as u16, 5).as_deref(), Some("https://example.org/page"));
+        assert!(transcript_link(&s, col as u16, 5).is_none(), "the left margin is not the link");
+        assert!(transcript_link(&s, 1 + col as u16, 6).is_none(), "another row has no link there");
     }
 
     #[test]

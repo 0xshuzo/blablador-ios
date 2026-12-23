@@ -32,6 +32,8 @@ struct Md {
     rows: Vec<Row>,
     pre: Vec<Pre>,
     runs: Runs,
+    /// One per run in `runs`: the URL the run is part of, for clickable links.
+    run_links: Vec<Option<String>>,
     styles: Vec<Style>,
     links: Vec<String>,
     lists: Vec<Option<u64>>,
@@ -48,6 +50,7 @@ pub(super) fn markdown(text: &str, width: usize, first: &str, first_style: Style
         rows: Vec::new(),
         pre: vec![Pre { first: vec![(first.into(), first_style)], rest: vec![(" ".repeat(first.width()), Style::default())], used: false }],
         runs: Vec::new(),
+        run_links: Vec::new(),
         styles: vec![Style::default()],
         links: Vec::new(),
         lists: Vec::new(),
@@ -62,7 +65,7 @@ pub(super) fn markdown(text: &str, width: usize, first: &str, first_style: Style
     }
     md.flush();
     if md.rows.is_empty() {
-        md.rows.push(Row { line: Line::from(Span::styled(first.to_string(), first_style)), plain: first.into() });
+        md.rows.push(Row::new(Line::from(Span::styled(first.to_string(), first_style)), first.into()));
     }
     md.rows
 }
@@ -85,6 +88,7 @@ impl Md {
             return;
         }
         self.runs.push((t.into(), style));
+        self.run_links.push(self.links.last().cloned());
     }
 
     /// The prefix pieces for the next row; the first row of a nesting level shows its marker once.
@@ -135,19 +139,22 @@ impl Md {
     fn flush(&mut self) {
         if self.runs.iter().all(|(t, _)| t.trim().is_empty()) {
             self.runs.clear();
+            self.run_links.clear();
             return;
         }
         self.block();
         let runs = std::mem::take(&mut self.runs);
+        let run_links = std::mem::take(&mut self.run_links);
         let first = self.prefix(true);
         let rest = self.rest();
         let mut w = Wrap::spans(self.width, &first, &rest);
-        for (t, s) in runs {
+        for (index, (t, s)) in runs.into_iter().enumerate() {
+            let link = run_links.get(index).and_then(|l| l.as_deref());
             for (i, part) in t.split('\n').enumerate() {
                 if i > 0 {
                     w.newline();
                 }
-                w.text(part, s);
+                w.text_linked(part, s, link);
             }
         }
         self.rows.extend(w.finish());
@@ -216,10 +223,12 @@ impl Md {
                         let s = bold.fg(Color::Black).bg(ACCENT);
                         self.styles.push(s);
                         self.runs.push((" ".into(), s));
+                        self.run_links.push(None);
                     }
                     l => {
                         let s = bold.fg(ACCENT);
                         self.runs.push((format!("{} ", "#".repeat(l as usize)), s));
+                        self.run_links.push(None);
                         self.styles.push(if l == HeadingLevel::H2 { s } else { bold });
                     }
                 }
@@ -300,6 +309,7 @@ impl Md {
                 if level == HeadingLevel::H1 {
                     let s = self.style();
                     self.runs.push((" ".into(), s));
+                    self.run_links.push(None);
                 }
                 self.styles.pop();
                 self.heading = None;
@@ -569,7 +579,7 @@ impl RowBuf {
     }
 
     fn row(self) -> Row {
-        Row { line: Line::from(self.spans), plain: self.plain }
+        Row::new(Line::from(self.spans), self.plain)
     }
 }
 
