@@ -2117,10 +2117,16 @@ final class ChatStore: ObservableObject {
                     case let .finished(reason):
                         finishReason = reason
                     case let .usage(prompt, completion):
-                        usageTokens += completion
+                        // A server-supplied count must not overflow the totals and crash the app.
+                        let prompt = min(max(prompt, 0), 1_000_000_000)
+                        let completion = min(max(completion, 0), 1_000_000_000)
+                        usageTokens = min(usageTokens + completion, Int.max / 2)
                         updateMessage(replyID) {
-                            $0.trace?.promptTokens += prompt
-                            $0.trace?.completionTokens += completion
+                            if var trace = $0.trace {
+                                trace.promptTokens = min(trace.promptTokens + prompt, Int.max / 2)
+                                trace.completionTokens = min(trace.completionTokens + completion, Int.max / 2)
+                                $0.trace = trace
+                            }
                         }
                     }
                 }
@@ -2355,7 +2361,7 @@ final class ChatStore: ObservableObject {
         let (output, state) = await executeTool(name, arguments, replyID: replyID, chatID: chatID, workspace: workspace, mcp: mcp, outsideContent: &outsideContent, known: known)
         let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
         if state == .failed {
-            AppLog.tools.error("\(name, privacy: .public) failed after \(seconds, privacy: .public) s: \(output.suffix(600), privacy: .public)")
+            AppLog.tools.error("\(name, privacy: .public) failed after \(seconds, privacy: .public) s: \(output.suffix(600), privacy: .private)")
         } else {
             AppLog.tools.info("\(name, privacy: .public) \(String(describing: state), privacy: .public) after \(seconds, privacy: .public) s, \(output.count) characters back")
         }

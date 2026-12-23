@@ -117,16 +117,40 @@ enum BlaCommand {
     }
 
     /// Streams one answer to stdout (thinking to stderr when asked) and returns it.
+    /// Drops terminal control characters and escape sequences from model output written to a terminal, keeping
+    /// ordinary whitespace. Raw output stays untouched when redirected to a pipe or file.
+    static func terminalSafe(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        var escape = false
+        for scalar in text.unicodeScalars {
+            if escape {
+                escape = false
+                if scalar == "[" {
+                    // CSI sequence: skip until the final byte 0x40...0x7E.
+                    continue
+                }
+                continue
+            }
+            if scalar == "\u{1B}" { escape = true; continue }
+            if scalar.value < 0x20 && scalar != "\n" && scalar != "\t" && scalar != "\r" { continue }
+            if scalar.value >= 0x7F && scalar.value <= 0x9F { continue }
+            out.append(scalar)
+        }
+        return String(out)
+    }
+
     @MainActor
     private static func answer(_ messages: [[String: Any]], api: BlabladorAPI, model: String, effort: ReasoningEffort?, showThinking: Bool) async throws -> String {
         let dim = isatty(STDERR_FILENO) != 0 ? ("\u{1B}[2m", "\u{1B}[0m") : ("", "")
+        let tty = isatty(STDOUT_FILENO) != 0 || isatty(STDERR_FILENO) != 0
+        func safe(_ text: String) -> String { tty ? terminalSafe(text) : text }
         var text = ""
         var printed = 0
         var thought = 0
         var reasoning = false
         func write(thinking: String) {
             guard showThinking, !thinking.isEmpty else { return }
-            FileHandle.standardError.write(Data((dim.0 + thinking + dim.1).utf8))
+            FileHandle.standardError.write(Data((dim.0 + safe(thinking) + dim.1).utf8))
             reasoning = true
         }
         for try await event in api.streamChat(model: model, messages: messages, effort: effort) {
@@ -146,7 +170,7 @@ enum BlaCommand {
                     FileHandle.standardError.write(Data("\n\n".utf8))
                     reasoning = false
                 }
-                FileHandle.standardOutput.write(Data(String(answer.dropFirst(printed)).utf8))
+                FileHandle.standardOutput.write(Data(safe(String(answer.dropFirst(printed))).utf8))
                 printed = answer.count
             default:
                 break
