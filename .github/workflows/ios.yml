@@ -220,10 +220,12 @@ jobs:
           if [ "$(gh api "repos/$UPSTREAM/releases/tags/$TAG" --jq '.prerelease')" = true ]; then
             prerelease=(--prerelease)
           fi
+          # ${arr[@]+"${arr[@]}"} rather than ${arr[@]}: the Mac runners still carry bash 3.2, where
+          # expanding an empty array under `set -u` is an error, and a plain release leaves $prerelease empty.
           if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release upload "$TAG" ${assets[@]+"${assets[@]}"} --clobber
           else
-            gh release create "$TAG" "${assets[@]}" "${prerelease[@]}" \
+            gh release create "$TAG" ${assets[@]+"${assets[@]}"} ${prerelease[@]+"${prerelease[@]}"} \
               --title "$title - unsigned iOS build" --notes-file "$RUNNER_TEMP/notes.md"
           fi
           gh release view "$TAG" --json tagName,url --jq '"\(.tagName) -> \(.url)"'
