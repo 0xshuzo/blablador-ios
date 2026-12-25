@@ -208,6 +208,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ matrix.tag }}
+          # The step works out of $RUNNER_TEMP to keep the checkout clean, and gh picks its repository by
+          # finding a git remote above the current directory. There is none down there, and Actions exports
+          # GITHUB_REPOSITORY rather than GH_REPO, so without this gh release complains it is not a repo.
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/out"
@@ -260,6 +264,13 @@ jobs:
             '{name: "Blablador", bundleIdentifier: $bundle, version: $version,
               downloadURL: $url, size: $size, md5: $md5, iconURL: $icon,
               versionDescription: $notes, localizedDescription: $notes}')
+          # Start the branch at main rather than hoping the contents call creates it as a side effect.
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" > /dev/null 2>&1; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/heads/$BRANCH" \
+              -f "sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" \
+              --jq '"created \(.ref)"'
+          fi
           # Keep the file's own sha for the update, and whatever is already listed for other builds.
           if existing=$(gh api "repos/$GITHUB_REPOSITORY/contents/apps.json?ref=$BRANCH" 2> /dev/null); then
             sha=$(jq -r .sha <<<"$existing")
