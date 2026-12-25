@@ -1,0 +1,218 @@
+# Builds the iOS app for every release upstream publishes and attaches the IPA to a release of the same tag here.
+#
+# Unsigned on purpose: AltStore, SideStore and Sideloadly re-sign an IPA with your own Apple ID while installing it,
+# and a build signed under somebody else's certificate could not be re-signed. Upstream ships no iOS build, so this
+# is the way to get one without opening Xcode. The Rust "Embed bla" phase is macOS-only (its platformFilters), so
+# an iOS build needs no cargo.
+#
+# A fork has no "upstream published a release" trigger, so this polls upstream and diffs its releases against the
+# releases here that already carry an .ipa. A tag whose build failed is retried by the next run for the same reason.
+name: iOS
+
+on:
+  schedule:
+    # Upstream releases land in the evening; GitHub can also delay a scheduled run by a few minutes.
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag to build (empty builds every release that has no IPA here yet)
+        required: false
+        type: string
+
+# Creating the tag, the release and its assets in this repository, and nothing else.
+permissions:
+  contents: write
+
+# Two runs must not race over the same tag when a build outlives the interval.
+concurrency:
+  group: ios-ipa
+
+env:
+  UPSTREAM: surak/blablador-ios
+
+jobs:
+  plan:
+    # Without this a fork of this fork would poll upstream and spend its own runner minutes on the same builds.
+    if: github.repository == '0xshuzo/blablador-ios'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+      count: ${{ steps.pick.outputs.count }}
+      tags: ${{ steps.pick.outputs.tags }}
+    steps:
+      - name: Find upstream releases that still need an IPA
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WANT: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${WANT:-}" ]; then
+            gh api "repos/$UPSTREAM/releases/tags/$WANT" --jq '.tag_name' > /dev/null
+            missing=$(jq -cn --arg tag "$WANT" '[$tag]')
+          else
+            built=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                    --jq '[.[] | select([.assets[].name | endswith(".ipa")] | any) | .tag_name]')
+            # Oldest first, at most three per run, so one run cannot turn into a weekend of Mac builds.
+            missing=$(gh api "repos/$UPSTREAM/releases?per_page=100" --jq '[.[].tag_name] | reverse' \
+                      | jq -c --argjson built "$built" '. - $built | .[0:3]')
+          fi
+          echo "tags=$missing" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(jq -c 'map({tag: .})' <<<"$missing")" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq 'length' <<<"$missing")" >> "$GITHUB_OUTPUT"
+          jq -r '"Nothing to build."   if length == 0 else "To build: " + join(", ")' <<<"$missing"
+
+      - name: Point this fork's tag at the upstream commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAGS: ${{ steps.pick.outputs.tags }}
+        run: |
+          set -euo pipefail
+          for tag in $(jq -r '.[]' <<<"$TAGS"); do
+            ref="repos/$UPSTREAM/git/ref/tags/$tag"
+            sha=$(gh api "$ref" --jq '.object.sha')
+            # Upstream's tags are annotated, so that ref is a tag object; follow it to the commit it labels.
+            if [ "$(gh api "$ref" --jq '.object.type')" = tag ]; then
+              sha=$(gh api "repos/$UPSTREAM/git/tags/$sha" --jq '.object.sha')
+            fi
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+              echo "$tag already exists here"
+            else
+              # gh release create needs the tag in this repository, and a fork does not learn new tags by itself.
+              gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                     -f "ref=refs/tags/$tag" -f "sha=$sha" --jq '"created \(.ref)"'
+            fi
+          done
+
+  build:
+    needs: plan
+    if: needs.plan.result == 'success' && needs.plan.outputs.count != '0'
+    runs-on: macos-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      # Mac runners are the scarce ones, and one release at a time is all the queue anyone needs.
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Take the source from the upstream tag
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          # Fetched over https without a token: it is a public repository, and this keeps the build off
+          # whatever this fork's main branch happens to hold.
+          git fetch --depth 1 https://github.com/$UPSTREAM "refs/tags/$TAG"
+          git checkout --detach FETCH_HEAD
+          git log -1 --oneline
+
+      - name: Show the toolchain
+        run: sw_vers -productVersion && xcodebuild -version
+
+      - name: Build the app for the device, unsigned
+        run: |
+          set -euo pipefail
+          project=Blablador/Blablador.xcodeproj
+          # The project keeps no shared .xcschemes, so fall back to the target when there is no scheme to name.
+          if xcodebuild -list -json -project "$project" | jq -e '.project.schemes | index("Blablador")' > /dev/null; then
+            selection=(-scheme Blablador)
+          else
+            selection=(-target Blablador)
+          fi
+          # Same build the Makefile's build-device runs, minus the signing the Makefile does with the author's team.
+          xcodebuild "${selection[@]}" -project "$project" -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER=""
+
+      - name: Pack the app into an IPA
+        id: pack
+        run: |
+          set -euo pipefail
+          products="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos"
+          app="$products/Blablador.app"
+          if [ ! -d "$app" ]; then
+            echo "no device product under $products:"
+            ls -1 "$RUNNER_TEMP/dd/Build/Products" || true
+            exit 1
+          fi
+          # A simulator build would install on no phone at all; fail loudly rather than ship one.
+          file "$app/Blablador" | grep -q arm64 || { echo "unexpected binary: $(file "$app/Blablador")"; exit 1; }
+          version=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")
+          out="$RUNNER_TEMP/out"
+          rm -rf "$out" && mkdir -p "$out/Payload"
+          cp -R "$app" "$out/Payload/"
+          # An unsigned app carries no signature; clear the directory if Xcode left an empty one.
+          rm -rf "$out/Payload/Blablador.app/_CodeSignature"
+          # ditto rather than zip, so the symlinks inside any Frameworks survive the archive.
+          ditto -c -k --keepParent "$out/Payload" "$out/Blablador-$version-iOS-unsigned.ipa"
+          rm -rf "$out/Payload"
+          dsyms=("$products"/*.dSYM)
+          if [ -e "${dsyms[0]}" ]; then
+            mkdir -p "$out/dSYMs"
+            for d in "${dsyms[@]}"; do cp -R "$d" "$out/dSYMs/"; done
+            ditto -c -k --keepParent "$out/dSYMs" "$out/Blablador-$version-dSYMs.zip"
+            rm -rf "$out/dSYMs"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          cd "$out" && shasum -a 256 * | tee SHA256SUMS.txt
+
+      - name: Write the release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ matrix.tag }}
+          VERSION: ${{ steps.pack.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            printf 'Built here from the upstream tag `%s`, unsigned: it is a device build with no signature on it,\n' "$TAG"
+            printf 'so AltStore, SideStore or Sideloadly signs it with your own Apple ID as they install it. Upstream\n'
+            printf 'neither builds nor endorses this file.\n\n'
+            printf '## Install\n\n'
+            printf '1. Download `Blablador-%s-iOS-unsigned.ipa`.\n' "$VERSION"
+            printf '2. AltServer on a Mac or a PC: menu bar icon -> Install Apps... -> the file -> your Apple ID.\n'
+            printf '   AltStore on the phone, or Sideloadly on a Mac or a PC, take the same file.\n'
+            printf '3. On the phone: Settings -> General -> VPN & Device Management -> trust your own developer\n'
+            printf '   certificate, then open the app.\n\n'
+            printf 'A free Apple ID signs for seven days at a time and AltStore or SideStore renews that in the\n'
+            printf 'background; a paid developer account signs for a year.\n\n'
+            printf 'The share extension passes files through the app group `group.de.fz-juelich.blablador`, which is\n'
+            printf 'registered to the upstream author'"'"'s developer team. Re-signed under your own Apple ID there is\n'
+            printf 'no such group, so the share sheet may hand the app nothing; [ShareInbox.swift](https://github.com/%s/blob/%s/Blablador/Blablador/ShareInbox.swift#L20)\n' "$UPSTREAM" "$TAG"
+            printf 'comes back with nothing rather than failing, so the rest of the app is unaffected.\n\n'
+            printf '## Upstream notes for %s\n\n' "$TAG"
+            gh api "repos/$UPSTREAM/releases/tags/$TAG" --jq '.body // ""'
+          } > "$RUNNER_TEMP/notes.md"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/out"
+          assets=()
+          for file in *.ipa *.zip SHA256SUMS.txt; do
+            if [ -e "$file" ]; then assets+=("$file"); fi
+          done
+          title=$(gh api "repos/$UPSTREAM/releases/tags/$TAG" --jq '.title')
+          prerelease=()
+          if [ "$(gh api "repos/$UPSTREAM/releases/tags/$TAG" --jq '.prerelease')" = true ]; then
+            prerelease=(--prerelease)
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" "${prerelease[@]}" \
+              --title "$title - unsigned iOS build" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          gh release view "$TAG" --json tagName,url --jq '"\(.tagName) -> \(.url)"'
+          gh release view "$TAG" --json assets --jq '.assets[].name'
