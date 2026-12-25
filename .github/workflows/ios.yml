@@ -53,16 +53,20 @@ jobs:
             gh api "repos/$UPSTREAM/releases/tags/$WANT" --jq '.tag_name' > /dev/null
             missing=$(jq -cn --arg tag "$WANT" '[$tag]')
           else
-            built=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-                    --jq '[.[] | select([.assets[].name | endswith(".ipa")] | any) | .tag_name]')
-            # Oldest first, at most three per run, so one run cannot turn into a weekend of Mac builds.
-            missing=$(gh api "repos/$UPSTREAM/releases?per_page=100" --jq '[.[].tag_name] | reverse' \
-                      | jq -c --argjson built "$built" '. - $built | .[0:3]')
+            # Paginated: upstream has more releases than one page. --jq runs per page, so the tags come
+            # back as lines and are reassembled into an array here.
+            built=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                    --jq '.[] | select([.assets[].name | endswith(".ipa")] | any) | .tag_name' \
+                    | jq -Rsc 'split("\n") | map(select(. != ""))')
+            # Newest first (that is the API's order), at most three per run, so one run cannot turn into a
+            # weekend of Mac builds. A tag whose build failed is retried next run: its release has no .ipa.
+            missing=$(gh api --paginate "repos/$UPSTREAM/releases?per_page=100" --jq '.[].tag_name' \
+                      | jq -Rsc --argjson built "$built" 'split("\n") | map(select(. != "")) - $built | .[0:3]')
           fi
           echo "tags=$missing" >> "$GITHUB_OUTPUT"
           echo "matrix=$(jq -c 'map({tag: .})' <<<"$missing")" >> "$GITHUB_OUTPUT"
           echo "count=$(jq 'length' <<<"$missing")" >> "$GITHUB_OUTPUT"
-          jq -r '"Nothing to build."   if length == 0 else "To build: " + join(", ")' <<<"$missing"
+          jq -r 'if length == 0 then "Nothing to build." else "To build: " + join(", ") end' <<<"$missing"
 
       - name: Point this fork's tag at the upstream commit
         env:
