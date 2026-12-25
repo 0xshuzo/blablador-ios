@@ -233,8 +233,11 @@ jobs:
               --title "$title - unsigned iOS build" --notes-file "$RUNNER_TEMP/notes.md"
           fi
           gh release view "$TAG" --json tagName,url --jq '"\(.tagName) -> \(.url)"'
-          echo "download_url=$(gh release view "$TAG" --json assets \
-            --jq '.assets[] | select(.name | endswith(".ipa")) | .downloadUrl')" >> "$GITHUB_OUTPUT"
+          # browser_download_url off the REST release, not gh's downloadUrl: gh reports that field as null
+          # for assets here, which left the source step staring at an empty URL. This is the stable URL that
+          # re-signs its redirect on every hit, which is what a source file needs to hold.
+          echo "download_url=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            --jq '.assets[] | select(.name | endswith(".ipa")) | .browser_download_url')" >> "$GITHUB_OUTPUT"
 
       # AltStore and SideStore read this file as a source, so a new build appears in the app list there and
       # installs or updates without anyone fetching a file by hand. It lives on its own branch: main is where
