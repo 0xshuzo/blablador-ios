@@ -263,7 +263,7 @@ jobs:
           # Keep the file's own sha for the update, and whatever is already listed for other builds.
           if existing=$(gh api "repos/$GITHUB_REPOSITORY/contents/apps.json?ref=$BRANCH" 2> /dev/null); then
             sha=$(jq -r .sha <<<"$existing")
-            doc=$(jq -r .content <<<"$existing" | jq -c .)
+            doc=$(jq -r '.content | @base64d' <<<"$existing")
           else
             sha=""
             doc='{"apps": []}'
