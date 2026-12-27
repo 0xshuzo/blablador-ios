@@ -71,8 +71,12 @@ object ReplyAnomaly {
         }
         if (!announced) return false
         val trimmed = text.trim()
-        if (trimmed.endsWith(":") || trimmed.endsWith("...") || trimmed.endsWith("…") || text.length < 240) return true
-        return prefixes.any { lower.endsWith(it.trim()) }
+        if (trimmed.endsWith(":") || trimmed.endsWith("...") || trimmed.endsWith("…")) return true
+        val lastSentence = lower.split(Regex("[\\n.!?]")).map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: ""
+        val lastBody = if (lastSentence.startsWith("now ")) lastSentence.removePrefix("now ") else lastSentence
+        val prefix = prefixes.firstOrNull { lastBody.startsWith(it) } ?: return false
+        val rest = lastBody.removePrefix(prefix).trim()
+        return (rest.split(" ").firstOrNull().orEmpty()) in actions
     }
 
     /** The hint to resample a degenerate reply, or null when it looks fine. */

@@ -1971,7 +1971,7 @@ final class ChatStore: ObservableObject {
         "Files and code sections: each path marked READ or MODIFIED, how it changed, and the key snippets.\n" +
         "Next: open questions and the single next step, quoting verbatim where the task was left off.\n" +
         "Files and links: names of documents, files, URLs and code mentioned.\n" +
-        "At most 500 words. Reply with only the summary."
+        "At most 500 words for the other sections; the All user messages section is exempt and must stay verbatim. Reply with only the summary."
 
     /// The original task statement: the first user message, kept verbatim across compaction generations.
     nonisolated static func pinnedInstruction(from messages: [ChatMessage]) -> String? {
@@ -2088,7 +2088,7 @@ final class ChatStore: ObservableObject {
         let prefixes = ["let me ", "i'll ", "i will ", "i need to ", "i should ", "next, i'll ", "next, i will ", "next i "]
         let actions = ["check", "inspect", "read", "look", "run", "test", "build", "implement", "modify", "edit", "write", "create", "fix", "try", "verify", "investigate", "remove"]
         var announced = false
-        let sentences = lower.components(separatedBy: CharacterSet(charactersIn: "\n.!?")).map { $0.trimmingCharacters(in: .whitespaces) }
+        let sentences = lower.components(separatedBy: CharacterSet(charactersIn: "\n.!?")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         for sentence in sentences {
             let body: String
             if sentence.hasPrefix("now ") { body = String(sentence.dropFirst(4)) } else { body = sentence }
@@ -2099,9 +2099,15 @@ final class ChatStore: ObservableObject {
         }
         guard announced else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasSuffix(":") || trimmed.hasSuffix("...") || trimmed.hasSuffix("…") || text.count < 240 { return true }
-        // An announcement left open at the very end of the reply.
-        for prefix in prefixes where lower.hasSuffix(prefix.trimmingCharacters(in: .whitespaces)) { return true }
+        if trimmed.hasSuffix(":") || trimmed.hasSuffix("...") || trimmed.hasSuffix("…") { return true }
+        // An announcement at the very end of the reply (even as a complete sentence after a long answer).
+        let lastSentence = sentences.last ?? ""
+        let lastBody = lastSentence.hasPrefix("now ") ? String(lastSentence.dropFirst(4)) : lastSentence
+        if let prefix = prefixes.first(where: { lastBody.hasPrefix($0) }) {
+            let rest = lastBody.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+            let verb = rest.split(separator: " ").first.map(String.init) ?? ""
+            if actions.contains(verb) { return true }
+        }
         return false
     }
 
@@ -2120,9 +2126,10 @@ final class ChatStore: ObservableObject {
         return messages.enumerated().map { index, message in
             guard old.contains(index), let content = message["content"] as? String else { return message }
             let shortened = Self.toolResultHeadTail(content, head: prunedLength, tail: 400)
-            guard shortened != content else { return message }
+            let replacement = shortened + prunedNote
+            guard shortened != content, replacement.count < content.count else { return message }
             var message = message
-            message["content"] = shortened + prunedNote
+            message["content"] = replacement
             return message
         }
     }
@@ -2357,7 +2364,7 @@ final class ChatStore: ObservableObject {
                 updateMessage(replyID) { $0.content = prefix }
             }
             if !isFinalRound, !checking, calls.isEmpty, finishReason != "length", !answer.isEmpty,
-               anomalyRetries < Self.maxAnomalyRetries, let hint = Self.anomalyHint(answer: answer, reasoning: reasoning) {
+               anomalyRetries < Self.maxAnomalyRetries, let hint = Self.anomalyHint(answer: answer, reasoning: reasoning.isEmpty ? Self.splitThinking(text).thinking : reasoning) {
                 // A degenerate reply (repeated lines, announced action that never ran): ask for it again.
                 anomalyRetries += 1
                 updateMessage(replyID) { $0.content = prefix; $0.reasoning = reasoningPrefix }

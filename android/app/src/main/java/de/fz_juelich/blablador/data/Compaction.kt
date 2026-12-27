@@ -24,7 +24,7 @@ object Compaction {
         "Files and code sections: each path marked READ or MODIFIED, how it changed, and the key snippets.\n" +
         "Next: open questions and the single next step, quoting verbatim where the task was left off.\n" +
         "Files and links: names of documents, files, URLs and code mentioned.\n" +
-        "At most 500 words. Reply with only the summary."
+        "At most 500 words for the other sections; the All user messages section is exempt and must stay verbatim. Reply with only the summary."
 
     /** The original task statement: the first user message, kept verbatim across compaction generations. */
     fun pinnedInstruction(messages: List<ChatMessage>): String? = messages
@@ -83,8 +83,9 @@ object Compaction {
             val content = jsonString(message["content"])
             if (index in old && content != null) {
                 val shortened = toolResultHeadTail(content, PRUNED_LENGTH, 400)
-                if (shortened != content) {
-                    return@mapIndexed JsonObject(message + ("content" to JsonPrimitive(shortened + PRUNED_NOTE)))
+                val replacement = shortened + PRUNED_NOTE
+                if (shortened != content && replacement.length < content.length) {
+                    return@mapIndexed JsonObject(message + ("content" to JsonPrimitive(replacement)))
                 }
             }
             message
