@@ -547,6 +547,7 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
             if let Some(state) = repeats.get(&key).filter(|state| state.count >= REPEAT_BLOCK_AT) {
                 if repeat_observe() {
                     eprintln!("[repeat-guard][observe] tag=block tool={} count={} args={}", call.name, state.count, crate::util::clip(&call.arguments, 120));
+                    blocked[index] = true;
                 } else {
                     outputs[index] = Some(ToolOutput::err(format!(
                         "Not run: you have already made this exact call {} times and it gave the same output each time. Use what it \
