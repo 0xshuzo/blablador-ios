@@ -120,9 +120,9 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     }
     if on("codemode") {
         plugins.push(Arc::new(codemode::Codemode));
+    }
     if on("tasks") {
         plugins.push(Arc::new(tasks::Tasks::new()));
-
     }
     if on("blablador") {
         plugins.push(Arc::new(blablador::Blablador::new(&s.endpoint, o.api_key.clone(), &o.model)));
