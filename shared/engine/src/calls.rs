@@ -43,6 +43,7 @@ fn alias(bare: &str) -> &'static str {
         "tasklist" | "task_list" => "task_list",
         "websearch" => "web_search",
         "webfetch" | "fetch" => "read_page",
+        "auditspec" | "audit_spec" => "AuditSpec",
         "subagentlist" | "subagent_list" => "job_status",
         "taskstop" | "task_stop" => "bash_kill",
         "messageagent" | "message_agent" => "send_message",

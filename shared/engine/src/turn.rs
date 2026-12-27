@@ -85,6 +85,12 @@ pub trait Harness {
         None
     }
     fn cwd(&self) -> &Path;
+    /// The project root (fixed), separate from the shell's current directory.
+    fn root(&self) -> &Path {
+        self.cwd()
+    }
+    /// Moves the working directory for later calls (a bash `cd` that succeeded).
+    fn set_cwd(&mut self, _cwd: std::path::PathBuf) {}
     /// Before each model request: mail to take in, compaction.
     fn before_request(&mut self) {}
     /// After each model request that answered.
@@ -843,50 +849,70 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
                 }
             }
         }
-        let allowed = match host.pre_tool(tool.as_ref(), &mut args) {
-            Decision::Allow => true,
-            Decision::Deny(reason) => {
-                events.tool_start(tool.name(), &tool.summary(&args));
-                let output = ToolOutput::err(format!("Not allowed: {reason}"));
-                events.tool_end(tool.name(), &output);
-                outputs[index] = Some(output);
-                false
-            }
-            Decision::Ask(reason) => {
-                let yes = host.ask(tool.as_ref(), &args, &reason, events);
-                if !yes {
-                    outputs[index] = Some(ToolOutput::err("The user declined this tool call. Ask them how to go on, or try another way."));
-                }
-                yes
-            }
-        };
-        if allowed {
-            jobs.push(Job { index, tool, args });
-        }
+        jobs.push(Job { index, tool, args });
         if cancel.load(Ordering::Relaxed) {
             break;
         }
     }
 
-    let cwd = host.cwd().to_path_buf();
+    // Judge each call right before it runs, against the working directory it will actually use: a `cd` in an
+    // earlier call of the same message must not let a later file write slip outside the project unchecked.
+    let mut pending: Vec<Option<Job>> = jobs.into_iter().map(Some).collect();
     let mut i = 0;
-    while i < jobs.len() {
+    while i < pending.len() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // A run of read-only calls goes in parallel.
+        let Some(first) = pending[i].as_ref() else {
+            i += 1;
+            continue;
+        };
+        let kind = first.tool.kind(&first.args);
         let mut end = i + 1;
-        if jobs[i].tool.kind(&jobs[i].args) == Kind::Read {
-            while end < jobs.len() && jobs[end].tool.kind(&jobs[end].args) == Kind::Read {
-                end += 1;
+        // A run of read-only calls goes in parallel; anything else runs alone.
+        if kind == Kind::Read {
+            while end < pending.len() {
+                match pending[end].as_ref() {
+                    Some(job) if job.tool.kind(&job.args) == Kind::Read => end += 1,
+                    _ => break,
+                }
             }
         }
-        let batch = &jobs[i..end];
-        for job in batch {
+        let cwd = host.cwd().to_path_buf();
+        let mut batch: Vec<Job> = Vec::new();
+        for slot in pending[i..end].iter_mut() {
+            let Some(job) = slot.take() else { continue };
+            let Job { index, tool, mut args } = job;
+            let allowed = match host.pre_tool(tool.as_ref(), &mut args) {
+                Decision::Allow => true,
+                Decision::Deny(reason) => {
+                    events.tool_start(tool.name(), &tool.summary(&args));
+                    let output = ToolOutput::err(format!("Not allowed: {reason}"));
+                    events.tool_end(tool.name(), &output);
+                    outputs[index] = Some(output);
+                    false
+                }
+                Decision::Ask(reason) => {
+                    let yes = host.ask(tool.as_ref(), &args, &reason, events);
+                    if !yes {
+                        outputs[index] = Some(ToolOutput::err("The user declined this tool call. Ask them how to go on, or try another way."));
+                    }
+                    yes
+                }
+            };
+            if allowed {
+                batch.push(Job { index, tool, args });
+            }
+        }
+        if batch.is_empty() {
+            i = end;
+            continue;
+        }
+        for job in &batch {
             events.tool_start(job.tool.name(), &job.tool.summary(&job.args));
             host.tool_started(job.tool.as_ref(), &job.args);
         }
-        let ctx = ToolCtx { cwd: &cwd, cancel };
+        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel };
         let tool_started = Instant::now();
         let results: Vec<ToolOutput> = if batch.len() == 1 {
             vec![host.run_one(batch[0].tool.as_ref(), &batch[0].args, &ctx, events)]
@@ -901,6 +927,9 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
             timing(&format!("tool {} ms={} ok={}", job.tool.name(), tool_ms, !output.is_error));
             host.post_tool(job.tool.as_ref(), &job.args, &mut output);
             events.tool_end(job.tool.name(), &output);
+            if let Some(cwd) = output.cwd.clone() {
+                host.set_cwd(cwd);
+            }
             outputs[job.index] = Some(output);
         }
         i = end;

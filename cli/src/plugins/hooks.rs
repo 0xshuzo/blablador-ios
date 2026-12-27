@@ -311,7 +311,7 @@ mod tests {
             return;
         }
         let cwd = std::env::temp_dir();
-        let session = Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
+        let session = Session { id: "s", cwd: &cwd, shell_cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
         let hooks = Hooks::with_source(
             &json!({
                 "PreToolUse": [
@@ -341,7 +341,7 @@ mod tests {
             return;
         }
         let cwd = std::env::temp_dir();
-        let session = Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
+        let session = Session { id: "s", cwd: &cwd, shell_cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
         let plan = crate::plugins::plan::Plan::new();
         let hooks = Hooks::with_source(
             &json!({"Stop": [{"hooks": [{"command": "grep -q '\"goal\":\"tests pass\"' && { echo 'tests still fail' >&2; exit 2; } || exit 0"}]}]}),

@@ -331,6 +331,7 @@ impl Agent {
         PluginSession {
             id: &self.session.id,
             cwd: &self.session.cwd,
+            shell_cwd: &self.session.shell_cwd,
             interactive: self.interactive,
             measured: self.session.anchor(&self.model).0,
             measured_at: self.session.usage_at,
@@ -471,6 +472,7 @@ impl Seat<'_> {
         PluginSession {
             id: &self.session.id,
             cwd: &self.session.cwd,
+            shell_cwd: &self.session.shell_cwd,
             interactive: self.interactive,
             measured: self.session.anchor(self.model).0,
             measured_at: self.session.usage_at,
@@ -526,7 +528,17 @@ impl Harness for Seat<'_> {
     }
 
     fn cwd(&self) -> &std::path::Path {
+        &self.session.shell_cwd
+    }
+
+    fn root(&self) -> &std::path::Path {
         &self.session.cwd
+    }
+
+    fn set_cwd(&mut self, cwd: std::path::PathBuf) {
+        if crate::util::inside(&self.session.cwd, &cwd) {
+            self.session.shell_cwd = cwd;
+        }
     }
 
     fn before_request(&mut self) {

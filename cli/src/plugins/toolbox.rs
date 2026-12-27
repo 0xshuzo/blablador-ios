@@ -192,7 +192,7 @@ mod tests {
     fn only_core_tools_go_out_until_a_group_is_turned_on() {
         let groups = ToolGroups::default();
         let host = host(groups.clone());
-        let session = Session { id: "s", cwd: std::path::Path::new("/tmp"), interactive: false, measured: None, measured_at: 0 };
+        let session = Session { id: "s", cwd: std::path::Path::new("/tmp"), shell_cwd: std::path::Path::new("/tmp"), interactive: false, measured: None, measured_at: 0 };
         let prompt = host.system_prompt(&session, "BASE".into());
         assert_eq!(sent(&host), ["read", "bash", "enable_tools"]);
         assert!(!prompt.contains("LEAN GUIDE") && !prompt.contains("TIMER GUIDE"), "{prompt}");
@@ -200,7 +200,7 @@ mod tests {
         // The model asks for Lean: its tools are sent from then on, and the guide left out comes with the answer.
         let tool = host.tool("enable_tools").unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: std::path::Path::new("/tmp"), cancel: &cancel };
+        let ctx = ToolCtx { cwd: std::path::Path::new("/tmp"), root: std::path::Path::new("/tmp"), cancel: &cancel };
         let out = tool.run(&json!({"groups": ["lean"]}), &ctx);
         assert!(!out.is_error && out.content.contains("lean_run_code") && out.content.contains("LEAN GUIDE"), "{}", out.content);
         assert!(!out.content.contains("TIMER GUIDE"));

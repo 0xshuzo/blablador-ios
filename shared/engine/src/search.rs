@@ -291,7 +291,7 @@ mod tests {
         std::fs::write(dir.join("src/c.txt"), "fn not_rust\n").unwrap();
         std::fs::write(dir.join("target/x.rs"), "fn alpha() {}\n").unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
 
         let g = Glob.run(&json!({"pattern": "*.rs"}), &ctx).content;
         assert!(g.contains("src/a.rs") && g.contains("src/deep/b.rs") && !g.contains("target"), "{g}");

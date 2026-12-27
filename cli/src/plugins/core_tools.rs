@@ -17,12 +17,40 @@ pub fn clear_old_outputs() {
     blablador_engine::files::clear_old_outputs(crate::audit::alive);
 }
 
-/// Largest timeout a command accepts, in seconds (about 24 days; avoids overflowing a millisecond timer).
-const MAX_BACKGROUND_TIMEOUT: u64 = 2_147_483;
+/// The default limit for a foreground command, in seconds.
+const DEFAULT_TIMEOUT: u64 = 600;
+/// The largest delay a timer can take (about 24 days), so a huge explicit timeout cannot overflow.
+const MAX_TIMEOUT: u64 = 2_147_483;
+
+/// The timeout a bash call asks for: 600 s when omitted, and an explicit value is used as given (only capped
+/// at the timer's own limit).
+fn bash_timeout(args: &Value) -> u64 {
+    args["timeout"].as_u64().unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT)
+}
 
 /// Whether the background-job limit is reached.
 fn at_background_limit(running: usize) -> bool {
     running >= jobs::MAX_BACKGROUND
+}
+
+/// One POSIX shell argument, single-quoted with embedded quotes escaped.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// A plain-language reading of a non-zero exit code where the program has a well-known convention.
+fn interpret_exit_code(command: &str, code: i32, out: &str) -> Option<&'static str> {
+    if code != 1 {
+        return None;
+    }
+    let program = command.split_whitespace().next().unwrap_or("").rsplit('/').next().unwrap_or("");
+    match program {
+        // grep and test use exit 1 with no output; diff prints the differences when it exits 1.
+        "grep" | "egrep" | "fgrep" | "rg" | "ag" => out.trim().is_empty().then_some("no matches found"),
+        "diff" => Some("files differ"),
+        "test" | "[" => out.trim().is_empty().then_some("condition is false"),
+        _ => None,
+    }
 }
 
 pub struct Bash;
@@ -32,12 +60,12 @@ impl Tool for Bash {
         "bash"
     }
     fn description(&self) -> &str {
-        "Run a shell command in the working directory and get its output and exit code. Long output keeps its start and end (2000 lines or 50 KB in all), and the whole of it is saved to a file whose path the result gives. Default timeout 120 s, at most 600; for a background run the default timeout is unlimited — pass timeout explicitly for a hard kill. Not for interactive programs. To find files or text use glob and grep, to see a file use read, not find, grep, cat or sed."
+        "Run a shell command in the working directory and get its output and exit code. On Unix a successful `cd` persists for later calls. Keep the working directory inside the project. Long output keeps its start and end (2000 lines or 50 KB in all), and the whole of it is saved to a file whose path the result gives. Default timeout 600 s; a timeout you give is used as given; for a background run the default timeout is unlimited — pass timeout explicitly for a hard kill. Not for interactive programs. To find files or text use glob and grep, to see a file use read, not find, grep, cat or sed."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
             "command": {"type": "string"},
-            "timeout": {"type": "integer", "description": "Seconds, default 120"},
+            "timeout": {"type": "integer", "description": "Seconds: default 600 for a foreground command and unlimited for a background one; an explicit value is used as given (up to 2147483)"},
             "run_in_background": {"type": "boolean", "description": "Start it and carry on without waiting. It becomes a background job: it says here when it ends, bash_output reads it meanwhile by job id, bash_kill stops it, and /jobs shows it. The default timeout is unlimited; pass timeout explicitly for a hard kill."}
         }, "required": ["command"]})
     }
@@ -55,9 +83,9 @@ impl Tool for Bash {
     /// the background and get on with something else, with an id to come back by.
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
         let Some(command) = args["command"].as_str().filter(|c| !c.trim().is_empty()) else { return ToolOutput::err("Give a command.") };
-        let seconds = args["timeout"].as_u64().unwrap_or(120).clamp(1, 600);
+        let seconds = bash_timeout(args);
         let background = args["run_in_background"].as_bool().unwrap_or(false);
-        let explicit_timeout = args["timeout"].as_u64().map(|t| t.clamp(1, MAX_BACKGROUND_TIMEOUT));
+        let explicit_timeout = args["timeout"].as_u64().map(|t| t.clamp(1, MAX_TIMEOUT));
         // Every new shell counts, foreground or background: a foreground command can leave a lingering process
         // group behind just as a background one can.
         if at_background_limit(crate::jobs::table().running_background_shells()) {
@@ -67,9 +95,40 @@ impl Tool for Bash {
             ));
         }
         let name = util::clip(command.trim().lines().next().unwrap_or(command), 30).to_string();
-        let id = match crate::jobs::table().start_shell(command, Some(&name), ctx.cwd) {
+        let background = args["run_in_background"].as_bool().unwrap_or(false);
+        // A successful foreground command leaves the session in the directory it ended in: on Unix the command
+        // is wrapped so `pwd -P` is written only when it exits 0 (a failed `cd && false` moves nothing). The
+        // capture lives in a private 0700 directory created exclusively, and writing it never changes the
+        // command's exit status.
+        let mut cwd_dir: Option<std::path::PathBuf> = None;
+        let exec_command = if cfg!(unix) && !background {
+            let dir = std::env::temp_dir().join(format!("bla-bash-cwd-{}", util::random_hex(12)));
+            if std::fs::create_dir(&dir).is_err() {
+                return ToolOutput::err("Could not create a private folder for the shell directory capture.");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let tmp = dir.join("cwd");
+            cwd_dir = Some(dir);
+            format!(
+                "eval {}; __bla_status=$?; if [ $__bla_status -eq 0 ]; then pwd -P > {} 2>/dev/null || true; fi; exit $__bla_status",
+                shell_quote(command),
+                shell_quote(&tmp.display().to_string())
+            )
+        } else {
+            command.to_string()
+        };
+        let id = match crate::jobs::table().start_shell_with(&exec_command, command, Some(&name), ctx.cwd) {
             Ok(id) => id,
-            Err(e) => return ToolOutput::err(e),
+            Err(e) => {
+                if let Some(dir) = &cwd_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return ToolOutput::err(e);
+            }
         };
         // Watch this job's log cap independently of screen polling: a foreground command may block without any
         // draw, and a detached job may run without the TUI.
@@ -112,6 +171,15 @@ impl Tool for Bash {
             if crate::jobs::detach_asked() {
                 crate::jobs::release();
                 crate::jobs::note_detached();
+                // The wrapped command still writes its directory file when it ends; remove it then.
+                if let Some(dir) = cwd_dir.clone() {
+                    std::thread::spawn(move || {
+                        while crate::jobs::table().finished(id).is_none() {
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        let _ = std::fs::remove_dir_all(&dir);
+                    });
+                }
                 if let Some(me) = crate::registry::self_id() {
                     crate::jobs::table().notify(id, &me);
                 }
@@ -136,9 +204,26 @@ impl Tool for Bash {
             let _ = crate::jobs::table().kill(id);
         }
         let out = shorten(text.trim_end(), BASH_LINES, BASH_BYTES);
+        // Read back the directory a successful foreground command ended in; a failure moves nothing.
+        let new_cwd = cwd_dir.as_ref().and_then(|dir| {
+            let read = if outcome == Some(Some(0)) {
+                std::fs::read_to_string(dir.join("cwd")).ok().map(|t| std::path::PathBuf::from(t.trim())).filter(|p| p.is_dir())
+            } else {
+                None
+            };
+            let _ = std::fs::remove_dir_all(dir);
+            read
+        });
         match outcome {
-            Some(Some(0)) => ToolOutput::ok(if out.is_empty() { "(no output)".into() } else { out }),
-            Some(Some(code)) => ToolOutput::err(format!("{out}\n[exit code {code}]").trim_start().to_string()),
+            Some(Some(0)) => {
+                let mut output = ToolOutput::ok(if out.is_empty() { "(no output)".into() } else { out });
+                output.cwd = new_cwd;
+                output
+            }
+            Some(Some(code)) => {
+                let hint = interpret_exit_code(command, code, &out).map(|h| format!(" ({h})")).unwrap_or_default();
+                ToolOutput::err(format!("{out}\n[exit code {code}{hint}]").trim_start().to_string())
+            }
             Some(None) => ToolOutput::err(format!("{out}\n[stopped]").trim_start().to_string()),
             None if timed_out => {
                 let mut o = ToolOutput::err(format!("{out}\n[stopped after {seconds} s]").trim_start().to_string());
@@ -355,7 +440,7 @@ mod tests {
         }
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let cwd = std::env::temp_dir();
-        let ctx = ToolCtx { cwd: &cwd, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel };
         let list = JobStatus.run(&json!({}), &ctx);
         assert!(list.content.contains(&format!("job {id}")) && list.content.contains("print-twice"), "{}", list.content);
         let one = JobStatus.run(&json!({"id": id.to_string()}), &ctx);
@@ -446,7 +531,7 @@ mod tests {
         let dir = temp();
         std::fs::write(dir.join("f.txt"), &before).unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let tools = CoreTools::new().tools();
         tools[0].run(&json!({"path": "f.txt"}), &ctx);
         let out = tools[2].run(&json!({"path": "f.txt", "old_text": "line 5\n", "new_text": "line five\n"}), &ctx);
@@ -464,7 +549,7 @@ mod tests {
     fn an_edit_after_a_formatter_needs_no_reread() {
         let dir = temp();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let tools = CoreTools::new().tools();
         let (read, write, edit) = (&tools[0], &tools[1], &tools[2]);
         let f = dir.join("f.rs");
@@ -496,7 +581,7 @@ mod tests {
     fn read_before_write_and_edit() {
         let dir = temp();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let plugin = CoreTools::new();
         let tools = plugin.tools();
         let (read, write, edit) = (&tools[0], &tools[1], &tools[2]);
@@ -523,7 +608,7 @@ mod tests {
     fn a_background_job_with_an_explicit_timeout_is_stopped() {
         let cancel = AtomicBool::new(false);
         let dir = temp();
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let started = Bash.run(&json!({"command": "sleep 5", "run_in_background": true, "timeout": 1}), &ctx);
         assert!(!started.is_error, "{}", started.content);
         let id: usize = started.content.split("Started job ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok()).expect("job id in result");
@@ -544,7 +629,7 @@ mod tests {
         }
         let dir = temp();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let ok = Bash.run(&json!({"command": "echo hi; echo oops >&2"}), &ctx);
         assert_eq!(ok.content, "hi\noops");
         let failed = Bash.run(&json!({"command": "exit 3"}), &ctx);
@@ -566,5 +651,45 @@ mod tests {
         assert!(background.content.contains("started"), "{}", background.content);
         assert!(started.elapsed() < Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bash_timeout_defaults_to_600_and_honours_explicit_values() {
+        assert_eq!(bash_timeout(&json!({"command": "x"})), 600);
+        assert_eq!(bash_timeout(&json!({"command": "x", "timeout": 900})), 900);
+        assert_eq!(bash_timeout(&json!({"command": "x", "timeout": 0})), 1);
+        assert_eq!(bash_timeout(&json!({"command": "x", "timeout": u64::MAX})), MAX_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_successful_cd_moves_the_session_and_a_failed_command_moves_nothing() {
+        let dir = temp();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let moved = Bash.run(&json!({"command": "cd sub"}), &ctx);
+        assert!(!moved.is_error);
+        assert_eq!(moved.cwd.as_deref(), Some(dir.join("sub").as_path()), "cd is read back");
+        let failed = Bash.run(&json!({"command": "cd .. && false"}), &ctx);
+        assert!(failed.is_error);
+        assert_eq!(failed.cwd, None, "a failed command leaves the cwd alone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn common_exit_codes_are_interpreted() {
+        assert_eq!(interpret_exit_code("grep foo file", 1, ""), Some("no matches found"));
+        assert_eq!(interpret_exit_code("rg foo", 1, "some output"), None);
+        assert_eq!(interpret_exit_code("diff a b", 1, ""), Some("files differ"));
+        assert_eq!(interpret_exit_code("cargo test", 1, ""), None);
+        assert_eq!(interpret_exit_code("grep foo file", 2, ""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_exit_is_reported_as_128_plus_the_signal() {
+        let status = std::process::Command::new("sh").args(["-c", "kill -9 $$"]).status().unwrap();
+        assert_eq!(util::exit_code_of(&status), Some(137));
     }
 }

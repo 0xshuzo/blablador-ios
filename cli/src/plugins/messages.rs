@@ -282,7 +282,7 @@ impl Tool for Send {
         // An agent that has finished reads nothing, so it is started again to answer. Another conversation
         // is left to find its own mail when someone opens it.
         if target.kind != crate::registry::Kind::Session && target.kind != crate::registry::Kind::Member && target.parent.is_some() {
-            return match wake(&target, text, ctx.cwd) {
+            return match wake(&target, text, ctx.root) {
                 Ok(said) => ToolOutput::ok(said),
                 Err(why) => ToolOutput::err(format!("Could not start @{called} again: {why}")),
             };

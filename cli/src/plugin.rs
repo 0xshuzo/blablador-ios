@@ -14,7 +14,10 @@ pub use blablador_engine::tool::{Decision, Kind, Tool, ToolCtx, ToolOutput};
 #[allow(dead_code)]
 pub struct Session<'a> {
     pub id: &'a str,
+    /// The project root.
     pub cwd: &'a Path,
+    /// The shell's current directory (a successful bash `cd`), inside the project.
+    pub shell_cwd: &'a Path,
     pub interactive: bool,
     /// The endpoint's own token count for the first `measured_at` messages, when that measurement was
     /// taken on the model now in use. Lets a plugin anchor a count instead of estimating all of it.
@@ -127,7 +130,8 @@ pub const TOOL_GROUPS: &[(&str, &str, &[&str])] = &[
     ("teams", "start a team of agents on one shared board (after the user types /swarm)", &["team_start"]),
     ("artifacts", "keep long results as named files: write, read, list", &["artifact_write", "artifact_read", "artifact_list"]),
     ("chats", "search the user's earlier conversations", &["search_chats"]),
-    ("codemode", "sandboxed JavaScript execution in a temporary directory: run_code", &["run_code"]),
+    ("codemode", "restricted JavaScript execution in a temporary directory: run_code", &["run_code"]),
+    ("verify", "independent post-change review with mechanical validation: AuditSpec", &["AuditSpec"]),
 ];
 
 /// The plugins whose part of the system prompt is only about a group's tools, so it is left out until one is on.
