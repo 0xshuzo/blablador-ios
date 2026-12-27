@@ -542,10 +542,11 @@ fn main() {
     agent.effort = args.effort.clone().or(settings.effort.clone());
     agent.max_steps = settings.max_steps.max(1);
     agent.goal_max_steps = settings.goal_max_steps.max(1);
-    // A helper started by the `agent` tool gets its own turn limit through this variable.
+    // A helper started by the `agent` tool gets its own turn limit through this variable; it caps, never raises,
+    // the configured budgets.
     if let Some(n) = std::env::var("BLA_MAX_STEPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0) {
-        agent.max_steps = n;
-        agent.goal_max_steps = n;
+        agent.max_steps = agent.max_steps.min(n);
+        agent.goal_max_steps = agent.goal_max_steps.min(n);
     }
     agent.interactive = chat;
     agent.yes = args.yes;

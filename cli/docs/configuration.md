@@ -257,7 +257,9 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
   minutes). At 60% of the limit the helper is sent a mailbox message asking it to finish the step in flight and
   write its report, so a hard stop does not discard what it found. `BLA_SUBAGENT_MAX_TURNS` caps the helper's
   model-request budget (default 200). A report longer than 1500 characters is written in full to
-  `BLA_HOME/agents/<id>/output.txt`; the parent gets a 512-character preview and the path.
+  `BLA_HOME/agents/<id>/output.txt`; the parent gets a 512-character preview and the path. The limit caps the
+  configured `maxSteps`/`goalMaxSteps` rather than raising them, and `BLA_MAX_STEPS` (the variable it passes to a
+  helper) is stripped from processes a helper starts.
 - A degenerate model reply (no visible answer, a tool call written as text, an announced action that never ran,
   repeated lines or corrupted characters) is not kept in the conversation: the reply is sanitised or rebuilt, or
   asked for again with a short hint within a small per-reply budget. An identical tool call whose output has not

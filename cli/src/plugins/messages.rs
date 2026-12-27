@@ -168,6 +168,32 @@ pub fn listing(retired: bool) -> String {
     out.join("\n")
 }
 
+/// The first of `to`, `task_id` or `agent` that holds a usable non-empty value (string or number).
+fn recipient(args: &Value) -> Option<String> {
+    ["to", "task_id", "taskId", "agent"].iter().find_map(|key| match args.get(*key) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+fn message_text(args: &Value) -> Option<&str> {
+    ["text", "message"].iter().find_map(|key| args.get(*key).and_then(|v| v.as_str()))
+}
+
+/// A numeric task id from job_status is a background job id: resolve it to the agent that job runs.
+fn resolve_recipient(to: &str) -> String {
+    let trimmed = to.trim().trim_start_matches('#');
+    if let Ok(job_id) = trimmed.parse::<usize>() {
+        if let Some(job) = crate::jobs::table().all().into_iter().find(|j| j.id == job_id) {
+            if let Some(agent) = job.agent {
+                return agent;
+            }
+        }
+    }
+    to.to_string()
+}
+
 struct Send;
 
 impl Tool for Send {
@@ -189,16 +215,15 @@ impl Tool for Send {
         Kind::Write
     }
     fn subject(&self, args: &Value) -> Option<String> {
-        args["to"].as_str().map(String::from)
+        recipient(args).map(String::from)
     }
     fn summary(&self, args: &Value) -> String {
-        format!("→ {}", args["to"].as_str().unwrap_or_default())
+        format!("→ {}", recipient(args).unwrap_or_default())
     }
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
-        let to_arg = args.get("to").or_else(|| args.get("task_id")).or_else(|| args.get("agent"));
-        let text_arg = args.get("text").or_else(|| args.get("message"));
-        let Some(to) = to_arg.and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) else { return ToolOutput::err("Say who it is for.") };
-        let Some(text) = text_arg.and_then(|v| v.as_str()) else { return ToolOutput::err("Write the message.") };
+        let Some(to) = recipient(args) else { return ToolOutput::err("Say who it is for.") };
+        let to = resolve_recipient(&to);
+        let Some(text) = message_text(args) else { return ToolOutput::err("Write the message.") };
         let me = crate::registry::self_id().unwrap_or_else(|| "someone".into());
         let my_name = crate::registry::find(&me).map(|a| a.name).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "a bla session".into());
 
@@ -225,7 +250,7 @@ impl Tool for Send {
             return ToolOutput::ok(format!("Sent to {} agent(s): {}.{trouble}", sent.len(), sent.join(", ")));
         }
 
-        let Some(target) = crate::registry::find(to) else {
+        let Some(target) = crate::registry::find(&to) else {
             return ToolOutput::err(format!("Nothing here is called {to}. list_agents shows what there is."));
         };
         if let Err(why) = crate::registry::may_message(&me, &target, &crate::registry::all()) {
@@ -359,7 +384,7 @@ fn wake(agent: &crate::registry::Agent, said: &str, cwd: &std::path::Path) -> Re
             // Its own conversation, carried on rather than started again from nothing.
             resume: Some(&session),
             system: None,
-            env: Vec::new(),
+            env: crate::plugins::swarm::subagent_env(),
             timeout: std::time::Duration::from_secs(900),
             log: crate::registry::log_of(&id),
             quiet: false,
@@ -380,8 +405,9 @@ fn wake(agent: &crate::registry::Agent, said: &str, cwd: &std::path::Path) -> Re
         say(answer.trim());
         handle.lock().unwrap().state(crate::registry::State::Waiting);
         if let Some(parent) = &owner {
-            let note = format!("@{called} {how}:\n\n{}", answer.trim());
-            let _ = crate::registry::deliver(parent, &id, &called, note.trim(), outside);
+            let header = format!("@{called} {how}:");
+            let full = format!("{header}\n\n{}", answer.trim());
+            crate::plugins::swarm::deliver_report(parent, &id, &called, &header, &full, answer.trim(), outside);
         }
         how
     });

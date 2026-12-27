@@ -357,7 +357,7 @@ pub const REPORT_FILE_OVER: usize = 1_500;
 pub const REPORT_PREVIEW_CHARS: usize = 512;
 
 /// The helper turn limit from `BLA_SUBAGENT_MAX_TURNS`, default 200; invalid or zero falls back to the default.
-fn subagent_max_turns(value: Option<&str>) -> usize {
+pub fn subagent_max_turns(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS)
 }
 
@@ -373,6 +373,30 @@ pub fn report_preview(answer: &str) -> String {
         preview.push('…');
     }
     preview
+}
+
+/// The environment a helper runs with: its own turn budget from BLA_SUBAGENT_MAX_TURNS.
+pub fn subagent_env() -> Vec<(String, String)> {
+    vec![("BLA_MAX_STEPS".to_string(), subagent_max_turns(std::env::var("BLA_SUBAGENT_MAX_TURNS").ok().as_deref()).to_string())]
+}
+
+/// Delivers a helper's report to its parent: a long answer goes to the helper's output file and only a preview
+/// and the path reach the parent's context.
+pub fn deliver_report(parent: &str, agent_id: &str, told: &str, header: &str, full: &str, answer_for_preview: &str, outside: bool) {
+    let note = if report_file_needed(answer_for_preview) {
+        let path = crate::registry::output_of(agent_id);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(&path, full.as_bytes()).is_ok() {
+            format!("{header}\n\n{}\n\n[full report: {}]", report_preview(answer_for_preview), path.display())
+        } else {
+            full.to_string()
+        }
+    } else {
+        full.to_string()
+    };
+    let _ = crate::registry::deliver(parent, agent_id, told, note.trim(), outside);
 }
 /// The share of that time after which the helper is asked to wrap up, so a hard stop does not throw away
 /// everything it learned. 0.6 leaves it time to finish the step in flight and write a report.
@@ -553,10 +577,7 @@ impl Tool for AgentTool {
                 // One job, one answer: a subagent keeps no conversation to come back to.
                 resume: None,
                 system: None,
-                env: vec![(
-                    "BLA_MAX_STEPS".to_string(),
-                    subagent_max_turns(std::env::var("BLA_SUBAGENT_MAX_TURNS").ok().as_deref()).to_string(),
-                )],
+                env: subagent_env(),
                 timeout,
                 log: crate::registry::log_of(&agent_id),
                 quiet: false,
@@ -608,22 +629,7 @@ impl Tool for AgentTool {
                         format!("Agent @{told} finished {}:\n\n{answer}", outcome.tally()),
                     ),
                 };
-                // A long report goes to the helper's own folder; the parent gets a preview and the path, so one
-                // large answer cannot flood its context.
-                let note = if report_file_needed(answer) {
-                    let path = crate::registry::output_of(&agent_id);
-                    if let Some(dir) = path.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    if std::fs::write(&path, full.as_bytes()).is_ok() {
-                        format!("{header}\n\n{}\n\n[full report: {}]", report_preview(answer), path.display())
-                    } else {
-                        full
-                    }
-                } else {
-                    full
-                };
-                let _ = crate::registry::deliver(parent, &agent_id, &told, note.trim(), outcome.outside);
+                deliver_report(parent, &agent_id, &told, &header, &full, answer, outcome.outside);
             }
             let _ = done.send((outcome, session, stopped));
             finished.store(true, Ordering::Relaxed);

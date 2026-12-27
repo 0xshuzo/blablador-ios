@@ -160,8 +160,7 @@ impl Tool for JobStatus {
         Kind::Read
     }
     fn run(&self, args: &Value, _: &ToolCtx) -> ToolOutput {
-        let id_arg = args.get("id").or_else(|| args.get("task_id")).or_else(|| args.get("taskId"));
-        let wanted = id_arg.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from).or_else(|| id_arg.and_then(|v| v.as_u64()).map(|n| n.to_string()));
+        let wanted = id_string(args);
         match wanted {
             None => ToolOutput::ok(job_list()),
             Some(id) => match job_progress(&id) {
@@ -179,7 +178,8 @@ fn job_list() -> String {
     let jobs = jobs::table().all();
     for j in &jobs {
         let state = if j.running { "running" } else { "finished" };
-        lines.push(format!("job {}  {}  {state}  {}s  {}  ({})", j.id, j.sort.label(), j.seconds, util::clip(&j.name, 60), util::clip(&j.status, 80)));
+        let agent = j.agent.as_deref().map(|a| format!("  agent {a}")).unwrap_or_default();
+        lines.push(format!("job {}  {}  {state}  {}s  {}  ({}){agent}", j.id, j.sort.label(), j.seconds, util::clip(&j.name, 60), util::clip(&j.status, 80)));
     }
     // Agents that are not a job of this process: a team's members, and agents idle between messages.
     for a in crate::registry::mine() {
@@ -200,7 +200,8 @@ fn job_list() -> String {
 fn job_progress(id: &str) -> Result<String, String> {
     if let Some(n) = id.trim_start_matches('#').parse::<usize>().ok() {
         let j = jobs::table().all().into_iter().find(|j| j.id == n).ok_or(format!("There is no job {n}; job_status with no id lists them."))?;
-        let head = format!("job {}  {}  {}  {}s  {}", j.id, j.sort.label(), if j.running { "running" } else { "finished" }, j.seconds, j.name);
+        let agent_line = j.agent.as_deref().map(|a| format!("agent @{} ({a})\n", crate::registry::find(a).map(|x| if x.name.is_empty() { x.kind.label().to_string() } else { x.name }).unwrap_or_else(|| "agent".into()))).unwrap_or_default();
+        let head = format!("job {}  {}  {}  {}s  {}\n{agent_line}", j.id, j.sort.label(), if j.running { "running" } else { "finished" }, j.seconds, j.name);
         let body = match j.sort {
             jobs::Sort::Agent => j.agent.as_deref().map(|a| crate::registry::steps_of(a, 30)).unwrap_or_default(),
             jobs::Sort::Audit => crate::audit::progress_of_mine().or_else(|| jobs::table().peek(n, 30)).unwrap_or_default(),
@@ -217,10 +218,18 @@ fn job_progress(id: &str) -> Result<String, String> {
     Ok(format!("agent {}  @{}  {}  {}\n{}", a.id, a.name, a.kind.label(), a.state.label(), crate::registry::steps_of(&a.id, 30)))
 }
 
+/// The first of `id`, `task_id` or `taskId` with a usable value, as a string.
+fn id_string(args: &Value) -> Option<String> {
+    ["id", "task_id", "taskId"].iter().find_map(|key| match args.get(*key) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
 /// A background job's id, however the model spelled it.
 fn id_arg(args: &Value) -> Option<usize> {
-    let id_arg = args.get("id").or_else(|| args.get("task_id")).or_else(|| args.get("taskId"));
-    id_arg.and_then(|v| v.as_u64()).map(|i| i as usize).or_else(|| id_arg.and_then(|v| v.as_str()).and_then(|s| s.trim().parse().ok()))
+    id_string(args).and_then(|s| s.trim_start_matches('#').parse().ok())
 }
 
 /// Reads a background job. Here beside `bash` rather than in its own plugin: starting a command and seeing
