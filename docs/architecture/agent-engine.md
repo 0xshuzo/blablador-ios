@@ -151,8 +151,9 @@ The [serving process](../../cli/src/telegram.rs) handles messages and approvals 
 ### Mac storage commands
 
 The `bla` built into the native Mac app starts that app through `Blablador --memory` or `Blablador --chats`. The
-app answers only a caller signed by its own developer team, so a `bla` from `install.sh` or cargo keeps its memory
-in the desktop store (`de.fz-juelich.bla` when the app is installed).
+app answers only a caller signed by its own developer team and only when the user has allowed command-line access
+to chats and memory in Settings, so a `bla` from `install.sh` or cargo keeps its memory in the desktop store
+(`de.fz-juelich.bla` when the app is installed).
 See [history exchange](storage.md#interactive-cli-history-on-mac) and [memory ownership](storage.md#memory-and-search).
 
 ### Compatibility checks
