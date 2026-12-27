@@ -1,9 +1,10 @@
-//! Opt-in sandboxed JavaScript execution: the `run_code` tool in the `codemode` tool group.
+//! Opt-in restricted JavaScript execution: the `run_code` tool in the `codemode` tool group.
 //!
 //! The snippet runs in a fresh temporary directory with Node's permission model: filesystem reads and writes are
-//! limited to that directory, child processes and workers are refused, and the common network globals are removed
-//! by a prelude. It runs with a timeout (default 10 s, max 60 s), its output is capped, and the directory is
-//! removed afterwards. Node is required; without it the tool says so.
+//! limited to that directory and child processes and workers are refused. Network access is NOT blocked by Node's
+//! permission model; the prelude only removes the common globals (fetch/WebSocket) as a best-effort speed bump.
+//! It runs with a timeout (default 10 s, max 60 s), its output is capped while reading, and the directory is removed
+//! afterwards. Node is required; without it the tool says so.
 
 use crate::plugin::{Kind, Plugin, Tool, ToolCtx, ToolOutput};
 use serde_json::{json, Value};
@@ -54,10 +55,10 @@ impl Tool for RunCode {
         "run_code"
     }
     fn description(&self) -> &str {
-        "Run a short JavaScript (ES module) snippet in a sandboxed temporary directory and return what it printed. \
-         Node's permission model allows filesystem access only inside that directory and refuses child processes; \
-         fetch/WebSocket globals are removed. Default timeout 10 s (max 60). Use it for calculations, data transforms \
-         or checking a snippet; not for installing packages or touching the project."
+        "Run a short JavaScript (ES module) snippet in a fresh temporary directory and return what it printed. Node's \
+         permission model limits filesystem access to that directory and refuses child processes; network access is NOT \
+         blocked (only the common fetch/WebSocket globals are removed as a best effort). Default timeout 10 s (max 60). \
+         Use it for calculations, data transforms or checking a snippet; not for installing packages or touching the project."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -71,7 +72,7 @@ impl Tool for RunCode {
     fn subject(&self, args: &Value) -> Option<String> {
         args["code"].as_str().map(|c| crate::util::clip(c.lines().next().unwrap_or(c), 80).to_string())
     }
-    fn run(&self, args: &Value, _ctx: &ToolCtx) -> ToolOutput {
+    fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
         let Some(code) = args["code"].as_str().filter(|c| !c.trim().is_empty()) else { return ToolOutput::err("Give the code to run.") };
         let raw = std::env::temp_dir().join(format!("bla-codemode-{}", crate::util::random_hex(10)));
         if let Err(e) = std::fs::create_dir_all(&raw) {
@@ -85,32 +86,79 @@ impl Tool for RunCode {
         }
         let mut cmd = std::process::Command::new("node");
         cmd.args(node_args(&dir, &script)).current_dir(&dir);
-        let cancel = AtomicBool::new(false);
         let seconds = timeout_seconds(args);
-        let outcome = crate::util::run(cmd, b"", Duration::from_secs(seconds), &cancel);
+        let outcome = run_capped(cmd, Duration::from_secs(seconds), ctx.cancel, MAX_OUTPUT);
         let _ = std::fs::remove_dir_all(&raw);
-        let done = match outcome {
+        let (code, timed_out, text) = match outcome {
             Ok(done) => done,
             Err(e) => return ToolOutput::err(format!("Could not run node: {e}. Is Node.js installed and on PATH?")),
         };
-        let mut text = String::from_utf8_lossy(&done.stdout).to_string();
-        let err = String::from_utf8_lossy(&done.stderr);
-        if !err.trim().is_empty() {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(&err);
-        }
-        let text = cap_output(text.trim_end());
-        if done.timed_out {
+        let text = if text.trim_end().chars().count() > MAX_OUTPUT { format!("{}\n[output cut at {MAX_OUTPUT} characters]", text.trim_end().chars().take(MAX_OUTPUT).collect::<String>()) } else { text.trim_end().to_string() };
+        if timed_out {
             return ToolOutput::err(format!("{text}\n[stopped after {seconds} s]").trim_start().to_string());
         }
-        match done.code {
+        match code {
             Some(0) => ToolOutput::ok(if text.is_empty() { "(no output)".into() } else { text }),
             Some(code) => ToolOutput::err(format!("{text}\n[exit code {code}]").trim_start().to_string()),
             None => ToolOutput::err(format!("{text}\n[stopped]").trim_start().to_string()),
         }
     }
+}
+
+/// Runs a child with piped output while keeping at most `cap` bytes in memory (the rest is drained and dropped),
+/// stopping it on timeout or cancellation. Returns (exit code, timed out, combined output).
+fn run_capped(mut cmd: std::process::Command, timeout: Duration, cancel: &AtomicBool, cap: usize) -> Result<(Option<i32>, bool, String), String> {
+    use std::io::Read;
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).stdin(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let read_capped = |stream: Option<Box<dyn Read + Send>>| -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(mut stream) = stream {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if kept.len() < cap {
+                        let take = (cap - kept.len()).min(n);
+                        kept.extend_from_slice(&buf[..take]);
+                    }
+                    // Drain the rest so the child never blocks on a full pipe.
+                }
+            }
+            kept
+        })
+    };
+    let out = read_capped(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let err = read_capped(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let started = std::time::Instant::now();
+    let mut timed_out = false;
+    let code = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break status.code();
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = child.kill();
+            break None;
+        }
+        if started.elapsed() >= timeout {
+            timed_out = true;
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let _ = child.wait();
+    let mut text = String::from_utf8_lossy(&out.join().unwrap_or_default()).to_string();
+    let err_text = String::from_utf8_lossy(&err.join().unwrap_or_default()).to_string();
+    if !err_text.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&err_text);
+    }
+    Ok((code, timed_out, text))
 }
 
 use std::sync::atomic::AtomicBool;
@@ -122,7 +170,7 @@ impl Plugin for Codemode {
         "codemode"
     }
     fn description(&self) -> &str {
-        "run_code: sandboxed JavaScript execution in a temporary directory (codemode tool group)"
+        "run_code: restricted JavaScript execution in a temporary directory (codemode tool group; filesystem and child processes limited, network not blocked)"
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![Arc::new(RunCode)]

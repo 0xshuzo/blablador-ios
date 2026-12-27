@@ -9,6 +9,7 @@ use crate::util;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Whether the SQLite backend is selected.
@@ -20,9 +21,12 @@ pub fn db_path() -> PathBuf {
     util::bla_home().join("sessions.sqlite3")
 }
 
-/// Whether the `sqlite3` program is usable.
+/// Whether the `sqlite3` program is usable (probed once per process).
 pub fn available() -> bool {
-    Command::new("sqlite3").arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("sqlite3").arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+    })
 }
 
 /// One session as stored in SQLite.
@@ -107,11 +111,60 @@ pub fn save(session: &crate::session::Session, db: &Path) -> Result<(), String> 
     let record = Record {
         id: session.id.clone(),
         cwd: session.cwd.display().to_string(),
-        model: String::new(),
+        model: session.model().to_string(),
         title: session.title(),
         messages: session.messages.clone(),
     };
     save_record(db, &record)
+}
+
+/// Adds one message to an existing session row without rewriting the whole conversation.
+pub fn append_message(db: &Path, record: &Record, seq: usize, message: &Message) -> Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let data = serde_json::to_string(message).map_err(|e| e.to_string())?;
+    let mut statement = String::from("BEGIN;\n");
+    statement.push_str(SCHEMA);
+    statement.push_str(&format!(
+        "INSERT OR REPLACE INTO sessions (id, cwd, model, title, updated) VALUES ({}, {}, {}, {}, {now});\n",
+        quote(&record.id),
+        quote(&record.cwd),
+        quote(&record.model),
+        quote(&record.title)
+    ));
+    statement.push_str(&format!(
+        "INSERT OR REPLACE INTO messages (session_id, seq, role, data) VALUES ({}, {seq}, {}, {});\n",
+        quote(&record.id),
+        quote(&message.role),
+        quote(&data)
+    ));
+    statement.push_str("COMMIT;\n");
+    sql(db, &statement).map(|_| ())
+}
+
+/// Removes a session and its messages from the SQLite index.
+pub fn delete(db: &Path, id: &str) -> Result<(), String> {
+    let statement = format!(
+        "BEGIN;\nDELETE FROM messages WHERE session_id = {};\nDELETE FROM sessions WHERE id = {};\nCOMMIT;\n",
+        quote(id),
+        quote(id)
+    );
+    sql(db, &statement).map(|_| ())
+}
+
+/// Session summaries stored only in SQLite (id, cwd, title, updated epoch seconds).
+pub fn list_summaries(db: &Path) -> Vec<(String, String, String, u64)> {
+    let Ok(out) = sql(db, "SELECT id, cwd, title, updated FROM sessions ORDER BY updated DESC;") else { return Vec::new() };
+    let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(out.trim()) else { return Vec::new() };
+    rows.iter()
+        .filter_map(|r| {
+            Some((
+                r["id"].as_str()?.to_string(),
+                r["cwd"].as_str().unwrap_or("").to_string(),
+                r["title"].as_str().unwrap_or("").to_string(),
+                r["updated"].as_u64().unwrap_or(0),
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]

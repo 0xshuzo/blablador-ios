@@ -8,15 +8,29 @@ pub fn render(tex: &str) -> String {
     render_into(text.trim())
 }
 
+const MAX_DEPTH: usize = 32;
+
 fn render_into(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let (out, _) = parse(&chars, 0, false);
+    let (out, _) = parse(&chars, 0, false, 0);
+    out
+}
+
+fn render_nested(text: &str, depth: usize) -> String {
+    if depth > MAX_DEPTH {
+        return "[…]".into();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (out, _) = parse(&chars, 0, false, depth);
     out
 }
 
 /// Parses until the end or until the closing brace when `until_brace` is set. Returns the text and the index after
 /// the closing brace.
-fn parse(chars: &[char], mut i: usize, until_brace: bool) -> (String, usize) {
+fn parse(chars: &[char], mut i: usize, until_brace: bool, depth: usize) -> (String, usize) {
+    if depth > MAX_DEPTH {
+        return ("[…]".into(), chars.len());
+    }
     let mut out = String::new();
     while i < chars.len() {
         let c = chars[i];
@@ -25,18 +39,18 @@ fn parse(chars: &[char], mut i: usize, until_brace: bool) -> (String, usize) {
         }
         match c {
             '\\' => {
-                let (piece, next) = command(chars, i);
+                let (piece, next) = command(chars, i, depth);
                 out.push_str(&piece);
                 i = next;
             }
             '^' | '_' => {
-                let (group, next) = argument(chars, i + 1);
-                let rendered = render_into(&group);
+                let (group, next) = argument(chars, i + 1, depth);
+                let rendered = render_nested(&group, depth + 1);
                 out.push_str(&script(c, &rendered));
                 i = next;
             }
             '{' => {
-                let (inner, next) = parse(chars, i + 1, true);
+                let (inner, next) = parse(chars, i + 1, true, depth + 1);
                 out.push_str(&inner);
                 i = next;
             }
@@ -54,7 +68,7 @@ fn parse(chars: &[char], mut i: usize, until_brace: bool) -> (String, usize) {
 }
 
 /// A command name or symbol at `\`; returns its rendering and the index after it.
-fn command(chars: &[char], i: usize) -> (String, usize) {
+fn command(chars: &[char], i: usize, depth: usize) -> (String, usize) {
     if i + 1 >= chars.len() {
         return ("\\".into(), i + 1);
     }
@@ -77,10 +91,10 @@ fn command(chars: &[char], i: usize) -> (String, usize) {
     let name: String = chars[i + 1..j].iter().collect();
     match name.as_str() {
         "frac" | "dfrac" | "tfrac" => {
-            let (num, k) = argument(chars, j);
-            let (den, k) = argument(chars, k);
-            let n = render_into(&num);
-            let d = render_into(&den);
+            let (num, k) = argument(chars, j, depth);
+            let (den, k) = argument(chars, k, depth);
+            let n = render_nested(&num, depth + 1);
+            let d = render_nested(&den, depth + 1);
             (format!("{}/{}", group(&n), group(&d)), k)
         }
         "sqrt" => {
@@ -91,17 +105,17 @@ fn command(chars: &[char], i: usize) -> (String, usize) {
                 while end < chars.len() && chars[end] != ']' {
                     end += 1;
                 }
-                index = render_into(&chars[k + 1..end].iter().collect::<String>());
+                index = render_nested(&chars[k + 1..end].iter().collect::<String>(), depth + 1);
                 k = if end < chars.len() { end + 1 } else { end };
             }
-            let (body, k) = argument(chars, k);
-            let rendered = render_into(&body);
+            let (body, k) = argument(chars, k, depth);
+            let rendered = render_nested(&body, depth + 1);
             let root = if index.is_empty() { "√".to_string() } else { format!("{}√", script('^', &index)) };
             (format!("{root}({rendered})"), k)
         }
         "text" | "textrm" | "mathrm" | "mathbf" | "mathit" | "operatorname" | "mathcal" | "mathbb" | "boldsymbol" => {
-            let (body, k) = argument(chars, j);
-            let rendered = if name == "text" || name == "textrm" { body.trim().to_string() } else { render_into(&body) };
+            let (body, k) = argument(chars, j, depth);
+            let rendered = if name == "text" || name == "textrm" { body.trim().to_string() } else { render_nested(&body, depth + 1) };
             (rendered, k)
         }
         "left" | "right" | "big" | "Big" | "bigg" | "Bigg" | "displaystyle" | "textstyle" | "limits" | "nolimits" => (String::new(), j),
@@ -176,7 +190,7 @@ fn command(chars: &[char], i: usize) -> (String, usize) {
 }
 
 /// Reads one argument at `i`: a braced group or a single character. Returns its source and the index after it.
-fn argument(chars: &[char], i: usize) -> (String, usize) {
+fn argument(chars: &[char], i: usize, depth: usize) -> (String, usize) {
     let mut k = i;
     while k < chars.len() && chars[k].is_whitespace() {
         k += 1;
@@ -201,7 +215,7 @@ fn argument(chars: &[char], i: usize) -> (String, usize) {
     }
     // A single command or character.
     if chars[k] == '\\' {
-        let (piece, next) = command(chars, k);
+        let (piece, next) = command(chars, k, depth);
         return (piece, next);
     }
     (chars[k].to_string(), k + 1)
@@ -246,6 +260,13 @@ mod tests {
         assert_eq!(render("\\alpha \\le \\beta \\to \\infty"), "α ≤ β → ∞");
         assert_eq!(render("\\left( \\frac{\\pi}{2} \\right)"), "( π/2 )");
         assert_eq!(render("\\text{if } x \\ge 0"), "if x ≥ 0");
+    }
+
+    #[test]
+    fn deeply_nested_braces_are_bounded() {
+        let deep = format!("{}x{}", "{\\frac{1}{".repeat(200), "}{2}}".repeat(200));
+        let out = render(&deep);
+        assert!(out.contains("[…]"), "recursion is bounded: {}", &out[..out.len().min(80)]);
     }
 
     #[test]
