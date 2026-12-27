@@ -17,7 +17,7 @@ pub fn clear_old_outputs() {
     blablador_engine::files::clear_old_outputs(crate::audit::alive);
 }
 
-/// Largest timeout a background job accepts, in seconds (the timer maximum).
+/// Largest timeout a command accepts, in seconds (about 24 days; avoids overflowing a millisecond timer).
 const MAX_BACKGROUND_TIMEOUT: u64 = 2_147_483;
 
 /// Whether the background-job limit is reached.
@@ -58,9 +58,11 @@ impl Tool for Bash {
         let seconds = args["timeout"].as_u64().unwrap_or(120).clamp(1, 600);
         let background = args["run_in_background"].as_bool().unwrap_or(false);
         let explicit_timeout = args["timeout"].as_u64().map(|t| t.clamp(1, MAX_BACKGROUND_TIMEOUT));
-        if background && at_background_limit(crate::jobs::table().running_background_shells()) {
+        // Every new shell counts, foreground or background: a foreground command can leave a lingering process
+        // group behind just as a background one can.
+        if at_background_limit(crate::jobs::table().running_background_shells()) {
             return ToolOutput::err(format!(
-                "At most {} background shell jobs may run at once; wait for one to end or stop one with bash_kill first.",
+                "At most {} shell jobs may run in the background at once; wait for one to end or stop one with bash_kill first.",
                 jobs::MAX_BACKGROUND
             ));
         }

@@ -54,10 +54,18 @@ fn group_alive(pid: u32) -> bool {
 
 /// Removes job logs in `dir` older than `max_age`.
 pub fn clear_logs_in(dir: &Path, max_age: Duration) -> usize {
+    clear_logs_keeping(dir, max_age, &std::collections::HashSet::new())
+}
+
+/// As [clear_logs_in], but never removes a log in `keep` (belonging to a live detached job).
+pub fn clear_logs_keeping(dir: &Path, max_age: Duration, keep: &std::collections::HashSet<PathBuf>) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut removed = 0;
     for entry in entries.flatten() {
         let path = entry.path();
+        if keep.contains(&path) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_file() {
             continue;
@@ -71,9 +79,25 @@ pub fn clear_logs_in(dir: &Path, max_age: Duration) -> usize {
     removed
 }
 
-/// Sweeps old job logs at startup (called from main).
+/// Logs of detached jobs recorded in `left-running.jsonl` whose process group is still alive.
+fn live_detached_logs() -> std::collections::HashSet<PathBuf> {
+    let mut keep = std::collections::HashSet::new();
+    let Ok(text) = std::fs::read_to_string(util::bla_home().join("left-running.jsonl")) else { return keep };
+    for line in text.lines() {
+        let Ok(one) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if let (Some(pid), Some(log)) = (one["pid"].as_u64(), one["log"].as_str()) {
+            if group_alive(pid as u32) {
+                keep.insert(PathBuf::from(log));
+            }
+        }
+    }
+    keep
+}
+
+/// Sweeps old job logs at startup (called from main), skipping logs of live detached jobs.
 pub fn clear_old_logs() {
-    let _ = clear_logs_in(&log_dir(), LOG_MAX_AGE);
+    let keep = live_detached_logs();
+    let _ = clear_logs_keeping(&log_dir(), LOG_MAX_AGE, &keep);
 }
 
 #[derive(Default)]
@@ -185,10 +209,37 @@ struct Job {
     dir: Option<PathBuf>,
     /// The child's process group id, for lingering-process detection.
     group: Option<u32>,
+    /// Why the job was stopped by the harness (log cap, kill), so status does not report a normal exit.
+    stop_reason: Option<String>,
+    /// Cap on this job's log size (bytes); defaults to MAX_LOG_BYTES.
+    max_log_bytes: u64,
 }
 
 impl Job {
+    /// Stops a shell job whose log has outgrown its cap (any running shell, not only a lingering one).
+    fn enforce_cap(&mut self) {
+        if self.sort != Sort::Shell || self.code.is_some() {
+            return;
+        }
+        let Some(log) = &self.log else { return };
+        let Ok(meta) = std::fs::metadata(log) else { return };
+        let limit = if self.max_log_bytes == 0 { MAX_LOG_BYTES } else { self.max_log_bytes };
+        if meta.len() <= limit {
+            return;
+        }
+        if let Body::Child(child) = &mut self.body {
+            let pid = child.id();
+            util::kill_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.code = Some(None);
+        self.group = None;
+        self.stop_reason = Some(format!("stopped after its output exceeded {limit} bytes"));
+    }
+
     fn status(&mut self) -> String {
+        self.enforce_cap();
         match &mut self.body {
             Body::Child(child) => {
                 if self.code.is_none() {
@@ -196,19 +247,17 @@ impl Job {
                         self.code = Some(s.code());
                     }
                 }
+                if let Some(reason) = &self.stop_reason {
+                    return reason.clone();
+                }
                 // A shell that exited while its process group still has members (a dev server left in the
                 // background, a watcher) is lingering, not done: its output is still being written.
                 let lingering = self.sort == Sort::Shell && self.code.is_some() && self.group.is_some_and(group_alive);
+                // Once the group is gone the probe is not needed again: clear it so status polls stop spawning kill.
+                if !lingering && self.code.is_some() {
+                    self.group = None;
+                }
                 if lingering {
-                    // Stop a runaway log at the cap.
-                    if let Some(log) = &self.log {
-                        if std::fs::metadata(log).map(|m| log_over_cap(m.len())).unwrap_or(false) {
-                            if let Some(pid) = self.group {
-                                util::kill_group(pid);
-                            }
-                            return "stopped after its output exceeded 256 MB".into();
-                        }
-                    }
                     return format!(
                         "lingering (process group still running) after {}",
                         self.code
@@ -273,6 +322,12 @@ impl Job {
                         let _ = child.wait();
                         self.code = Some(None);
                     }
+                    if lingering {
+                        // A killed lingering job is stopped, not a normal exit with its old code.
+                        self.code = Some(None);
+                        self.group = None;
+                        self.stop_reason = Some("stopped".into());
+                    }
                 }
             }
             // The thread is asked, not killed: an agent has a child of its own to stop and a registry entry to
@@ -307,6 +362,8 @@ pub struct Snapshot {
 #[derive(Default)]
 pub struct Jobs {
     list: Mutex<Vec<Job>>,
+    /// Cap on new shell jobs' logs; 0 means MAX_LOG_BYTES.
+    max_log_bytes: u64,
 }
 
 /// Anything, as a single line: a script, a brief, a command with a heredoc in it.
@@ -569,6 +626,8 @@ impl Jobs {
             detached: false,
             dir: None,
             group: body_group,
+            stop_reason: None,
+            max_log_bytes: if self.max_log_bytes == 0 { MAX_LOG_BYTES } else { self.max_log_bytes },
         });
         id
     }
@@ -696,6 +755,11 @@ impl Jobs {
     pub fn finished(&self, id: usize) -> Option<Option<i32>> {
         let mut list = self.list.lock().unwrap();
         let job = list.iter_mut().find(|j| j.id == id)?;
+        job.enforce_cap();
+        if let Some(reason) = &job.stop_reason {
+            let _ = reason;
+            return Some(None);
+        }
         match &mut job.body {
             Body::Child(child) => {
                 // Foreground waits care about the shell exiting, not about a background grandchild it left
@@ -1064,6 +1128,23 @@ mod tests {
         let snap = jobs.all().into_iter().find(|j| j.id == id).unwrap();
         assert!(!snap.running, "the group ended: {}", snap.status);
         assert_eq!(snap.status, "exited with code 0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_job_crossing_its_log_cap_is_stopped_with_a_reason() {
+        let jobs = Jobs { max_log_bytes: 1024, ..Default::default() };
+        let dir = std::env::temp_dir();
+        let id = jobs.start_shell("yes | head -c 20000", Some("cap-test"), &dir).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut snap = jobs.all().into_iter().find(|j| j.id == id).unwrap();
+        while snap.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            snap = jobs.all().into_iter().find(|j| j.id == id).unwrap();
+        }
+        assert!(!snap.running, "the job was stopped at the cap: {}", snap.status);
+        assert!(snap.status.contains("output exceeded"), "{}", snap.status);
+        assert_eq!(jobs.finished(id), Some(None), "a cap stop is not reported as a normal exit");
     }
 
     #[test]
