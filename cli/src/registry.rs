@@ -191,6 +191,11 @@ pub fn log_of(id: &str) -> PathBuf {
     agent_dir(id).join("events.jsonl")
 }
 
+/// Where a long agent report is written in full, with only a preview delivered to the parent's context.
+pub fn output_of(id: &str) -> PathBuf {
+    agent_dir(id).join("output.txt")
+}
+
 /// An agent's last `most` steps as text, for another agent to read (job_status): what it was asked, what it said — a
 /// reply's streamed pieces joined into one — the tools it called, and errors.
 pub fn steps_of(id: &str, most: usize) -> String {

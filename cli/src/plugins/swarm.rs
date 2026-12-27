@@ -349,6 +349,56 @@ fn to_schema() -> Value {
 
 /// How long a helper started by the `agent` tool may run.
 const TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// Default model-request limit for a helper started by the `agent` tool.
+pub const DEFAULT_SUBAGENT_MAX_TURNS: usize = 200;
+/// A helper report longer than this is written to a file and only a preview is delivered.
+pub const REPORT_FILE_OVER: usize = 1_500;
+/// How much of a long report the parent's context gets.
+pub const REPORT_PREVIEW_CHARS: usize = 512;
+
+/// The helper turn limit from `BLA_SUBAGENT_MAX_TURNS`, default 200; invalid or zero falls back to the default.
+pub fn subagent_max_turns(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS)
+}
+
+/// Whether an answer is long enough to live in its own file rather than in the parent's context.
+pub fn report_file_needed(answer: &str) -> bool {
+    answer.chars().count() > REPORT_FILE_OVER
+}
+
+/// The preview delivered for a long report.
+pub fn report_preview(answer: &str) -> String {
+    let mut preview: String = answer.chars().take(REPORT_PREVIEW_CHARS).collect();
+    if answer.chars().count() > REPORT_PREVIEW_CHARS {
+        preview.push('…');
+    }
+    preview
+}
+
+/// The environment a helper runs with: its own turn budget from BLA_SUBAGENT_MAX_TURNS.
+pub fn subagent_env() -> Vec<(String, String)> {
+    vec![("BLA_MAX_STEPS".to_string(), subagent_max_turns(std::env::var("BLA_SUBAGENT_MAX_TURNS").ok().as_deref()).to_string())]
+}
+
+/// Delivers a helper's report to its parent: a long answer goes to the helper's output file and only a preview
+/// and the path reach the parent's context.
+pub fn deliver_report(parent: &str, agent_id: &str, told: &str, header: &str, full: &str, answer_for_preview: &str, outside: bool) {
+    let note = if report_file_needed(answer_for_preview) {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let path = crate::registry::output_of(agent_id).with_file_name(format!("output-{stamp}-{}.txt", crate::util::random_hex(4)));
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(&path, full.as_bytes()).is_ok() {
+            format!("{header}\n\n{}\n\n[full report: {}]", report_preview(answer_for_preview), path.display())
+        } else {
+            full.to_string()
+        }
+    } else {
+        full.to_string()
+    };
+    let _ = crate::registry::deliver(parent, agent_id, told, note.trim(), outside);
+}
 /// The share of that time after which the helper is asked to wrap up, so a hard stop does not throw away
 /// everything it learned. 0.6 leaves it time to finish the step in flight and write a report.
 const SOFT_TIMEOUT_RATIO: f64 = 0.6;
@@ -528,7 +578,7 @@ impl Tool for AgentTool {
                 // One job, one answer: a subagent keeps no conversation to come back to.
                 resume: None,
                 system: None,
-                env: Vec::new(),
+                env: subagent_env(),
                 timeout,
                 log: crate::registry::log_of(&agent_id),
                 quiet: false,
@@ -568,12 +618,19 @@ impl Tool for AgentTool {
             // result that gets forgotten. It goes to the mailbox of whoever started it: durable, survives a
             // restart, and arrives in the conversation as an envelope like any other message.
             if let Some(parent) = &for_whom {
-                let note = match (&stopped, outcome.answer.trim().is_empty()) {
-                    (Some(why), _) => format!("Agent @{told} was {why}. {}", outcome.answer.trim()),
-                    (None, true) => format!("Agent @{told} finished without an answer. {}", outcome.errors.last().cloned().unwrap_or_default()),
-                    (None, false) => format!("Agent @{told} finished {}:\n\n{}", outcome.tally(), outcome.answer.trim()),
+                let answer = outcome.answer.trim();
+                let (header, full) = match (&stopped, answer.is_empty()) {
+                    (Some(why), _) => (format!("Agent @{told} was {why}."), format!("Agent @{told} was {why}. {answer}")),
+                    (None, true) => (
+                        format!("Agent @{told} finished without an answer."),
+                        format!("Agent @{told} finished without an answer. {}", outcome.errors.last().cloned().unwrap_or_default()),
+                    ),
+                    (None, false) => (
+                        format!("Agent @{told} finished {}.", outcome.tally()),
+                        format!("Agent @{told} finished {}:\n\n{answer}", outcome.tally()),
+                    ),
                 };
-                let _ = crate::registry::deliver(parent, &agent_id, &told, note.trim(), outcome.outside);
+                deliver_report(parent, &agent_id, &told, &header, &full, answer, outcome.outside);
             }
             let _ = done.send((outcome, session, stopped));
             finished.store(true, Ordering::Relaxed);
@@ -1382,5 +1439,25 @@ mod tests {
         assert_eq!(type_for(&json!({}), cwd, false, None).unwrap().name, "explore");
         assert_eq!(type_for(&json!({"kind": "general"}), cwd, false, Some(Mode::Plan)).unwrap().mode, "plan");
         assert!(type_for(&json!({"kind": "nonesuch"}), cwd, false, None).unwrap_err().contains("/agents"));
+    }
+}
+
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn long_reports_get_a_preview_and_a_file() {
+        let short = "done";
+        assert!(!report_file_needed(short));
+        let long = "x".repeat(REPORT_FILE_OVER + 10);
+        assert!(report_file_needed(&long));
+        let preview = report_preview(&long);
+        assert_eq!(preview.chars().count(), REPORT_PREVIEW_CHARS + 1, "512 chars plus the ellipsis");
+        assert!(preview.ends_with('…'));
+        assert_eq!(subagent_max_turns(Some("50")), 50);
+        assert_eq!(subagent_max_turns(Some("0")), DEFAULT_SUBAGENT_MAX_TURNS);
+        assert_eq!(subagent_max_turns(None), DEFAULT_SUBAGENT_MAX_TURNS);
     }
 }

@@ -39,6 +39,9 @@ fn alias(bare: &str) -> &'static str {
         "todowrite" | "todo_write" | "todo" => "update_plan",
         "websearch" => "web_search",
         "webfetch" | "fetch" => "read_page",
+        "subagentlist" | "subagent_list" => "job_status",
+        "taskstop" | "task_stop" => "bash_kill",
+        "messageagent" | "message_agent" => "send_message",
         _ => "",
     }
 }
