@@ -35,17 +35,17 @@ pub trait Runner: Send + Sync {
     fn run(&self, command: &str, timeout: Duration) -> Result<Ran, String>;
 }
 
-struct ShellRunner {
+struct ShellRunner<'a> {
     cwd: PathBuf,
+    cancel: &'a AtomicBool,
 }
 
-impl Runner for ShellRunner {
+impl Runner for ShellRunner<'_> {
     fn run(&self, command: &str, timeout: Duration) -> Result<Ran, String> {
         let (shell, flag) = crate::util::shell();
         let mut cmd = std::process::Command::new(shell);
         cmd.arg(flag).arg(command).current_dir(&self.cwd);
-        let cancel = AtomicBool::new(false);
-        match crate::util::run(cmd, b"", timeout, &cancel) {
+        match crate::util::run(cmd, b"", timeout, self.cancel) {
             Ok(done) => {
                 let mut output = String::from_utf8_lossy(&done.stdout).to_string();
                 let err = String::from_utf8_lossy(&done.stderr);
@@ -115,18 +115,80 @@ fn cited_path(reference: &str) -> Option<String> {
 }
 
 /// Whether an authority citation lies outside the change set (or is a `git show <base>:<path>` of the pre-change
-/// version, which is also outside it).
+/// version, which is also outside it). Only `git show` of the exact base commit (full or unambiguous prefix) counts.
 pub fn authority_outside_change(reference: &str, changed: &[String], base: &str) -> bool {
     let r = reference.trim();
     if r.is_empty() {
         return false;
     }
-    if r.starts_with("git show ") {
-        return r.contains(base) || r.contains(':');
+    if let Some(rest) = r.strip_prefix("git show ") {
+        let Some((rev, path)) = rest.trim().split_once(':') else { return false };
+        let rev = rev.trim();
+        let base_matches = !base.is_empty() && (rev == base || (rev.len() >= 7 && base.starts_with(rev)));
+        return base_matches && !path.trim().is_empty();
     }
     match cited_path(r) {
         Some(path) => !changed.iter().any(|c| c == &path || c.ends_with(&format!("/{path}")) || path.ends_with(&format!("/{c}"))),
         None => false,
+    }
+}
+
+/// Splits a command into words when it contains no shell operators; None for anything that could chain or redirect.
+fn simple_command_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                } else if matches!(c, ';' | '|' | '&' | '>' | '<' | '`' | '$' | '\n' | '(' | ')') {
+                    return None;
+                } else if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+/// Whether a command's final exit code is the test runner's own (no pipe, chain or `|| true` swallowing it).
+pub fn preserves_exit_code(command: &str) -> bool {
+    simple_command_words(command).is_some()
+}
+
+/// Whether the harness may run this reviewer-reported command: a known test/build/read-only program, with no shell
+/// operators. Everything else is refused and the finding/test is downgraded.
+pub fn command_allowed(command: &str) -> bool {
+    let Some(words) = simple_command_words(command) else { return false };
+    let program = words[0].rsplit('/').next().unwrap_or(&words[0]);
+    let program = program.to_ascii_lowercase();
+    match program.as_str() {
+        "cargo" | "pytest" | "npm" | "npx" | "pnpm" | "yarn" | "go" | "swift" | "xcodebuild" | "gradle" | "gradlew" | "mvn" | "mvnw" | "make" | "cmake" | "ctest" | "dotnet" | "bundle" | "rspec" | "rake" | "tox" | "nox" | "poetry" | "uv" | "bazel" | "buck" => true,
+        "python" | "python3" => words.iter().any(|w| w == "-m") && words.iter().any(|w| w == "pytest" || w == "unittest"),
+        "node" => words.iter().any(|w| w == "--test"),
+        "git" => words.get(1).is_some_and(|sub| matches!(sub.as_str(), "diff" | "show" | "status" | "log" | "grep" | "blame")),
+        "ls" | "wc" | "head" | "tail" | "cat" | "grep" | "rg" | "stat" | "file" | "find" => true,
+        _ => false,
     }
 }
 
@@ -220,7 +282,7 @@ pub fn validate_report(raw: &Value, request: &str, changed: &[String], base: &st
         let mut valid_basis = basis == "reasoning";
         match basis.as_str() {
             "authority" => {
-                let reference = evidence["ref"].as_str().or_else(|| evidence["quote"].as_str()).unwrap_or("");
+                let reference = evidence["ref"].as_str().unwrap_or("");
                 if authority_outside_change(reference, changed, base) {
                     valid_basis = true;
                 } else {
@@ -235,6 +297,8 @@ pub fn validate_report(raw: &Value, request: &str, changed: &[String], base: &st
                 let observed = evidence["observed"].as_str().unwrap_or("");
                 if command.trim().is_empty() || observed.trim().is_empty() {
                     warnings.push("A witness finding had no command or observed output.".into());
+                } else if !command_allowed(command) {
+                    warnings.push(format!("A witness command is not on the allowed read-only/test list and was not run: `{}`", crate::util::clip(command, 100)));
                 } else {
                     match runner.run(command, WITNESS_TIMEOUT) {
                         Ok(ran) => {
@@ -286,23 +350,38 @@ pub fn validate_report(raw: &Value, request: &str, changed: &[String], base: &st
             warnings.push(format!("A targeted test for {file} had no command."));
             continue;
         }
-        if command.contains("|| true") || command.contains("||true") {
-            warnings.push(format!("A targeted test command swallows its exit code: `{}`", crate::util::clip(&command, 100)));
+        if !preserves_exit_code(&command) {
+            test["mismatched"] = json!(true);
+            warnings.push(format!(
+                "A targeted test command can swallow its exit code (pipe/chain/|| true) and is not counted as verified: `{}`",
+                crate::util::clip(&command, 100)
+            ));
+            continue;
+        }
+        if !command_allowed(&command) {
+            test["mismatched"] = json!(true);
+            warnings.push(format!("A targeted test command is not on the allowed test list and was not run: `{}`", crate::util::clip(&command, 100)));
+            continue;
         }
         match runner.run(&command, WITNESS_TIMEOUT) {
             Ok(ran) => {
-                let actual_pass = ran.code == Some(0);
-                let claimed_pass = claimed == "pass";
-                let matches = (claimed == "pass" || claimed == "fail") && actual_pass == claimed_pass;
                 test["actual_exit"] = json!(ran.code);
-                if !matches {
+                let Some(code) = ran.code else {
                     test["mismatched"] = json!(true);
-                    warnings.push(format!(
-                        "A targeted test's outcome ({claimed}) did not match the re-run exit code ({:?}): `{}`",
-                        ran.code,
-                        crate::util::clip(&command, 100)
-                    ));
-                } else if !actual_pass {
+                    warnings.push(format!("A targeted test timed out or was killed; its outcome is unknown: `{}`", crate::util::clip(&command, 100)));
+                    continue;
+                };
+                let actual_pass = code == 0;
+                let claimed_pass = claimed == "pass";
+                if !actual_pass {
+                    // The harness observed a failure: that is a blocker whatever the reviewer claimed.
+                    if claimed_pass || claimed != "fail" {
+                        test["mismatched"] = json!(true);
+                        warnings.push(format!(
+                            "A targeted test claimed {claimed} but the re-run exited with {code}: `{}`",
+                            crate::util::clip(&command, 100)
+                        ));
+                    }
                     let already = findings.iter().any(|f| {
                         f["class"] == "DEFECT" && f["basis"] == "witness" && f["evidence"]["command"].as_str().is_some_and(|c| norm(c) == norm(&command))
                     });
@@ -312,13 +391,16 @@ pub fn validate_report(raw: &Value, request: &str, changed: &[String], base: &st
                             "priority": "P1",
                             "title": format!("Targeted test failed: {}", if file.is_empty() { crate::util::clip(&command, 60) } else { file.as_str() }),
                             "where": file,
-                            "why": format!("The harness re-ran the targeted test command and it exited with {:?}.", ran.code),
+                            "why": format!("The harness re-ran the targeted test command and it exited with {code}."),
                             "basis": "witness",
                             "evidence": {"command": command, "observed": crate::util::clip(ran.output.trim(), 1000)},
                             "trigger": "running the targeted test command",
                             "required": true
                         }));
                     }
+                } else if claimed == "fail" {
+                    test["mismatched"] = json!(true);
+                    warnings.push(format!("A targeted test claimed fail but the re-run exited 0: `{}`", crate::util::clip(&command, 100)));
                 }
             }
             Err(e) => {
@@ -442,19 +524,19 @@ fn reviewer_prompt() -> &'static str {
      2. List the checks you will run (up to 20). Each is one falsifiable statement; its source is either kind=quote \
      (text copied verbatim from the request) or kind=inferred (your reasoning). Cover the request's literal API \
      surface: every identifier, type/function name, constant, enum value and exact error string it pins down.\n\
-     3. Locate and run the tests that describe this feature (up to 3 files). Run each file explicitly with the repo's \
-     real test runner and record it in targeted_tests with file, exact command, outcome (pass/fail) and failure \
-     count. The command's final exit code must be the runner's: no `|| true` and no pipe that swallows the exit \
-     code — the harness re-runs it and reconciles the exit code. A failing targeted test is a required blocker: also \
-     record it as a finding (class DEFECT, basis witness, evidence.command identical).\n\
+     3. Locate the tests that describe this feature (up to 3 files) and record them in targeted_tests with file, \
+     exact command (a single test/build command with no shell operators or `|| true`) and your expected outcome. \
+     You do not need to run them yourself: the harness re-runs each command and reconciles its real exit code. A \
+     failing targeted test is a required blocker (the harness adds it as one even if you marked it pass).\n\
      4. For each check record expectation, where (path:line or \"no change found\"), observed, status (ALIGNED, \
      DIVERGED, UNCOVERED, UNCHECKED, NOT_APPLICABLE) and basis. Expectations come only from the request, existing \
      tests/siblings/docs, or the pre-change version (`git show <base>:<path>`), never from the change itself.\n\
      - basis=authority: cite evidence.ref + quote, or quote the request; the reference must lie outside the change \
      set (or be `git show <base>:<path>`).\n\
-     - basis=witness: run a command and paste its real output in evidence.observed. The harness re-runs it and checks \
-     the output (normalised substring, per-line majority, or matching failure counts). A mismatch downgrades the \
-     finding to advisory.\n\
+     - basis=witness: name a read-only or test command on the allowed list (cargo, pytest, npm, go, swift, git diff/show, \
+     ls, grep, …) and paste its real output in evidence.observed. The harness re-runs it and checks the output \
+     (normalised substring, per-line majority, or matching failure counts). A mismatch or a disallowed command \
+     downgrades the finding to advisory.\n\
      - basis=reasoning: you read the code; advisory only, never triggers a fix round.\n\
      Findings: class DEFECT (real wrong behavior), QUALITY or OBSERVATION (advisory). Every finding with basis \
      authority or witness must carry a concrete trigger: the input/state that produces the wrong result. Try once to \
@@ -537,7 +619,14 @@ impl Tool for AuditSpecTool {
         }})
     }
     fn kind(&self, _: &Value) -> Kind {
-        Kind::Read
+        // It runs the reviewer and re-runs reported commands, so it is an Exec call and asks every time.
+        Kind::Exec
+    }
+    fn always_asks(&self, _: &Value) -> bool {
+        true
+    }
+    fn ask_reason(&self, _: &Value) -> Option<String> {
+        Some("it starts an independent reviewer and re-runs the test/witness commands it reports (only commands on the allowed test/read-only list)".into())
     }
     fn summary(&self, args: &Value) -> String {
         args["base"].as_str().map(|b| format!("review since {b}")).unwrap_or_else(|| "independent review".into())
@@ -605,7 +694,7 @@ impl Tool for AuditSpecTool {
         let timeout_ms = std::env::var("BLA_VERIFY_TIMEOUT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0).unwrap_or(45 * 60 * 1000);
         let timeout = Duration::from_millis(timeout_ms);
         let max_turns = std::env::var("BLA_VERIFY_MAX_TURNS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(100);
-        let runner = ShellRunner { cwd: cwd.to_path_buf() };
+        let runner = ShellRunner { cwd: cwd.to_path_buf(), cancel: ctx.cancel };
         let mut prompt = material.clone();
         let mut last_error = String::new();
         for attempt in 0..2 {
@@ -622,7 +711,7 @@ impl Tool for AuditSpecTool {
             )));
             handle.lock().unwrap().under("reviewer");
             handle.lock().unwrap().state(crate::registry::State::Working);
-            let cancel = AtomicBool::new(false);
+            let cancel = ctx.cancel;
             let spec = crate::child::Spec {
                 prompt: &prompt,
                 model: &model,
@@ -755,9 +844,9 @@ mod tests {
         // A targeted test that claims pass but exits non-zero is flagged and becomes a required blocker.
         let r = runner(&[("cargo test x", Some(101), "test failed")]);
         let v = validate_report(&base_report(), "add x", &["src/x.rs".into()], "abc123", &r);
-        assert!(v.warnings.iter().any(|w| w.contains("did not match")), "{:?}", v.warnings);
+        assert!(v.warnings.iter().any(|w| w.contains("claimed pass")), "{:?}", v.warnings);
         assert!(v.report["targeted_tests"][0]["mismatched"].as_bool().unwrap_or(false));
-        assert!(v.p0_p1.is_empty(), "a mismatched claim is not trusted as a blocker");
+        assert_eq!(v.p0_p1.len(), 1, "the observed failure is a blocker whatever the claim");
     }
 
     #[test]
@@ -796,6 +885,8 @@ mod tests {
         assert!(authority_outside_change("docs/spec.md:10", &["src/x.rs".into()], "abc"));
         assert!(!authority_outside_change("src/x.rs:10", &["src/x.rs".into()], "abc"));
         assert!(authority_outside_change("git show abc:src/x.rs", &["src/x.rs".into()], "abc"));
+        assert!(!authority_outside_change("git show HEAD:src/x.rs", &["src/x.rs".into()], "abc"), "another ref is not the base");
+        assert!(!authority_outside_change("git show abc", &["src/x.rs".into()], "abc"), "no path");
         assert!(!authority_outside_change("", &["src/x.rs".into()], "abc"));
         let r = runner(&[("cargo test x", Some(0), "ok")]);
         let mut report = base_report();
@@ -804,6 +895,29 @@ mod tests {
         let v = validate_report(&report, "add x", &["src/x.rs".into()], "abc", &r);
         assert!(v.p0_p1.is_empty(), "self-citation is advisory only");
         assert!(v.warnings.iter().any(|w| w.contains("outside the change set")));
+    }
+
+    #[test]
+    fn commands_are_checked_for_shell_operators_and_an_allowed_program() {
+        assert!(preserves_exit_code("cargo test x"));
+        assert!(!preserves_exit_code("cargo test x | tail"));
+        assert!(!preserves_exit_code("cargo test x || true"));
+        assert!(!preserves_exit_code("cargo test x; true"));
+        assert!(command_allowed("cargo test x"));
+        assert!(command_allowed("git diff --stat"));
+        assert!(!command_allowed("rm -rf /"));
+        assert!(!command_allowed("sh -c 'cargo test'"));
+        assert!(!command_allowed("cargo test x && rm -rf /"));
+    }
+
+    #[test]
+    fn a_timed_out_targeted_test_is_unknown_not_a_false_blocker() {
+        let r = runner(&[("cargo test x", None, "")]);
+        let mut report = base_report();
+        report["targeted_tests"][0]["outcome"] = json!("fail");
+        let v = validate_report(&report, "add x", &["src/x.rs".into()], "abc123", &r);
+        assert!(v.p0_p1.is_empty(), "a killed run is not a confirmed failure");
+        assert!(v.report["targeted_tests"][0]["mismatched"].as_bool().unwrap_or(false));
     }
 
     #[test]
