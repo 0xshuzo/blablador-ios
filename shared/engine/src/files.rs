@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
 
 const READ_LINES: usize = 2000;
 const READ_BYTES: usize = 50 * 1024;
@@ -249,24 +250,31 @@ fn plain_char(c: char) -> char {
     }
 }
 
-/// `text` normalised, with the byte span in `text` each normalised character came from. With `collapse`, every run
-/// of whitespace becomes one space covering the whole run.
+/// `text` normalised, with the byte span in `text` each normalised character came from. Compatibility forms
+/// (fullwidth letters, ligatures, superscripts, ideographic space) are folded with Unicode NFKC; typographic
+/// quotes and dashes are then made plain. With `collapse`, every run of whitespace becomes one space covering the
+/// whole run.
 fn normalised(text: &str, collapse: bool) -> (String, Vec<(usize, usize)>) {
     let mut out = String::new();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for (i, c) in text.char_indices() {
         let end = i + c.len_utf8();
-        let c = plain_char(c);
-        if collapse && c.is_whitespace() {
-            if out.ends_with(' ') && spans.last().is_some_and(|s| s.1 == i) {
-                spans.last_mut().unwrap().1 = end;
-                continue;
+        // NFKC may expand one source character into several (ﬁ -> fi), each keeping the same source span.
+        for n in c.nfkc() {
+            let c = plain_char(n);
+            if collapse && c.is_whitespace() {
+                if out.ends_with(' ') {
+                    if let Some(last) = spans.last_mut() {
+                        last.1 = last.1.max(end);
+                    }
+                    continue;
+                }
+                out.push(' ');
+            } else {
+                out.push(c);
             }
-            out.push(' ');
-        } else {
-            out.push(c);
+            spans.push((i, end));
         }
-        spans.push((i, end));
     }
     (out, spans)
 }
@@ -351,7 +359,7 @@ fn line_matches(text: &str, old: &str, norm: fn(&str) -> String) -> Vec<(usize, 
 }
 
 fn plain(line: &str) -> String {
-    line.chars().map(plain_char).collect()
+    line.nfkc().map(plain_char).collect()
 }
 
 /// The ways a near miss may still match, loosest last; each must find exactly one place.
@@ -724,6 +732,18 @@ pub fn file_tools(seen: Arc<Seen>) -> Vec<Arc<dyn Tool>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fullwidth_old_text_matches_its_plain_form() {
+        let edits = vec![Change { old: "ｌｅｔ　ｘ　＝　１；".into(), new: "let y = 2;".into(), all: false }];
+        let (out, notes) = apply_edits("let x = 1;\nnext();\n", &edits).unwrap();
+        assert_eq!(out, "let y = 2;\nnext();\n");
+        assert!(notes.iter().any(|n| n.contains("matched only with")), "{notes:?}");
+        // A ligature expands to its plain letters and still maps back to the source span.
+        let edits = vec![Change { old: "ﬁle".into(), new: "file".into(), all: false }];
+        let (out, _) = apply_edits("the ﬁle is here", &edits).unwrap();
+        assert_eq!(out, "the file is here");
+    }
 
     #[test]
     fn a_picture_is_read_as_a_picture() {
