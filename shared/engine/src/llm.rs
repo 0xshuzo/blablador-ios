@@ -34,6 +34,10 @@ pub struct Message {
     /// handle poorly.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub note: bool,
+    /// A hint/reminder injected by the harness itself (step budget, anomaly retry, plan/task reminder). Mailbox
+    /// messages from helpers are notes too, but not harness notes: compaction keeps them in the transcript.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub harness: bool,
 }
 
 /// What one picture counts for in [Message::size].
@@ -46,6 +50,11 @@ impl Message {
 
     pub fn note(text: impl Into<String>) -> Message {
         Message { role: "user".into(), content: text.into(), note: true, ..Default::default() }
+    }
+
+    /// A hint injected by the harness itself, not a message from the user or another agent.
+    pub fn harness_note(text: impl Into<String>) -> Message {
+        Message { role: "user".into(), content: text.into(), note: true, harness: true, ..Default::default() }
     }
 
     pub fn assistant_text(text: impl Into<String>) -> Message {

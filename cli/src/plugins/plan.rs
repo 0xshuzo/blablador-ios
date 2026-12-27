@@ -14,6 +14,12 @@ struct State {
     goal: Option<String>,
     /// done or blocked, with the summary.
     settled: Option<(String, String)>,
+    /// The session this state belongs to, so a switch to another conversation starts clean.
+    session: Option<String>,
+    /// Whether the plan was rebuilt from the conversation's history (resume, /tree).
+    replayed: bool,
+    /// Assistant-turn count when the plan reminder was last injected.
+    last_reminder_at: Option<usize>,
 }
 
 impl State {
@@ -44,6 +50,22 @@ impl Goals {
     pub fn start(&self, goal: &str) {
         self.0.lock().unwrap().begin(goal);
     }
+}
+
+/// The steps in an `update_plan` argument, or None when it has none.
+fn parse_plan(args: &Value) -> Option<Vec<(String, String)>> {
+    let items = args["plan"].as_array()?;
+    let plan: Vec<(String, String)> =
+        items.iter().filter_map(|i| Some((i["step"].as_str()?.trim().to_string(), i["status"].as_str().unwrap_or("pending").to_string()))).collect();
+    (!plan.is_empty()).then_some(plan)
+}
+
+/// Whether a plan step names verification (so a finished plan that never mentions it gets one nudge).
+fn mentions_verification(plan: &[(String, String)]) -> bool {
+    plan.iter().any(|(step, _)| {
+        let s = step.to_lowercase();
+        ["verify", "verification", "test", "check", "验证", "测试", "检查"].iter().any(|w| s.contains(w))
+    })
 }
 
 fn mark(status: &str) -> &'static str {
@@ -87,14 +109,25 @@ impl Tool for UpdatePlan {
         format!("{done}/{items} done")
     }
     fn run(&self, args: &Value, _ctx: &ToolCtx) -> ToolOutput {
-        let Some(items) = args["plan"].as_array() else { return ToolOutput::err("Give plan: a list of {step, status}.") };
-        let plan: Vec<(String, String)> =
-            items.iter().filter_map(|i| Some((i["step"].as_str()?.trim().to_string(), i["status"].as_str().unwrap_or("pending").to_string()))).collect();
-        if plan.is_empty() {
-            return ToolOutput::err("The plan has no steps.");
+        if args["plan"].as_array().is_none() {
+            return ToolOutput::err("Give plan: a list of {step, status}.");
+        }
+        let Some(plan) = parse_plan(args) else { return ToolOutput::err("The plan has no steps.") };
+        let mut state = self.state.lock().unwrap();
+        if plan == state.plan {
+            return ToolOutput::ok(format!("The plan is unchanged (no fields changed).\n{}", checklist(&plan)));
         }
         let text = checklist(&plan);
-        self.state.lock().unwrap().plan = plan;
+        let all_done = plan.iter().all(|(_, s)| s == "done");
+        state.plan = plan;
+        // A plan of several steps marked all done without any verification step gets one reminder to check the
+        // result before claiming it is finished.
+        if all_done && state.plan.len() >= 3 && !mentions_verification(&state.plan) {
+            return ToolOutput::ok(format!(
+                "{text}\n\nAll steps are marked done, but none of them is a verification step. Before you report the work as \
+                 finished, run the tests or the command that proves it works and read the result."
+            ));
+        }
         ToolOutput::ok(text)
     }
 }
@@ -143,6 +176,73 @@ impl Plan {
         Plan { state: Arc::default() }
     }
 
+    /// Rebuilds the plan from the conversation on resume or a branch switch, and reminds the model when a plan
+    /// has been left untouched for ten assistant turns.
+    fn update_from_history(&self, messages: &mut Vec<Message>, remind: bool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        // Always replay: /tree moves the leaf within the same session, so the plan from the abandoned branch must
+        // not survive. Only calls whose tool result is not an error count.
+        let results: std::collections::HashMap<&str, &str> =
+            messages.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m.content.as_str()))).collect();
+        let mut found: Option<Vec<(String, String)>> = None;
+        for m in messages.iter() {
+            for c in &m.tool_calls {
+                if blablador_engine::calls::meant_tool(&c.name) != "update_plan" {
+                    continue;
+                }
+                if results.get(c.id.as_str()).is_some_and(|r| r.starts_with("Error")) {
+                    continue;
+                }
+                if let Ok(args) = blablador_engine::calls::parse_arguments(&c.arguments) {
+                    if let Some(plan) = parse_plan(&args) {
+                        found = Some(plan);
+                    }
+                }
+            }
+        }
+        state.plan = found.unwrap_or_default();
+        state.replayed = true;
+        if !remind {
+            return false;
+        }
+        if state.plan.is_empty() || state.plan.iter().all(|(_, s)| s == "done") {
+            return false;
+        }
+        let assistants = messages.iter().filter(|m| m.role == "assistant").count();
+        let mut since_write = 0usize;
+        for m in messages.iter().rev() {
+            if m.role != "assistant" {
+                continue;
+            }
+            if m.tool_calls.iter().any(|c| blablador_engine::calls::meant_tool(&c.name) == "update_plan") {
+                break;
+            }
+            since_write += 1;
+        }
+        // Reconstruct when the last reminder was injected so a resumed session does not repeat it at once.
+        let mut last_reminder = None;
+        let mut seen_assistants = 0usize;
+        for m in messages.iter() {
+            if m.role == "assistant" {
+                seen_assistants += 1;
+            } else if m.note && m.content.contains("The plan has not been updated for") {
+                last_reminder = Some(seen_assistants);
+            }
+        }
+        state.last_reminder_at = last_reminder;
+        let since_reminder = state.last_reminder_at.map(|at| assistants.saturating_sub(at)).unwrap_or(usize::MAX);
+        if since_write >= 10 && since_reminder >= 10 {
+            messages.push(Message::note(format!(
+                "The plan has not been updated for {since_write} turns. If you are still working through it, call \
+                 update_plan to mark the current step; if it is stale, update it. Current plan:\n{}",
+                checklist(&state.plan)
+            )));
+            state.last_reminder_at = Some(assistants);
+            return true;
+        }
+        false
+    }
+
     /// The handle other plugins use to read or start this conversation's goal.
     pub fn goals(&self) -> Goals {
         Goals(self.state.clone())
@@ -174,10 +274,31 @@ impl Plugin for Plan {
                 .into(),
         );
     }
-    fn command(&self, _ctx: &Ctx, name: &str, args: &str, _messages: &mut Vec<Message>) -> Option<Result<CommandResult, String>> {
+    fn session_start(&self, session: &Session) {
+        let mut state = self.state.lock().unwrap();
+        if state.session.as_deref() != Some(session.id) {
+            state.session = Some(session.id.to_string());
+            state.plan.clear();
+            state.goal = None;
+            state.settled = None;
+            state.replayed = false;
+            state.last_reminder_at = None;
+        }
+    }
+
+    fn before_request(&self, _ctx: &Ctx, messages: &mut Vec<Message>) -> bool {
+        self.update_from_history(messages, true)
+    }
+
+    fn command(&self, _ctx: &Ctx, name: &str, args: &str, messages: &mut Vec<Message>) -> Option<Result<CommandResult, String>> {
         let mut state = self.state.lock().unwrap();
         match name {
-            "plan" => Some(Ok(CommandResult::Output(if state.plan.is_empty() { "No plan yet.".into() } else { checklist(&state.plan) }))),
+            "plan" => {
+                drop(state);
+                self.update_from_history(messages, false);
+                let state = self.state.lock().unwrap();
+                Some(Ok(CommandResult::Output(if state.plan.is_empty() { "No plan yet.".into() } else { checklist(&state.plan) })))
+            }
             "goal" if args.is_empty() => Some(Ok(CommandResult::Output(match (&state.goal, &state.settled) {
                 (None, _) => "No goal. /goal TEXT sets one.".into(),
                 (Some(g), None) => format!("Goal (working): {g}"),
@@ -230,5 +351,66 @@ mod tests {
         assert!(plugin.turn_end(&session, &[]).unwrap().contains("tests pass"));
         assert!(!tools[1].run(&json!({"status": "done", "summary": "ok"}), &ctx).is_error);
         assert!(plugin.turn_end(&session, &[]).is_none());
+    }
+
+    #[test]
+    fn a_plan_survives_a_resume_and_repeats_are_noops() {
+        let plugin = Plan::new();
+        let tools = plugin.tools();
+        let cancel = AtomicBool::new(false);
+        let ctx = ToolCtx { cwd: std::path::Path::new("."), cancel: &cancel };
+        let session = Session { id: "s1", cwd: std::path::Path::new("."), interactive: true, measured: None, measured_at: 0 };
+        plugin.session_start(&session);
+        let plan = json!({"plan": [{"step": "read", "status": "done"}, {"step": "fix", "status": "in_progress"}]});
+        let first = tools[0].run(&plan, &ctx);
+        assert_eq!(first.content, "☑ read\n◐ fix");
+        let again = tools[0].run(&plan, &ctx);
+        assert!(again.content.contains("unchanged"), "{}", again.content);
+        // A fresh process (new plugin) rebuilds the plan from the conversation's update_plan call.
+        let resumed = Plan::new();
+        let mut messages = vec![
+            Message::user("do it"),
+            Message {
+                role: "assistant".into(),
+                tool_calls: vec![crate::llm::ToolCall { id: "c1".into(), name: "update_plan".into(), arguments: plan.to_string() }],
+                ..Default::default()
+            },
+        ];
+        resumed.update_from_history(&mut messages, true);
+        assert_eq!(resumed.state.lock().unwrap().plan.len(), 2);
+    }
+
+    #[test]
+    fn a_finished_plan_without_verification_gets_one_nudge() {
+        let plugin = Plan::new();
+        let tools = plugin.tools();
+        let cancel = AtomicBool::new(false);
+        let ctx = ToolCtx { cwd: std::path::Path::new("."), cancel: &cancel };
+        let out = tools[0].run(&json!({"plan": [{"step": "read", "status": "done"}, {"step": "edit", "status": "done"}, {"step": "write", "status": "done"}]}), &ctx);
+        assert!(out.content.contains("verification step"), "{}", out.content);
+        let checked = tools[0].run(&json!({"plan": [{"step": "read", "status": "done"}, {"step": "edit", "status": "done"}, {"step": "run tests", "status": "done"}]}), &ctx);
+        assert!(!checked.content.contains("verification step"));
+    }
+
+    #[test]
+    fn an_untouched_plan_is_reminded_after_ten_turns() {
+        let plugin = Plan::new();
+        let tools = plugin.tools();
+        let cancel = AtomicBool::new(false);
+        let ctx = ToolCtx { cwd: std::path::Path::new("."), cancel: &cancel };
+        let session = Session { id: "s1", cwd: std::path::Path::new("."), interactive: true, measured: None, measured_at: 0 };
+        plugin.session_start(&session);
+        tools[0].run(&json!({"plan": [{"step": "fix", "status": "in_progress"}]}), &ctx);
+        let mut messages = vec![
+            Message::user("go"),
+            Message { role: "assistant".into(), tool_calls: vec![crate::llm::ToolCall { id: "c1".into(), name: "update_plan".into(), arguments: json!({"plan":[{"step":"fix","status":"in_progress"}]}).to_string() }], ..Default::default() },
+        ];
+        for _ in 0..9 {
+            messages.push(Message::assistant_text("working"));
+        }
+        assert!(!plugin.update_from_history(&mut messages, true), "not yet ten turns");
+        messages.push(Message::assistant_text("still working"));
+        assert!(plugin.update_from_history(&mut messages, true), "ten turns without an update");
+        assert!(messages.last().unwrap().content.contains("has not been updated"));
     }
 }

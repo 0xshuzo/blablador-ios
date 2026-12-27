@@ -301,9 +301,10 @@ mod tests {
         for heading in [
             "## Goal",
             "## User requirements and corrections",
+            "## All user messages",
             "## Decisions",
             "## Work state",
-            "## Files touched",
+            "## Files and code sections",
             "## Commands and test status",
             "## Errors and fixes",
             "## Next step",

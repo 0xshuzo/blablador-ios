@@ -41,12 +41,18 @@ The key is looked up in this order, the first one that has it wins:
 2. The system keyring: macOS Keychain, GNOME Keyring/KWallet on Linux, Windows Credential Manager. The entry is
    service `de.fz-juelich.blablador`, account `apiKey` — on Windows its target name is
    `apiKey.de.fz-juelich.blablador`, visible under Control Panel → Credential Manager → Windows Credentials. The
-   desktop app writes the same entry, so the two share a key. `BLABLADOR_NO_KEYRING=1` skips it.
+   desktop app writes the same entry, so the two share a key. `BLABLADOR_NO_KEYRING=1` skips it, and so does
+   the `--no-keyring` option on the command line (before or after a subcommand, before `--`).
 3. The file `~/.bla/.apikey` (on Windows `%USERPROFILE%\.bla\.apikey`, and `BLA_HOME` moves `~/.bla`). On macOS
    and Linux it is created `0600`, so it is never readable by others, even briefly. It is the fallback for a keyring
    that rejects writes or silently drops them (the written key is read back to tell) — so a key can land here even
    where a keyring exists, and `bla login` says which place it saved to. On Windows the mode is a no-op: the file is
    protected only by the permissions it inherits in your profile.
+
+With `--no-keyring` (or `BLABLADOR_NO_KEYRING=1`) bla never asks the system keyring at all: the API key and the
+key that seals sessions, history and memories are kept in files under `~/.bla` instead. This is meant for
+development and machines whose keyring prompts for a password; anything sealed under the keyring's key cannot be
+opened without that key.
 
 `bla login` tries the key against the configured endpoint before saving it and prints how many chat models it sees;
 if the endpoint is down it says so and saves the key anyway. `bla logout` deletes both the keyring entry and the
@@ -242,3 +248,15 @@ it was (`ft`, seconds to the first word, and `tps`, tokens a second after it) �
 every rate limit bla was refused by. `/stats` and `/usage` read it. It is deliberately separate from the
 session logs: deleting a session keeps the totals, and compaction rewrites a session's history while these
 lines are never rewritten. Nothing in it leaves the machine. Delete the file to forget the history.
+
+## Diagnostics
+
+- `BLA_TIMING=1` writes one `[timing]` line per model request (time to first token, streaming time, characters,
+  prompt bytes) and per tool call to standard error. It is off by default and changes no behaviour.
+- `BLA_SUBAGENT_TIMEOUT_MS` overrides the wall-clock limit of a helper started by the `agent` tool (default 20
+  minutes). At 60% of the limit the helper is sent a mailbox message asking it to finish the step in flight and
+  write its report, so a hard stop does not discard what it found.
+- A degenerate model reply (no visible answer, a tool call written as text, an announced action that never ran,
+  repeated lines or corrupted characters) is not kept in the conversation: the reply is sanitised or rebuilt, or
+  asked for again with a short hint within a small per-reply budget. An identical tool call whose output has not
+  changed three times in a row is not run a fourth time until something changes.

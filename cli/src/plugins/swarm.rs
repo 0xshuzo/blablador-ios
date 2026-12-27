@@ -349,11 +349,42 @@ fn to_schema() -> Value {
 
 /// How long a helper started by the `agent` tool may run.
 const TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// The share of that time after which the helper is asked to wrap up, so a hard stop does not throw away
+/// everything it learned. 0.6 leaves it time to finish the step in flight and write a report.
+const SOFT_TIMEOUT_RATIO: f64 = 0.6;
 
-const AGENT_GUIDE: &str = "The agent tool hands a self-contained job to a fresh copy of you with its own context: a helper. Write \
-the prompt as a full brief: the goal, what you already know, where to look, and what to report back. Don't use it for a single file read or a \
-quick command, and if the answer will be long tell it to write an artifact and report the path. Kind explore is read-only and several in \
-one reply run at the same time; kind general may edit files. Your own context stays small either way.";
+/// The helper's time limit, overridable with BLA_SUBAGENT_TIMEOUT_MS for a longer or shorter job.
+fn subagent_timeout() -> Duration {
+    std::env::var("BLA_SUBAGENT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(TIMEOUT)
+}
+
+/// What a helper is told when its wall-clock budget is nearly spent, injected through its mailbox between steps.
+pub fn soft_deadline_note(remaining: Duration) -> String {
+    format!(
+        "[harness] Time check: about {}s of your wall-clock budget remain. When it runs out this run is stopped and \
+         anything you have not written down is lost — including work you have already done.\n\nStop starting new work \
+         now. Finish only the step already in flight, then write your final report from what you have: what you did, \
+         what you established and with what evidence, and explicitly which parts you could not finish and why.",
+        remaining.as_secs()
+    )
+}
+
+const AGENT_GUIDE: &str = "The agent tool hands a self-contained job to a fresh copy of you with its own context: a helper. A fresh \
+agent costs more than it looks: it knows only your brief, you see only its report, and both handoffs drop detail — its \
+mistakes come back in the same confident register as its findings. Do the work yourself when it is a handful of tool calls or a \
+lookup you already know; when in doubt, don't spawn. Write the prompt as a full brief: the goal, what you already know, where to \
+look, and what to report back; a slice is one question (explore) or one scoped change or read-only review with a done-condition \
+(general), and never 'based on your findings, implement it'. Don't use it for a single file read or a quick command, and if the \
+answer will be long tell it to write an artifact and report the path. Explore is for read-only search — not code review, audit or \
+open-ended analysis; for an independent read-only review use general with the code and the question, not your conclusion. Never \
+use general for pure exploration. Trust but verify: a report says what the helper intended, not necessarily what it did, so check \
+the actual changes before reporting the work as done. Kind explore is read-only and several in one reply run at the same time; \
+kind general may edit files. Your own context stays small either way.";
 
 /// `/agents`: the types there are, what each may do and see, and where each comes from — a file that would not
 /// load is named with the reason, since otherwise a type the user wrote simply never appears.
@@ -397,8 +428,13 @@ impl Tool for AgentTool {
          general may edit files). It runs in the background and this returns at once with a job id, so you and the user can \
          carry on: bash_output reads what it has said so far, bash_kill stops it, /jobs shows it. There is no waiting for \
          one — when it finishes, its answer arrives as a message to you, so start it, get on with something else, and read \
-         the answer when it comes. For a team of agents on one job, team_start — only after the user typed /swarm in \
-         this conversation; asked in other words, tell them to type /swarm with the task."
+         the answer when it comes. Use it for a bounded slice you will integrate, not as a stand-in for the user's request: \
+         the brief must stand alone (goal, paths, what done looks like), and if the change is not yet specifiable, explore \
+         first. Do not use it to read a known file or search a known symbol — read, grep and glob are faster. Explore is \
+         for read-only search, not code review or audit; a scoped change or an independent read-only review goes to \
+         general. Trust but verify a helper's report against the actual changes. For a team of agents on one job, \
+         team_start — only after the user typed /swarm in this conversation; asked in other words, tell them to type \
+         /swarm with the task."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -464,6 +500,25 @@ impl Tool for AgentTool {
         // Who to give the answer to when it is ready, and what to call it when doing so.
         let for_whom = crate::registry::self_id();
         let told = described.to_string();
+        let timeout = subagent_timeout();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timer_finished = finished.clone();
+        let timer_id = agent_id.clone();
+        // Ask the helper to wrap up before its hard stop, through the same mailbox any other agent uses; the
+        // hard stop throws away everything not yet written down, so the report has to come first.
+        std::thread::spawn(move || {
+            let soft = Duration::from_secs_f64(timeout.as_secs_f64() * SOFT_TIMEOUT_RATIO);
+            let start = Instant::now();
+            while start.elapsed() < soft {
+                if timer_finished.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if !timer_finished.load(Ordering::Relaxed) {
+                let _ = crate::registry::deliver(&timer_id, "harness", "harness", &soft_deadline_note(timeout.saturating_sub(soft)), false);
+            }
+        });
         let job = crate::jobs::table().start_work(described, prompt, Some(id.clone()), crate::jobs::Sort::Agent, move |stop, say| {
             let spec = crate::child::Spec {
                 prompt: &prompt_text,
@@ -474,7 +529,7 @@ impl Tool for AgentTool {
                 resume: None,
                 system: None,
                 env: Vec::new(),
-                timeout: TIMEOUT,
+                timeout,
                 log: crate::registry::log_of(&agent_id),
                 quiet: false,
             };
@@ -521,6 +576,7 @@ impl Tool for AgentTool {
                 let _ = crate::registry::deliver(parent, &agent_id, &told, note.trim(), outcome.outside);
             }
             let _ = done.send((outcome, session, stopped));
+            finished.store(true, Ordering::Relaxed);
             how
         });
 

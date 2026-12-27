@@ -253,8 +253,11 @@ pub fn workspace_prompt(folder: &Path) -> String {
          change them with edit (old_text must match the file exactly, once) or write (new files and complete rewrites), \
          and run programs, builds and tests with bash ({shell}). Paths are relative to that folder; files outside it are \
          not reachable. Explore before you change, make the smallest change that does the job, and verify it by running \
-         something. Change files only when asked to.",
-        folder.display()
+         something. Change files only when asked to.\n\n{}\n\n{}\n\n{}",
+        folder.display(),
+        blablador_engine::prompt::CONTEXT_MANAGEMENT,
+        blablador_engine::prompt::RECOMMENDED_WORKFLOW,
+        blablador_engine::prompt::worktree_note(folder),
     )
 }
 
@@ -270,6 +273,7 @@ pub struct Screen {
     reasoning_before: String,
     round_reasoning: String,
     round_done: bool,
+    streamed: bool,
     shown: Instant,
 }
 
@@ -279,7 +283,7 @@ impl Screen {
             let r = reply.lock().unwrap();
             (r.content.clone(), r.reasoning.clone())
         };
-        Screen { chat, events, reply, cancel, before, round: String::new(), reasoning_before, round_reasoning: String::new(), round_done: false, shown: Instant::now() - STREAM_INTERVAL }
+        Screen { chat, events, reply, cancel, before, streamed: false, round: String::new(), reasoning_before, round_reasoning: String::new(), round_done: false, shown: Instant::now() - STREAM_INTERVAL }
     }
 
     fn show(&mut self, force: bool) {
@@ -292,6 +296,17 @@ impl Screen {
     }
 
     /// A new model request's first words: what the last one wrote stays.
+    fn start_reply(&mut self) {
+        if let Ok(r) = self.reply.lock() {
+            self.before = r.content.clone();
+            self.reasoning_before = r.reasoning.clone();
+        }
+        self.round.clear();
+        self.round_reasoning.clear();
+        self.round_done = false;
+        self.streamed = false;
+    }
+
     fn start_round(&mut self) {
         if self.round_done {
             let r = self.reply.lock().unwrap();
@@ -315,6 +330,7 @@ impl Screen {
 
 impl EngineEvents for Screen {
     fn text(&mut self, text: &str) {
+        self.streamed = true;
         self.start_round();
         self.round.push_str(text);
         self.redraw();
@@ -322,6 +338,7 @@ impl EngineEvents for Screen {
     }
 
     fn thinking(&mut self, text: &str) {
+        self.streamed = true;
         self.start_round();
         self.round_reasoning.push_str(text);
         self.redraw();
@@ -330,6 +347,21 @@ impl EngineEvents for Screen {
 
     fn end_reply(&mut self) {
         self.round_done = true;
+        self.show(true);
+    }
+
+    fn discard_reply(&mut self) {
+        if !self.streamed {
+            return;
+        }
+        self.streamed = false;
+        self.round.clear();
+        self.round_reasoning.clear();
+        self.round_done = false;
+        if let Ok(mut reply) = self.reply.lock() {
+            reply.content = self.before.clone();
+            reply.reasoning = self.reasoning_before.clone();
+        }
         self.show(true);
     }
 

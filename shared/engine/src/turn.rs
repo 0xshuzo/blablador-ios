@@ -49,6 +49,11 @@ pub trait Events {
     fn steer(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// A reply that was streamed is being thrown away and asked for again (a degenerate reply). Hosts that can
+    /// erase what they showed do; the rest leave it, and the notice that follows says why.
+    fn discard_reply(&mut self) {}
+    /// A new model reply is about to start streaming; hosts that track per-reply state reset it here.
+    fn start_reply(&mut self) {}
     /// Puts a question with a few options to the user and waits. None where there is nobody to ask.
     fn choose(&mut self, _question: &str, _options: &[String]) -> Option<String> {
         None
@@ -156,6 +161,53 @@ pub const EMPTY_REPLY: &str = "Your reply was empty. Answer, or call a tool to g
 
 /// The same call, with the same arguments, this many times in one message: the model is told so.
 const REPEAT_NOTE_AT: u32 = 3;
+/// Once an identical call has produced the same output this many times, the next one is not run: the model is
+/// told to use what it got or try something different. A successful edit or write resets the counts (progress).
+const REPEAT_BLOCK_AT: u32 = 3;
+
+/// How a call repeats across the turn: how many times in a row it gave the same output, and what that output was.
+#[derive(Debug, Default)]
+struct RepeatState {
+    count: u32,
+    last_hash: Option<u64>,
+}
+
+fn call_key(call: &ToolCall) -> String {
+    // Canonical JSON keeps whitespace inside string values while ignoring formatting differences.
+    let canonical =
+        crate::calls::parse_arguments(&call.arguments).map(|v| v.to_string()).unwrap_or_else(|_| call.arguments.split_whitespace().collect::<String>());
+    format!("{}\u{0}{canonical}", call.name)
+}
+
+/// Commands whose repetition is ordinary inspection rather than a stuck loop: git status/log/diff/add/commit
+/// (after splitting on shell separators, every part must be one of them). Not counted and never blocked.
+fn repeat_exempt(call: &ToolCall) -> bool {
+    if crate::calls::meant_tool(&call.name) != "bash" {
+        return false;
+    }
+    let args = crate::calls::parse_arguments(&call.arguments).unwrap_or_default();
+    let Some(command) = args["command"].as_str() else { return false };
+    let mut parts = 0usize;
+    for segment in command.split(['|', '&', ';', '\n']) {
+        let s = segment.trim();
+        if s.is_empty() {
+            continue;
+        }
+        parts += 1;
+        let ok = ["git status", "git log", "git diff", "git add", "git commit"].iter().any(|p| s == *p || s.starts_with(&format!("{p} ")));
+        if !ok {
+            return false;
+        }
+    }
+    parts > 0
+}
+
+fn output_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
 
 fn repeat_note(times: u32) -> String {
     format!(
@@ -166,6 +218,23 @@ fn repeat_note(times: u32) -> String {
 
 /// How long to wait before each new try of a request lost on the way.
 const RETRY_WAITS: [u64; 3] = [2, 5, 15];
+
+/// Whether BLA_TIMING turns on the timing lines on stderr.
+fn timing_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+fn timing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| timing_on(std::env::var("BLA_TIMING").ok().as_deref()))
+}
+
+/// Writes one timing line to stderr when BLA_TIMING is on; silent otherwise.
+fn timing(line: &str) {
+    if timing_enabled() {
+        eprintln!("[timing] {line}");
+    }
+}
 
 /// A request that failed on the way rather than by the server's decision, and is worth sending again.
 pub fn transient(error: &str) -> bool {
@@ -217,7 +286,11 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
     let mut steps = 0;
     let mut last_step = false;
     let mut nudged = false;
-    let mut repeats: HashMap<String, u32> = HashMap::new();
+    let mut repeats: HashMap<String, RepeatState> = HashMap::new();
+    let mut guard = crate::anomaly::Guard::new();
+    let mut length_think_retries = 0usize;
+    let mut length_think_off_used = 0usize;
+    let mut thinking_off_next = false;
     loop {
         if turn.cancel.load(Ordering::Relaxed) {
             return Err("cancelled".to_string());
@@ -237,7 +310,9 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
             let fresh = if last_step { None } else { host.schemas() };
             let messages = host.messages();
             let tools: &[Value] = if last_step { &[] } else { fresh.as_deref().unwrap_or(turn.schemas) };
-            let request = Request { model: turn.model, system: turn.system, messages, tools, effort: turn.effort };
+            let effort = if thinking_off_next { Some("off") } else { turn.effort };
+            thinking_off_next = false;
+            let request = Request { model: turn.model, system: turn.system, messages, tools, effort };
             let prompt_bytes = request.bytes(turn.provider.takes_reasoning(turn.model));
             let sent = Instant::now();
             let mut first: Option<Instant> = None;
@@ -245,6 +320,7 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
             // A request lost on the way — the connection dropped mid-answer, or a gateway answered 502, 503 or 504 —
             // is sent again rather than ending the turn. What the server refused (a 4xx, a rate limit) is not.
             let mut tries = 0;
+            events.start_reply();
             let reply = loop {
                 let reply = {
                     let mut on = |delta: Delta| {
@@ -291,6 +367,14 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
             events.usage(usage);
         }
         host.request_done(&RequestDone { usage: reply.usage.as_ref(), prompt_bytes, first, streaming, chars });
+        timing(&format!(
+            "llm model={} first_ms={} stream_ms={} chars={} prompt_bytes={}",
+            turn.model,
+            first.map(|d| d.as_millis()).unwrap_or(0),
+            streaming.as_millis(),
+            chars,
+            prompt_bytes
+        ));
         // A call written as text, because the server's tool parser missed it, is run as the call it is.
         if reply.message.tool_calls.is_empty() && !last_step && reply.finish != "cancelled" {
             let tools = host.tools();
@@ -299,16 +383,44 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
                 reply.message.content = rest;
             }
         }
-        let calls = reply.message.tool_calls.clone();
-        let empty = calls.is_empty() && reply.message.content.trim().is_empty();
-        host.push(reply.message);
         if reply.finish == "cancelled" {
+            let calls = reply.message.tool_calls.clone();
+            host.push(reply.message);
             answer_unrun(host, &calls, "Cancelled by the user.");
             return Err("cancelled".into());
         }
         // Cut off at the model's output limit: a call in it may have half its arguments, so none of them runs.
         // The model is told and goes on, in smaller pieces, bounded like any other continuation.
         if reply.finish == "length" {
+            let calls = reply.message.tool_calls.clone();
+            let visible = !reply.message.content.trim().is_empty();
+            // The output budget was spent while thinking and nothing visible came out: do not keep the empty
+            // shell or its truncated thinking. Ask for a visible result, then try once with reasoning off.
+            if calls.is_empty() && !visible && !reply.message.reasoning.trim().is_empty() {
+                if !last_step && length_think_retries < 1 {
+                    length_think_retries += 1;
+                    events.discard_reply();
+                    events.notice("↻ The reply hit the output limit while thinking; asking for a visible answer.");
+                    host.push(Message::harness_note(crate::anomaly::HINT_THINK_ONLY_LENGTH));
+                    guard = crate::anomaly::Guard::new();
+                    continue;
+                }
+                if !last_step && length_think_off_used < 1 {
+                    length_think_off_used += 1;
+                    thinking_off_next = true;
+                    events.discard_reply();
+                    events.notice("↻ No visible answer yet; retrying once with reasoning off.");
+                    host.push(Message::harness_note(crate::anomaly::HINT_THINKING_OFF));
+                    guard = crate::anomaly::Guard::new();
+                    continue;
+                }
+                reply.message.content = crate::anomaly::NO_CONTENT.into();
+                host.push(reply.message);
+                events.notice("The reply was cut off at the model's output limit without a visible answer.");
+                return Ok(());
+            }
+            reply.message.content = crate::anomaly::sanitize_text(&reply.message.content);
+            host.push(reply.message);
             answer_unrun(host, &calls, CUT_CALLS);
             if last_step || continuations >= turn.max_continuations {
                 events.notice("The reply was cut off at the model's output limit.");
@@ -317,17 +429,47 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
             continuations += 1;
             events.notice("↻ The reply was cut off at the model's output limit; asking it to go on.");
             if calls.is_empty() {
-                host.push(Message::user(CUT_TEXT));
+                host.push(Message::harness_note(CUT_TEXT));
             }
+            guard = crate::anomaly::Guard::new();
+            length_think_retries = 0;
+            length_think_off_used = 0;
             continue;
         }
+        // A degenerate reply (no visible answer, repeated lines, corrupted text, a tool call written as text) is
+        // not pushed to the conversation: it is asked for again with a short hint, within a small budget.
+        let known_names: Vec<String> = host.tools().iter().map(|t| t.name().to_string()).collect();
+        let known = |name: &str| {
+            let wanted = crate::calls::meant_tool(name);
+            known_names.iter().any(|k| k.eq_ignore_ascii_case(name) || crate::calls::meant_tool(k) == wanted)
+        };
+        match crate::anomaly::check_known(&mut reply.message, &reply.finish, &mut guard, &known) {
+            crate::anomaly::Check::Retry { hint, tag } if !last_step => {
+                events.discard_reply();
+                events.notice(&format!("↻ {}", crate::anomaly::notice_for(tag)));
+                host.push(Message::harness_note(hint));
+                continue;
+            }
+            _ => {}
+        }
+        let calls = reply.message.tool_calls.clone();
+        let empty = calls.is_empty() && reply.message.content.trim().is_empty();
         // An empty reply (no text, no calls) is no answer: asked once to give one, then taken as the end.
         if empty && !nudged && !last_step {
             nudged = true;
+            events.discard_reply();
             events.notice("↻ The model sent an empty reply; asking it again.");
-            host.push(Message::user(EMPTY_REPLY));
+            host.push(Message::harness_note(EMPTY_REPLY));
             continue;
         }
+        if empty {
+            // Some chat templates reject an assistant message with neither text nor calls.
+            reply.message.content = crate::anomaly::NO_CONTENT.into();
+        }
+        host.push(reply.message);
+        guard = crate::anomaly::Guard::new();
+        length_think_retries = 0;
+        length_think_off_used = 0;
         if last_step && !calls.is_empty() {
             answer_unrun(host, &calls, "Not run: the step budget for this message is used up.");
             events.notice(&format!("Stopped after {steps} steps. Say \"continue\" to go on."));
@@ -361,13 +503,14 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
 
 /// Decides each call in order (asking the user where needed), then runs them: reads in parallel, the rest one by
 /// one. Every call gets its answer in the conversation.
-fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall], cancel: &AtomicBool, repeats: &mut HashMap<String, u32>) {
+fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall], cancel: &AtomicBool, repeats: &mut HashMap<String, RepeatState>) {
     struct Job {
         index: usize,
         tool: Arc<dyn Tool>,
         args: Value,
     }
     let mut outputs: Vec<Option<ToolOutput>> = vec![None; calls.len()];
+    let mut blocked: Vec<bool> = vec![false; calls.len()];
     let mut jobs: Vec<Job> = Vec::new();
     for (index, call) in calls.iter().enumerate() {
         if let Some(output) = host.intercept(call) {
@@ -388,6 +531,20 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
                 continue;
             }
         };
+        // An identical call whose output has not changed three times in a row is not worth running again: the
+        // model is told so instead, and has to use the output it has or change its approach.
+        let key = call_key(call);
+        if !repeat_exempt(call) {
+            if let Some(state) = repeats.get(&key).filter(|state| state.count >= REPEAT_BLOCK_AT) {
+                outputs[index] = Some(ToolOutput::err(format!(
+                    "Not run: you have already made this exact call {} times and it gave the same output each time. Use what it \
+                     gave you, try something different, or tell the user what is in the way.",
+                    state.count
+                )));
+                blocked[index] = true;
+                continue;
+            }
+        }
         let allowed = match host.pre_tool(tool.as_ref(), &mut args) {
             Decision::Allow => true,
             Decision::Deny(reason) => {
@@ -432,6 +589,7 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
             host.tool_started(job.tool.as_ref(), &job.args);
         }
         let ctx = ToolCtx { cwd: &cwd, cancel };
+        let tool_started = Instant::now();
         let results: Vec<ToolOutput> = if batch.len() == 1 {
             vec![host.run_one(batch[0].tool.as_ref(), &batch[0].args, &ctx, events)]
         } else {
@@ -440,7 +598,9 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
                 handles.into_iter().map(|h| h.join().unwrap_or_else(|_| ToolOutput::err("The tool crashed."))).collect()
             })
         };
+        let tool_ms = tool_started.elapsed().as_millis();
         for (job, mut output) in batch.iter().zip(results) {
+            timing(&format!("tool {} ms={} ok={}", job.tool.name(), tool_ms, !output.is_error));
             host.post_tool(job.tool.as_ref(), &job.args, &mut output);
             events.tool_end(job.tool.name(), &output);
             outputs[job.index] = Some(output);
@@ -451,21 +611,40 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
         }
     }
 
-    for (call, output) in calls.iter().zip(outputs) {
+    let mut progress = false;
+    for (index, (call, output)) in calls.iter().zip(outputs).enumerate() {
         let images = output.as_ref().map(|o| o.images.clone()).unwrap_or_default();
+        let failed = output.as_ref().is_some_and(|o| o.is_error);
+        if !failed && matches!(crate::calls::meant_tool(&call.name).as_str(), "edit" | "write") {
+            progress = true;
+        }
         let mut content = match output {
             Some(o) if o.is_error && !o.content.starts_with("Error") => format!("Error: {}", o.content),
             Some(o) => o.content,
             None => "Cancelled by the user.".into(),
         };
-        let seen = repeats.entry(format!("{}\u{0}{}", call.name, call.arguments.split_whitespace().collect::<String>())).or_default();
-        *seen += 1;
-        if *seen >= REPEAT_NOTE_AT {
-            content.push_str(&repeat_note(*seen));
+        // A blocked call is not a new output: its state stays as it was, so the next identical call is blocked too.
+        // Exempt git inspection commands are not counted at all.
+        if !blocked[index] && !repeat_exempt(call) {
+            let hash = output_hash(&content);
+            let state = repeats.entry(call_key(call)).or_default();
+            if state.last_hash == Some(hash) {
+                state.count += 1;
+            } else {
+                state.count = 1;
+                state.last_hash = Some(hash);
+            }
+            if state.count >= REPEAT_NOTE_AT {
+                content.push_str(&repeat_note(state.count));
+            }
         }
         let mut message = Message::tool(&call.id, content);
         message.images = images;
         host.push(message);
+    }
+    // A successful change to the workspace is progress: the same call may now give a different answer.
+    if progress {
+        repeats.clear();
     }
 }
 
@@ -481,6 +660,7 @@ mod tests {
     struct Script {
         replies: Mutex<Vec<(Message, &'static str)>>,
         seen: Mutex<Vec<Vec<Message>>>,
+        efforts: Mutex<Vec<Option<String>>>,
     }
 
     impl Provider for Script {
@@ -489,6 +669,7 @@ mod tests {
         }
         fn stream(&self, request: &Request, on: &mut dyn FnMut(Delta), _cancel: &AtomicBool) -> Result<Reply, String> {
             self.seen.lock().unwrap().push(request.messages.to_vec());
+            self.efforts.lock().unwrap().push(request.effort.map(String::from));
             let mut replies = self.replies.lock().unwrap();
             let (message, finish) = if replies.is_empty() { (Message::assistant_text("done"), "stop") } else { replies.remove(0) };
             on(Delta::Text(&message.content));
@@ -566,7 +747,7 @@ mod tests {
     }
 
     fn turn(replies: Vec<(Message, &'static str)>, budget: usize) -> (Host, Screen, Vec<Vec<Message>>) {
-        let provider = Script { replies: Mutex::new(replies), seen: Mutex::new(Vec::new()) };
+        let provider = Script { replies: Mutex::new(replies), seen: Mutex::new(Vec::new()), efforts: Mutex::new(Vec::new()) };
         let mut host = Host { messages: vec![Message::user("hi")], tools: vec![Arc::new(Echo)], cwd: std::env::temp_dir() };
         let mut screen = Screen::default();
         let cancel = AtomicBool::new(false);
@@ -606,7 +787,8 @@ mod tests {
     fn an_empty_reply_is_asked_again_once() {
         let (host, _, seen) = turn(vec![(Message::assistant_text(""), "stop"), (Message::assistant_text(" "), "stop")], MAX_STEPS);
         assert_eq!(seen.len(), 2, "nudged once, then taken as the end");
-        assert_eq!(host.messages[2].content, EMPTY_REPLY);
+        assert_eq!(host.messages[1].content, EMPTY_REPLY, "the empty shell is not kept");
+        assert_eq!(host.messages.last().unwrap().content, crate::anomaly::NO_CONTENT);
     }
 
     #[test]
@@ -618,6 +800,92 @@ mod tests {
         assert!(host.messages.iter().any(|m| m.content.contains("made this exact call 3 times")));
         assert!(screen.0.last().unwrap().starts_with("Stopped after 4 steps"));
         assert_eq!(host.messages.last().unwrap().content, "Not run: the step budget for this message is used up.");
+    }
+
+    #[test]
+    fn a_degenerate_reply_is_not_kept_and_asked_again() {
+        let spam = "the same line\n".repeat(20);
+        let (host, screen, seen) = turn(vec![(Message::assistant_text(&spam), "stop"), (Message::assistant_text("fixed"), "stop")], MAX_STEPS);
+        assert_eq!(seen.len(), 2, "the degenerate reply was asked for again");
+        assert!(!host.messages.iter().any(|m| m.content.contains("the same line")), "it never entered the conversation");
+        assert!(host.messages.iter().any(|m| m.content == crate::anomaly::HINT_REPETITION), "the retry carried a hint");
+        assert_eq!(host.messages.last().unwrap().content, "fixed");
+        assert!(screen.0.iter().any(|l| l.contains("repeated itself")), "{:?}", screen.0);
+    }
+
+    #[test]
+    fn a_literal_hermes_tool_call_is_rebuilt_and_run() {
+        let text = Message::assistant_text("Let me look.\n<tool_call>Echo\n<arg_key>text</arg_key>\n<arg_value>y</arg_value>\n</tool_call>");
+        let (host, _, _) = turn(vec![(text, "stop")], MAX_STEPS);
+        assert_eq!(host.messages[1].content, "Let me look.");
+        assert_eq!(host.messages[1].tool_calls.len(), 1);
+        assert_eq!(host.messages[1].tool_calls[0].name, "Echo");
+        assert_eq!(host.messages[2].content, "echo y");
+    }
+
+    #[test]
+    fn a_thinking_only_cut_off_reply_retries_with_reasoning_off() {
+        let thinking_only = |n: usize| Message { role: "assistant".into(), reasoning: format!("thinking {n}"), ..Default::default() };
+        let provider = Script {
+            replies: Mutex::new(vec![(thinking_only(1), "length"), (thinking_only(2), "length"), (Message::assistant_text("answer"), "stop")]),
+            seen: Mutex::new(Vec::new()),
+            efforts: Mutex::new(Vec::new()),
+        };
+        let mut host = Host { messages: vec![Message::user("hi")], tools: vec![Arc::new(Echo)], cwd: std::env::temp_dir() };
+        let cancel = AtomicBool::new(false);
+        let settings =
+            Turn { provider: &provider, model: "m", system: "", effort: None, schemas: &[], budget: 10, max_continuations: MAX_CONTINUATIONS, cancel: &cancel };
+        let mut screen = Screen::default();
+        run(&settings, &mut host, &mut screen).unwrap();
+        let seen = provider.seen.into_inner().unwrap();
+        let efforts = provider.efforts.into_inner().unwrap();
+        assert_eq!(seen.len(), 3, "two guided retries, then the answer");
+        assert_eq!(efforts[2].as_deref(), Some("off"), "the last retry turns reasoning off");
+        assert!(host.messages.iter().any(|m| m.content == crate::anomaly::HINT_THINK_ONLY_LENGTH));
+        assert_eq!(host.messages.last().unwrap().content, "answer");
+    }
+
+    #[test]
+    fn an_identical_call_with_unchanged_output_is_eventually_blocked() {
+        let replies = (0..5).map(|_| (call("echo", r#"{"text": "same"}"#), "tool_calls")).collect();
+        let (host, screen, _) = turn(replies, 10);
+        let results: Vec<&str> = host.messages.iter().filter(|m| m.role == "tool").map(|m| m.content.as_str()).collect();
+        assert_eq!(results.len(), 5, "every call still gets an answer");
+        assert_eq!(results.iter().filter(|r| r.contains("echo same")).count(), 3, "only the first three ran");
+        assert!(results[3].contains("Not run: you have already made this exact call 3 times"), "{}", results[3]);
+        assert!(results[2].contains("made this exact call 3 times"), "the third run is noted");
+        assert!(screen.0.iter().any(|l| l.starts_with("start echo")), "the tool ran at least once");
+    }
+
+    #[test]
+    fn call_key_keeps_whitespace_inside_string_values() {
+        let a = ToolCall { id: "a".into(), name: "bash".into(), arguments: r#"{"command":"echo 'a b'"}"#.into() };
+        let b = ToolCall { id: "b".into(), name: "bash".into(), arguments: r#"{"command":"echo 'ab'"}"#.into() };
+        assert_ne!(call_key(&a), call_key(&b));
+        let c = ToolCall { id: "c".into(), name: "bash".into(), arguments: r#"{ "command" : "echo 'a b'" }"#.into() };
+        assert_eq!(call_key(&a), call_key(&c), "formatting differences still share a key");
+    }
+
+    #[test]
+    fn timing_is_opt_in() {
+        assert!(timing_on(Some("1")) && timing_on(Some("true")) && timing_on(Some("on")));
+        assert!(!timing_on(None) && !timing_on(Some("0")) && !timing_on(Some("off")));
+    }
+
+    #[test]
+    fn repeated_git_inspection_is_not_blocked() {
+        let call_git = || {
+            let mut m = Message::assistant_text("");
+            m.tool_calls = vec![ToolCall {
+                id: format!("g{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+                name: "bash".into(),
+                arguments: r#"{"command":"git status"}"#.into(),
+            }];
+            m
+        };
+        let replies = (0..5).map(|_| (call_git(), "tool_calls")).collect();
+        let (host, _, _) = turn(replies, 10);
+        assert!(!host.messages.iter().any(|m| m.content.contains("Not run")), "git status is exempt from repeat blocking");
     }
 
     #[test]
@@ -640,7 +908,7 @@ mod tests {
                 Decision::Ask("it may".into())
             }
         }
-        let provider = Script { replies: Mutex::new(vec![(call("echo", "{}"), "tool_calls")]), seen: Mutex::new(Vec::new()) };
+        let provider = Script { replies: Mutex::new(vec![(call("echo", "{}"), "tool_calls")]), seen: Mutex::new(Vec::new()), efforts: Mutex::new(Vec::new()) };
         let mut host = Asks(Host { messages: vec![Message::user("hi")], tools: vec![Arc::new(Echo)], cwd: std::env::temp_dir() });
         let cancel = AtomicBool::new(false);
         let settings = Turn { provider: &provider, model: "m", system: "", effort: None, schemas: &[], budget: 10, max_continuations: 2, cancel: &cancel };
