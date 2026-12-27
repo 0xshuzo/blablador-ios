@@ -11,7 +11,7 @@ blablador-engine = { path = "../shared/engine" }
 blablador-vault = { path = "../shared/vault" }
 # "clipboard" and "links" are off in eframe 0.38 unless asked for: without them egui-winit keeps a private
 # clipboard (Ctrl+V pastes nothing from the system) and never opens a browser ("Get a Blablador API key" did nothing).
-keyring = "4"
+keyring = { version = "5.0.0-alpha.2", default-features = false, features = ["keychain", "windows", "android", "keyutils"] }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "wgpu", "wayland", "x11", "persistence"] }
 # egui 0.38 ships its emoji fonts only with this feature; without them Linux, which has no emoji font we load, shows squares.
 egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
