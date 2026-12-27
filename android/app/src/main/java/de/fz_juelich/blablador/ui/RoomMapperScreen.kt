@@ -48,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -132,12 +133,12 @@ fun RoomMapperScreen(vm: ChatViewModel, onClose: () -> Unit) {
         }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { it.forEach { uri -> add(uri) } }
-    var cameraUri by remember { mutableStateOf<Uri?>(null) }
-    var cameraFile by remember { mutableStateOf<String?>(null) }
+    var cameraUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var cameraFile by rememberSaveable { mutableStateOf<String?>(null) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
         val name = cameraFile
         if (taken) cameraUri?.let { add(it, name) }
-        else if (name != null) scope.launch(Dispatchers.IO) { EncryptedStorage.clearCameraFile(context, name) }
+        if (!taken || cameraUri == null) if (name != null) EncryptedStorage.clearCameraFile(context, name)
         cameraFile = null
     }
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
@@ -189,7 +190,7 @@ fun RoomMapperScreen(vm: ChatViewModel, onClose: () -> Unit) {
                 OutlinedButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) { Text("Add photos") }
                 OutlinedButton(onClick = {
                     EncryptedStorage.clearCameraCache(context)
-                    val file = File(context.cacheDir, "camera").apply { mkdirs() }.let { File(it, "room.jpg") }
+                    val file = File(context.cacheDir, "camera").apply { mkdirs() }.let { File(it, "room-${java.util.UUID.randomUUID()}.jpg") }
                     cameraFile = file.name
                     cameraUri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
                     camera.launch(cameraUri!!)

@@ -140,6 +140,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -938,8 +939,8 @@ private fun Composer(
     }
 
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(4)) { uris -> uris.forEach { addPhoto(it) } }
-    var cameraUri by remember { mutableStateOf<Uri?>(null) }
-    var cameraFile by remember { mutableStateOf<String?>(null) }
+    var cameraUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var cameraFile by rememberSaveable { mutableStateOf<String?>(null) }
     var scanning by remember { mutableStateOf(false) }
     var scanChoice by remember { mutableStateOf(false) }
 
@@ -964,7 +965,9 @@ private fun Composer(
         // A picture taken for scanning is read into text instead of attached.
         val name = cameraFile
         if (taken) cameraUri?.let { if (scanning) scanImage(it, "Scanned text", name) else addPhoto(it, name) }
-        else if (name != null) scope.launch(Dispatchers.IO) { EncryptedStorage.clearCameraFile(context, name) }
+        // If the activity was recreated the URI can be missing; still remove the temp capture. Direct delete so
+        // it cannot be cancelled with the composition.
+        if (!taken || cameraUri == null) if (name != null) EncryptedStorage.clearCameraFile(context, name)
         cameraFile = null
         scanning = false
     }
@@ -1125,7 +1128,7 @@ private fun Composer(
             when (action) {
                 PanelAction.Camera -> {
                     EncryptedStorage.clearCameraCache(context)
-                    val file = File(context.cacheDir, "camera").apply { mkdirs() }.let { File(it, "photo.jpg") }
+                    val file = File(context.cacheDir, "camera").apply { mkdirs() }.let { File(it, "photo-${java.util.UUID.randomUUID()}.jpg") }
                     cameraFile = file.name
                     cameraUri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
                     camera.launch(cameraUri!!)
@@ -1180,7 +1183,7 @@ private fun Composer(
                 if (context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)) TextButton(onClick = {
                     scanChoice = false; scanning = true
                     EncryptedStorage.clearCameraCache(context)
-                    val file = File(context.cacheDir, "camera").apply { mkdirs() }.let { File(it, "scan.jpg") }
+                    val file = File(context.cacheDir, "camera").apply { mkdirs() }.let { File(it, "scan-${java.util.UUID.randomUUID()}.jpg") }
                     cameraFile = file.name
                     cameraUri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
                     camera.launch(cameraUri!!)
