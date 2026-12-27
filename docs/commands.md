@@ -45,6 +45,7 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/safe` | — | `/default` | — | — | Return to default approval behavior. |
 | `/goal` | Yes | — | Yes | Yes | Use `/goal TEXT` to start. In apps, use the banner to end a goal. |
 | `/plan` | Plan card | — | Plan card | Plan card | Display progress. The CLI's plan permission mode (Shift+Tab) is separate. |
+| `/tasks` | Yes | — | Yes | Yes | **Different effect.** The CLI shows the agent's task list (`task_create`/`task_get`/`task_update`/`task_list`); the apps open scheduled tasks. |
 | `/decide` | Yes | — | Yes | Yes | CLI asks questions in sequence. The apps open the Clef form. |
 | `/audit` | via bla | via bla | — | — | A GUI starts its own audit and renders its events; one started elsewhere is that one's to show and stop. |
 | `/lean` | — | — | — | — | CLI only: what is installed for Lean's tools; `/lean setup FOLDER` installs Lean and Mathlib there. The apps reach it as `/proof setup`. |
@@ -79,7 +80,7 @@ platform integrations and alternate names for CLI features.
 | `/images` `/python` `/calendar` | Yes | — | Yes | Yes | Toggle tools. `/images` differs from `/image`. |
 | `/knowledge` | Yes | Yes | Yes | Yes | Manage or select knowledge bases. |
 | `/connect` | Yes | Yes | Yes | Yes | Open connected tools. |
-| `/permissions` `/tasks` | Yes | — | Yes | Yes | Open permissions or scheduled tasks. |
+| `/permissions` | Yes | — | Yes | Yes | Open permissions. |
 | `/room` `/proteins` | Yes | Yes | Yes | Yes | Open dedicated service panels. |
 | `/folder` | Yes | Yes | — | — | Native Mac workspace tools vs. desktop shell working folder. Both GUIs also have an "Agent mode" toolbar button that picks the folder, or stops working in it. In a normal chat both give the model `work_on_folder`: when a request needs files or commands it asks, and a card (desktop: a dialog) offers *Use this folder* (the folder the model named if it exists, else the last agent folder), *Choose another…* or *Not now*. Only a yes turns agent mode on, as the button would (on the desktop agent mode is app-wide), and carries on with the same request; *Not now* tells the model to answer without files. Never on iPhone, iPad or Android. |
 | `/telegram` | Settings | Yes | Settings | Yes | Computers configure the service. Mobile clients explain setup and open the bot. |

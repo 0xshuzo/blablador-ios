@@ -28,6 +28,11 @@ fn bash_timeout(args: &Value) -> u64 {
     args["timeout"].as_u64().unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT)
 }
 
+/// Whether the background-job limit is reached.
+fn at_background_limit(running: usize) -> bool {
+    running >= jobs::MAX_BACKGROUND
+}
+
 /// One POSIX shell argument, single-quoted with embedded quotes escaped.
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
@@ -55,13 +60,13 @@ impl Tool for Bash {
         "bash"
     }
     fn description(&self) -> &str {
-        "Run a shell command in the working directory and get its output and exit code. On Unix a successful `cd` persists for later calls. Keep the working directory inside the project. Long output keeps its start and end (2000 lines or 50 KB in all), and the whole of it is saved to a file whose path the result gives. Default timeout 600 s; a timeout you give is used as given. Not for interactive programs. To find files or text use glob and grep, to see a file use read, not find, grep, cat or sed."
+        "Run a shell command in the working directory and get its output and exit code. On Unix a successful `cd` persists for later calls. Keep the working directory inside the project. Long output keeps its start and end (2000 lines or 50 KB in all), and the whole of it is saved to a file whose path the result gives. Default timeout 600 s; a timeout you give is used as given; for a background run the default timeout is unlimited — pass timeout explicitly for a hard kill. Not for interactive programs. To find files or text use glob and grep, to see a file use read, not find, grep, cat or sed."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
             "command": {"type": "string"},
-            "timeout": {"type": "integer", "description": "Seconds, default 600; an explicit value is used as given"},
-            "run_in_background": {"type": "boolean", "description": "Start it and carry on without waiting. It becomes a background job: it says here when it ends, bash_output reads it meanwhile by job id, bash_kill stops it, and /jobs shows it."}
+            "timeout": {"type": "integer", "description": "Seconds: default 600 for a foreground command and unlimited for a background one; an explicit value is used as given (up to 2147483)"},
+            "run_in_background": {"type": "boolean", "description": "Start it and carry on without waiting. It becomes a background job: it says here when it ends, bash_output reads it meanwhile by job id, bash_kill stops it, and /jobs shows it. The default timeout is unlimited; pass timeout explicitly for a hard kill."}
         }, "required": ["command"]})
     }
     fn kind(&self, _args: &Value) -> Kind {
@@ -79,6 +84,16 @@ impl Tool for Bash {
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
         let Some(command) = args["command"].as_str().filter(|c| !c.trim().is_empty()) else { return ToolOutput::err("Give a command.") };
         let seconds = bash_timeout(args);
+        let background = args["run_in_background"].as_bool().unwrap_or(false);
+        let explicit_timeout = args["timeout"].as_u64().map(|t| t.clamp(1, MAX_TIMEOUT));
+        // Every new shell counts, foreground or background: a foreground command can leave a lingering process
+        // group behind just as a background one can.
+        if at_background_limit(crate::jobs::table().running_background_shells()) {
+            return ToolOutput::err(format!(
+                "At most {} shell jobs may run in the background at once; wait for one to end or stop one with bash_kill first.",
+                jobs::MAX_BACKGROUND
+            ));
+        }
         let name = util::clip(command.trim().lines().next().unwrap_or(command), 30).to_string();
         let background = args["run_in_background"].as_bool().unwrap_or(false);
         // A successful foreground command leaves the session in the directory it ended in: on Unix the command
@@ -115,10 +130,33 @@ impl Tool for Bash {
                 return ToolOutput::err(e);
             }
         };
+        // Watch this job's log cap independently of screen polling: a foreground command may block without any
+        // draw, and a detached job may run without the TUI.
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if !crate::jobs::table().job_running(id) {
+                return;
+            }
+            crate::jobs::table().enforce_cap(id);
+        });
         // Asked to be left running: hand back the job and carry on, without waiting at all.
-        if args["run_in_background"].as_bool().unwrap_or(false) {
+        if background {
             if let Some(me) = crate::registry::self_id() {
                 crate::jobs::table().notify(id, &me);
+            }
+            // A background job has no default timeout; an explicit one kills it (and its process group).
+            if let Some(limit) = explicit_timeout {
+                let started = std::time::Instant::now();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if !crate::jobs::table().job_running(id) {
+                        return;
+                    }
+                    if started.elapsed() >= Duration::from_secs(limit) {
+                        let _ = crate::jobs::table().kill(id);
+                        return;
+                    }
+                });
             }
             let pid = crate::jobs::table().pid_of(id).map(|p| format!(" (pid {p})")).unwrap_or_default();
             return ToolOutput::ok(format!(
@@ -248,7 +286,7 @@ impl Tool for JobStatus {
         Kind::Read
     }
     fn run(&self, args: &Value, _: &ToolCtx) -> ToolOutput {
-        let wanted = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from).or_else(|| args["id"].as_u64().map(|n| n.to_string()));
+        let wanted = id_string(args);
         match wanted {
             None => ToolOutput::ok(job_list()),
             Some(id) => match job_progress(&id) {
@@ -266,7 +304,8 @@ fn job_list() -> String {
     let jobs = jobs::table().all();
     for j in &jobs {
         let state = if j.running { "running" } else { "finished" };
-        lines.push(format!("job {}  {}  {state}  {}s  {}  ({})", j.id, j.sort.label(), j.seconds, util::clip(&j.name, 60), util::clip(&j.status, 80)));
+        let agent = j.agent.as_deref().map(|a| format!("  agent {a}")).unwrap_or_default();
+        lines.push(format!("job {}  {}  {state}  {}s  {}  ({}){agent}", j.id, j.sort.label(), j.seconds, util::clip(&j.name, 60), util::clip(&j.status, 80)));
     }
     // Agents that are not a job of this process: a team's members, and agents idle between messages.
     for a in crate::registry::mine() {
@@ -287,7 +326,8 @@ fn job_list() -> String {
 fn job_progress(id: &str) -> Result<String, String> {
     if let Some(n) = id.trim_start_matches('#').parse::<usize>().ok() {
         let j = jobs::table().all().into_iter().find(|j| j.id == n).ok_or(format!("There is no job {n}; job_status with no id lists them."))?;
-        let head = format!("job {}  {}  {}  {}s  {}", j.id, j.sort.label(), if j.running { "running" } else { "finished" }, j.seconds, j.name);
+        let agent_line = j.agent.as_deref().map(|a| format!("agent @{} ({a})\n", crate::registry::find(a).map(|x| if x.name.is_empty() { x.kind.label().to_string() } else { x.name }).unwrap_or_else(|| "agent".into()))).unwrap_or_default();
+        let head = format!("job {}  {}  {}  {}s  {}\n{agent_line}", j.id, j.sort.label(), if j.running { "running" } else { "finished" }, j.seconds, j.name);
         let body = match j.sort {
             jobs::Sort::Agent => j.agent.as_deref().map(|a| crate::registry::steps_of(a, 30)).unwrap_or_default(),
             jobs::Sort::Audit => crate::audit::progress_of_mine().or_else(|| jobs::table().peek(n, 30)).unwrap_or_default(),
@@ -304,9 +344,22 @@ fn job_progress(id: &str) -> Result<String, String> {
     Ok(format!("agent {}  @{}  {}  {}\n{}", a.id, a.name, a.kind.label(), a.state.label(), crate::registry::steps_of(&a.id, 30)))
 }
 
+/// The first of `id`, `task_id` or `taskId` with a usable value, as a string.
+fn id_string(args: &Value) -> Option<String> {
+    ["id", "task_id", "taskId"].iter().find_map(|key| match args.get(*key) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
 /// A background job's id, however the model spelled it.
 fn id_arg(args: &Value) -> Option<usize> {
-    args["id"].as_u64().map(|i| i as usize).or_else(|| args["id"].as_str().and_then(|s| s.trim().parse().ok()))
+    let raw = id_string(args)?;
+    if let Ok(id) = raw.trim_start_matches('#').parse::<usize>() {
+        return Some(id);
+    }
+    crate::jobs::table().all().into_iter().find(|j| j.agent.as_deref() == Some(raw.trim())).map(|j| j.id)
 }
 
 /// Reads a background job. Here beside `bash` rather than in its own plugin: starting a command and seeing
@@ -537,6 +590,30 @@ mod tests {
         let out = read.run(&json!({"path": "a/b.txt", "offset": 2}), &ctx);
         assert_eq!(out.content, "     2\tthere\n");
         assert!(read.run(&json!({"path": "a"}), &ctx).content.contains("b.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn background_limit_helper() {
+        assert!(at_background_limit(jobs::MAX_BACKGROUND));
+        assert!(!at_background_limit(jobs::MAX_BACKGROUND - 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_job_with_an_explicit_timeout_is_stopped() {
+        let cancel = AtomicBool::new(false);
+        let dir = temp();
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let started = Bash.run(&json!({"command": "sleep 5", "run_in_background": true, "timeout": 1}), &ctx);
+        assert!(!started.is_error, "{}", started.content);
+        let id: usize = started.content.split("Started job ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok()).expect("job id in result");
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while crate::jobs::table().job_running(id) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!crate::jobs::table().job_running(id), "the explicit timeout stopped the background job");
+        let _ = crate::jobs::table().kill(id);
         let _ = std::fs::remove_dir_all(dir);
     }
 

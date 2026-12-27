@@ -44,6 +44,48 @@ enum KeychainHelper {
         // hundred times better than a key that is gone, and the next save updates in place.
         if Keychain.update(attributes) != errSecSuccess { _ = Keychain.add(attributes) }
     }
+
+    static func isNotFound(_ status: OSStatus) -> Bool {
+        status == errSecItemNotFound
+    }
+
+    /// Reads a security-decision value from the data-protection keychain only (no login-keychain fallback).
+    static func readProtected(_ account: String) -> (status: OSStatus, value: String?) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        let (status, data) = Keychain.copyProtected(query)
+        guard status == errSecSuccess else { return (status, nil) }
+        return (status, data.flatMap { String(data: $0, encoding: .utf8) })
+    }
+
+    /// Writes a security-decision value to the data-protection keychain only; empty removes it.
+    static func saveProtected(_ value: String, for account: String) -> OSStatus {
+        var attributes: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        guard !value.isEmpty else { return Keychain.deleteProtected(attributes) }
+        attributes[kSecValueData as String] = Data(value.utf8)
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let update = Keychain.updateProtected(attributes)
+        if update == errSecSuccess || update != errSecItemNotFound { return update }
+        return Keychain.addProtected(attributes)
+    }
+
+    static func deleteProtected(_ account: String) -> OSStatus {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        return Keychain.deleteProtected(query)
+    }
 }
 
 /// SecItem calls that, on the Mac, use the data protection keychain (the iOS-style one, shared through the app
@@ -186,6 +228,76 @@ enum Keychain {
         SecItemDelete(modern(query) as CFDictionary)
 #endif
         SecItemDelete(query as CFDictionary)
+    }
+
+    /// The data-protection keychain only: no fallback to, and no migration from, the file-based login keychain.
+    /// Used for security decisions (the CLI consent flag) that a same-user process could otherwise forge by
+    /// adding an ordinary login-keychain item.
+    static func copyProtected(_ query: [String: Any]) -> (status: OSStatus, data: Data?) {
+        var item: CFTypeRef?
+#if os(macOS)
+        guard useKeychain else {
+            memory.lock()
+            defer { memory.unlock() }
+            let data = memoryItems[name(query)]
+            return (data != nil ? errSecSuccess : errSecItemNotFound, data)
+        }
+        let status = SecItemCopyMatching(modern(query) as CFDictionary, &item)
+        return (status, item as? Data)
+#else
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
+#endif
+    }
+
+    static func addProtected(_ attributes: [String: Any]) -> OSStatus {
+#if os(macOS)
+        guard useKeychain else {
+            guard let data = attributes[kSecValueData as String] as? Data else { return errSecParam }
+            memory.lock()
+            memoryItems[name(attributes)] = data
+            memory.unlock()
+            return errSecSuccess
+        }
+        return SecItemAdd(modern(attributes) as CFDictionary, nil)
+#else
+        return SecItemAdd(attributes as CFDictionary, nil)
+#endif
+    }
+
+    static func updateProtected(_ attributes: [String: Any]) -> OSStatus {
+        var changes = attributes
+        var lookup = attributes
+        lookup.removeValue(forKey: kSecAttrAccessible as String)
+        lookup.removeValue(forKey: kSecValueData as String)
+#if os(macOS)
+        guard useKeychain else {
+            guard let data = attributes[kSecValueData as String] as? Data else { return errSecParam }
+            memory.lock()
+            defer { memory.unlock() }
+            guard memoryItems[name(lookup)] != nil else { return errSecItemNotFound }
+            memoryItems[name(lookup)] = data
+            return errSecSuccess
+        }
+        return SecItemUpdate(modern(lookup) as CFDictionary, changes as CFDictionary)
+#else
+        return SecItemUpdate(lookup as CFDictionary, changes as CFDictionary)
+#endif
+    }
+
+    static func deleteProtected(_ query: [String: Any]) -> OSStatus {
+#if os(macOS)
+        guard useKeychain else {
+            memory.lock()
+            defer { memory.unlock() }
+            let before = memoryItems.count
+            for key in memoryItems.keys where matches(key, query) { memoryItems.removeValue(forKey: key) }
+            return memoryItems.count < before ? errSecSuccess : errSecItemNotFound
+        }
+        return SecItemDelete(modern(query) as CFDictionary)
+#else
+        return SecItemDelete(query as CFDictionary)
+#endif
     }
 }
 

@@ -208,6 +208,15 @@ fn repeat_exempt(call: &ToolCall) -> bool {
     parts > 0
 }
 
+/// Whether `BLA_REPEAT_GUARD_OBSERVE` makes the repeat guard only log what it would do.
+fn repeat_observe_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+fn repeat_observe() -> bool {
+    repeat_observe_on(std::env::var("BLA_REPEAT_GUARD_OBSERVE").ok().as_deref())
+}
+
 fn output_hash(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -542,13 +551,18 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
         let key = call_key(call);
         if !repeat_exempt(call) {
             if let Some(state) = repeats.get(&key).filter(|state| state.count >= REPEAT_BLOCK_AT) {
-                outputs[index] = Some(ToolOutput::err(format!(
-                    "Not run: you have already made this exact call {} times and it gave the same output each time. Use what it \
-                     gave you, try something different, or tell the user what is in the way.",
-                    state.count
-                )));
-                blocked[index] = true;
-                continue;
+                if repeat_observe() {
+                    eprintln!("[repeat-guard][observe] tag=block tool={} count={} args={}", call.name, state.count, crate::util::clip(&call.arguments, 120));
+                    blocked[index] = true;
+                } else {
+                    outputs[index] = Some(ToolOutput::err(format!(
+                        "Not run: you have already made this exact call {} times and it gave the same output each time. Use what it \
+                         gave you, try something different, or tell the user what is in the way.",
+                        state.count
+                    )));
+                    blocked[index] = true;
+                    continue;
+                }
             }
         }
         jobs.push(Job { index, tool, args });
@@ -664,7 +678,11 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
                 state.last_hash = Some(hash);
             }
             if state.count >= REPEAT_NOTE_AT {
-                content.push_str(&repeat_note(state.count));
+                if repeat_observe() {
+                    eprintln!("[repeat-guard][observe] tag=note tool={} count={} args={}", call.name, state.count, crate::util::clip(&call.arguments, 120));
+                } else {
+                    content.push_str(&repeat_note(state.count));
+                }
             }
         }
         let mut message = Message::tool(&call.id, content);
@@ -893,6 +911,12 @@ mod tests {
         assert_ne!(call_key(&a), call_key(&b));
         let c = ToolCall { id: "c".into(), name: "bash".into(), arguments: r#"{ "command" : "echo 'a b'" }"#.into() };
         assert_eq!(call_key(&a), call_key(&c), "formatting differences still share a key");
+    }
+
+    #[test]
+    fn repeat_guard_observe_is_opt_in() {
+        assert!(repeat_observe_on(Some("1")) && repeat_observe_on(Some("yes")));
+        assert!(!repeat_observe_on(Some("off")) && !repeat_observe_on(None));
     }
 
     #[test]

@@ -232,7 +232,7 @@ impl Plan {
         state.last_reminder_at = last_reminder;
         let since_reminder = state.last_reminder_at.map(|at| assistants.saturating_sub(at)).unwrap_or(usize::MAX);
         if since_write >= 10 && since_reminder >= 10 {
-            messages.push(Message::note(format!(
+            messages.push(Message::reminder(format!(
                 "The plan has not been updated for {since_write} turns. If you are still working through it, call \
                  update_plan to mark the current step; if it is stale, update it. Current plan:\n{}",
                 checklist(&state.plan)
