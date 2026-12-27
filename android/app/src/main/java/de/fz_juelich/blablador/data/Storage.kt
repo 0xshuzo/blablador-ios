@@ -162,9 +162,36 @@ object EncryptedStorage {
         directory.listFiles()?.forEach { if (it.isFile && it.name !in keep) it.delete() }
     }
 
+    /** Cache folders whose plain copies are always disposable. `camera` is NOT here: a photo taken by the system
+     * camera is still waiting in `cache/camera/` when onStart runs on return from the camera activity. */
+    internal val REMOVED_CACHE_FOLDERS = listOf("decrypted", "exports", "shared", "legacy")
+
+    /** How old a leftover camera photo must be before the startup sweep may delete it (a pending result is seconds old). */
+    internal const val CAMERA_CACHE_MAX_AGE_MS = 60 * 60 * 1000L
+
     fun removeDecryptedCopies(context: Context) {
-        for (name in listOf("decrypted", "exports", "camera", "shared", "legacy")) File(context.cacheDir, name).deleteRecursively()
+        for (name in REMOVED_CACHE_FOLDERS) File(context.cacheDir, name).deleteRecursively()
         context.cacheDir?.listFiles()?.filter { it.name.startsWith("talk-") || it.name == "voice-sample.wav" || it.name == "voice-download" }?.forEach { it.delete() }
+    }
+
+    /** Deletes the camera temp folder right after its result has been read (or the camera was cancelled). */
+    fun clearCameraCache(context: Context) {
+        File(context.cacheDir, "camera").deleteRecursively()
+    }
+
+    /** Deletes camera temp files older than [maxAgeMs]: leftovers of a cancelled camera, never a pending result. */
+    fun sweepOldCameraFiles(directory: File, maxAgeMs: Long = CAMERA_CACHE_MAX_AGE_MS, now: Long = System.currentTimeMillis()): Int {
+        var removed = 0
+        directory.listFiles()?.forEach { file ->
+            if (file.isFile && now - file.lastModified() > maxAgeMs) {
+                if (file.delete()) removed++
+            }
+        }
+        return removed
+    }
+
+    fun sweepOldCameraCopies(context: Context) {
+        sweepOldCameraFiles(File(context.cacheDir, "camera"))
     }
 
     private fun decryptedDirectory(context: Context): File = File(context.cacheDir, "decrypted").apply {

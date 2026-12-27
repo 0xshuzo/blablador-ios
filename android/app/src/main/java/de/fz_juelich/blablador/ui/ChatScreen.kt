@@ -168,6 +168,7 @@ import de.fz_juelich.blablador.data.Incoming
 import de.fz_juelich.blablador.data.BlabladorApi
 import de.fz_juelich.blablador.data.Conversation
 import de.fz_juelich.blablador.data.DocumentAttachment
+import de.fz_juelich.blablador.data.EncryptedStorage
 import de.fz_juelich.blablador.data.ImageStore
 import de.fz_juelich.blablador.data.Updates
 import kotlinx.coroutines.Dispatchers
@@ -918,7 +919,15 @@ private fun Composer(
     val canSend = reading == 0 && (draft.isNotBlank() || attachments.isNotEmpty() || documents.isNotEmpty())
 
     fun addPhoto(uri: Uri) = scope.launch {
-        val data = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } } ?: return@launch
+        val data = try {
+            withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
+        } catch (e: Exception) {
+            error = "Couldn't read the photo: ${e.message}"
+            null
+        } finally {
+            // A camera result lives in cache/camera until read; the picker path has nothing there.
+            withContext(Dispatchers.IO) { EncryptedStorage.clearCameraCache(context) }
+        } ?: return@launch
         attachments.add(withContext(Dispatchers.Default) { ImageStore.jpeg(data, 2048, 90) } ?: data)
     }
 
@@ -934,12 +943,16 @@ private fun Composer(
             try {
                 val data = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } } ?: return@launch
                 documents.add(vm.readPhotoText(data, name))
-            } catch (e: Exception) { error = "$name: ${e.message}" } finally { reading-- }
+            } catch (e: Exception) { error = "$name: ${e.message}" } finally {
+                reading--
+                withContext(Dispatchers.IO) { EncryptedStorage.clearCameraCache(context) }
+            }
         }
     }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
         // A picture taken for scanning is read into text instead of attached.
         if (taken) cameraUri?.let { if (scanning) scanImage(it, "Scanned text") else addPhoto(it) }
+        else scope.launch(Dispatchers.IO) { EncryptedStorage.clearCameraCache(context) }
         scanning = false
     }
     val pdfs = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
