@@ -378,17 +378,13 @@ impl Provider for OpenAi {
         // A server that refuses a mid-history system role gets the `<system-reminder>` fallback, and is remembered.
         let first = match self.transport.post("chat/completions", &body) {
             Err(e) if mid_system && has_reminders && (e.starts_with("HTTP 400") || e.starts_with("HTTP 422")) => {
-                let original = body["messages"].clone();
+                // Keep the fallback for the later retry branches too: a server that rejects both mid-history
+                // system messages and another feature can then succeed once that other feature is dropped.
                 mid_system = false;
                 body["messages"] = messages_value(false, see, think);
                 let again = self.transport.post("chat/completions", &body);
                 if again.is_ok() {
                     self.no_mid_system.lock().unwrap().insert(request.model.to_string());
-                } else {
-                    // The refusal may have been about something else: keep the system-role body for the later
-                    // retry branches (reasoning, pictures, effort).
-                    mid_system = true;
-                    body["messages"] = original;
                 }
                 again
             }
@@ -432,6 +428,7 @@ impl Provider for OpenAi {
             other => other,
         };
         // Servers that don't know an optional field answer 400; ask again without them.
+        let used_fallback = has_reminders && !mid_system;
         let response = match first {
             Err(e) if e.starts_with("HTTP 400") || e.starts_with("HTTP 422") => {
                 let had_effort = body.as_object().is_some_and(|b| b.contains_key("reasoning_effort"));
@@ -486,6 +483,9 @@ impl Provider for OpenAi {
             }
             other => other?,
         };
+        if used_fallback && !self.no_mid_system.lock().unwrap().contains(request.model) {
+            self.no_mid_system.lock().unwrap().insert(request.model.to_string());
+        }
         let mut state = StreamState::new();
         let reader = BufReader::new(response);
         for line in reader.lines() {
