@@ -235,6 +235,12 @@ impl Permissions {
     }
 
     pub fn decide(&self, tool: &dyn Tool, args: &Value, cwd: &Path) -> Decision {
+        self.decide_in(tool, args, cwd, cwd)
+    }
+
+    /// Decides with the project root (`root`) separate from the shell's current directory (`cwd`): relative paths
+    /// resolve against `cwd` (where the tool will run) and the project boundary is still `root`.
+    pub fn decide_in(&self, tool: &dyn Tool, args: &Value, root: &Path, cwd: &Path) -> Decision {
         let name = tool.name().to_lowercase();
         let kind = tool.kind(args);
         let subject = tool.subject(args);
@@ -261,7 +267,7 @@ impl Permissions {
         if single && self.allow.iter().any(|r| r.matches(&name, kind, s, cwd)) {
             return Decision::Allow;
         }
-        let in_project = |p: &str| util::inside(cwd, &util::resolve(cwd, p));
+        let in_project = |p: &str| util::inside(root, &util::resolve(cwd, p));
         let mode = self.mode();
         if matches!(name.as_str(), "agent" | "send_message" | "board_post") && !matches!(mode, Mode::Yolo | Mode::Plan) {
             if let Some(why) = self.steered(&name, s, cwd) {
@@ -345,7 +351,7 @@ impl Plugin for Permissions {
         self.mode() == Mode::Default
     }
     fn pre_tool(&self, session: &Session, tool: &dyn Tool, args: &mut Value) -> Decision {
-        self.decide(tool, args, session.cwd)
+        self.decide_in(tool, args, &session.cwd, &session.shell_cwd)
     }
     fn command(&self, _ctx: &Ctx, name: &str, args: &str, _messages: &mut Vec<Message>) -> Option<Result<CommandResult, String>> {
         self.switch(name, args)

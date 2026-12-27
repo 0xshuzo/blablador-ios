@@ -4,7 +4,7 @@ use crate::extract;
 use crate::model::{words, Conversation};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const SEARCH_URL: &str = "https://search.blablador.fz-juelich.de/search";
@@ -287,15 +287,41 @@ pub fn search_chats(query: &str, chats: &[Conversation]) -> String {
 
 /// Runs a command in `folder` with a two-minute limit; output and exit status go back to the model.
 pub async fn run_command(command: &str, folder: &Path) -> Result<String> {
-    let mut process = if cfg!(windows) {
-        let mut p = tokio::process::Command::new("cmd");
-        p.arg("/C").arg(command);
-        p
+    run_command_full(command, folder, false).await.map(|(text, _)| text)
+}
+
+/// As [run_command], and on Unix reports the directory the command ended in when it exited 0 (for a persistent
+/// shell `cd`). The capture lives in a private 0700 folder and never changes the command's exit status.
+pub async fn run_command_tracked(command: &str, folder: &Path) -> Result<(String, Option<PathBuf>)> {
+    run_command_full(command, folder, true).await
+}
+
+async fn run_command_full(command: &str, folder: &Path, track_cwd: bool) -> Result<(String, Option<PathBuf>)> {
+    let mut capture: Option<PathBuf> = None;
+    let (program, flag, script) = if cfg!(windows) {
+        ("cmd", "/C", command.to_string())
+    } else if track_cwd {
+        let dir = std::env::temp_dir().join(format!("blablador-cwd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let file = dir.join("cwd");
+        let quoted_command = format!("'{}'", command.replace('\'', "'\\''"));
+        let quoted_file = format!("'{}'", file.display().to_string().replace('\'', "'\\''"));
+        capture = Some(dir);
+        (
+            "sh",
+            "-lc",
+            format!("eval {quoted_command}; __status=$?; if [ $__status -eq 0 ]; then pwd -P > {quoted_file} 2>/dev/null || true; fi; exit $__status"),
+        )
     } else {
-        let mut p = tokio::process::Command::new("sh");
-        p.arg("-lc").arg(command);
-        p
+        ("sh", "-lc", command.to_string())
     };
+    let mut process = tokio::process::Command::new(program);
+    process.arg(flag).arg(&script);
     process.current_dir(folder).stdin(std::process::Stdio::null()).kill_on_drop(true);
     // The key and bot tokens never reach a command the model runs.
     for name in SECRET_ENV {
@@ -304,6 +330,15 @@ pub async fn run_command(command: &str, folder: &Path) -> Result<String> {
     let output = tokio::time::timeout(Duration::from_secs(120), process.output())
         .await
         .map_err(|_| anyhow!("The command didn't finish within two minutes and was stopped."))??;
+    let new_cwd = capture.as_ref().and_then(|dir| {
+        let read = if output.status.success() {
+            std::fs::read_to_string(dir.join("cwd")).ok().map(|t| PathBuf::from(t.trim())).filter(|p| p.is_dir())
+        } else {
+            None
+        };
+        let _ = std::fs::remove_dir_all(dir);
+        read
+    });
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     let errors = String::from_utf8_lossy(&output.stderr);
     if !errors.trim().is_empty() {
@@ -312,7 +347,7 @@ pub async fn run_command(command: &str, folder: &Path) -> Result<String> {
     if text.chars().count() > MAX_COMMAND_OUTPUT {
         text = shortened(&text, MAX_COMMAND_OUTPUT, save_output(&text).as_deref());
     }
-    Ok(format!("Exit status: {}\n{}", output.status.code().map_or("killed".into(), |c| c.to_string()), text.trim()))
+    Ok((format!("Exit status: {}\n{}", output.status.code().map_or("killed".into(), |c| c.to_string()), text.trim()), new_cwd))
 }
 
 /// Long output keeps its start (often the first compiler error) and its end (the summary), with a note between

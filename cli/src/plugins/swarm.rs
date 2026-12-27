@@ -1111,7 +1111,7 @@ mod tests {
     #[test]
     fn team_start_auto_opens_one_team_for_each_message() {
         let cwd = std::env::temp_dir();
-        let session = |id| Session { id, cwd: &cwd, interactive: true, measured: None, measured_at: 0 };
+        let session = |id| Session { id, cwd: &cwd, shell_cwd: &cwd, interactive: true, measured: None, measured_at: 0 };
         let user = Swarm::new("m", 8, 3, &cwd, false, None);
         user.user_prompt(&session("s-teamstart-user"), &mut String::new()).unwrap();
         assert!(!crate::team::team_allowed(&crate::plugins::skills::gate_key("s-teamstart-user")), "user: a message opens nothing");

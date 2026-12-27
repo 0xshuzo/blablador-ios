@@ -35,14 +35,15 @@ fn shell_quote(text: &str) -> String {
 
 /// A plain-language reading of a non-zero exit code where the program has a well-known convention.
 fn interpret_exit_code(command: &str, code: i32, out: &str) -> Option<&'static str> {
-    if code != 1 || !out.trim().is_empty() {
+    if code != 1 {
         return None;
     }
     let program = command.split_whitespace().next().unwrap_or("").rsplit('/').next().unwrap_or("");
     match program {
-        "grep" | "egrep" | "fgrep" | "rg" | "ag" => Some("no matches found"),
+        // grep and test use exit 1 with no output; diff prints the differences when it exits 1.
+        "grep" | "egrep" | "fgrep" | "rg" | "ag" => out.trim().is_empty().then_some("no matches found"),
         "diff" => Some("files differ"),
-        "test" | "[" => Some("condition is false"),
+        "test" | "[" => out.trim().is_empty().then_some("condition is false"),
         _ => None,
     }
 }
@@ -81,20 +82,35 @@ impl Tool for Bash {
         let name = util::clip(command.trim().lines().next().unwrap_or(command), 30).to_string();
         let background = args["run_in_background"].as_bool().unwrap_or(false);
         // A successful foreground command leaves the session in the directory it ended in: on Unix the command
-        // is wrapped so `pwd -P` is written only when it exits 0 (a failed `cd && false` moves nothing).
-        let mut cwd_file: Option<std::path::PathBuf> = None;
+        // is wrapped so `pwd -P` is written only when it exits 0 (a failed `cd && false` moves nothing). The
+        // capture lives in a private 0700 directory created exclusively, and writing it never changes the
+        // command's exit status.
+        let mut cwd_dir: Option<std::path::PathBuf> = None;
         let exec_command = if cfg!(unix) && !background {
-            let tmp = std::env::temp_dir().join(format!("bla-bash-cwd-{}", util::random_hex(12)));
-            cwd_file = Some(tmp.clone());
-            format!("eval {} && pwd -P > {}", shell_quote(command), shell_quote(&tmp.display().to_string()))
+            let dir = std::env::temp_dir().join(format!("bla-bash-cwd-{}", util::random_hex(12)));
+            if std::fs::create_dir(&dir).is_err() {
+                return ToolOutput::err("Could not create a private folder for the shell directory capture.");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let tmp = dir.join("cwd");
+            cwd_dir = Some(dir);
+            format!(
+                "eval {}; __bla_status=$?; if [ $__bla_status -eq 0 ]; then pwd -P > {} 2>/dev/null || true; fi; exit $__bla_status",
+                shell_quote(command),
+                shell_quote(&tmp.display().to_string())
+            )
         } else {
             command.to_string()
         };
         let id = match crate::jobs::table().start_shell_with(&exec_command, command, Some(&name), ctx.cwd) {
             Ok(id) => id,
             Err(e) => {
-                if let Some(tmp) = &cwd_file {
-                    let _ = std::fs::remove_file(tmp);
+                if let Some(dir) = &cwd_dir {
+                    let _ = std::fs::remove_dir_all(dir);
                 }
                 return ToolOutput::err(e);
             }
@@ -117,6 +133,15 @@ impl Tool for Bash {
             if crate::jobs::detach_asked() {
                 crate::jobs::release();
                 crate::jobs::note_detached();
+                // The wrapped command still writes its directory file when it ends; remove it then.
+                if let Some(dir) = cwd_dir.clone() {
+                    std::thread::spawn(move || {
+                        while crate::jobs::table().finished(id).is_none() {
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        let _ = std::fs::remove_dir_all(&dir);
+                    });
+                }
                 if let Some(me) = crate::registry::self_id() {
                     crate::jobs::table().notify(id, &me);
                 }
@@ -142,13 +167,13 @@ impl Tool for Bash {
         }
         let out = shorten(text.trim_end(), BASH_LINES, BASH_BYTES);
         // Read back the directory a successful foreground command ended in; a failure moves nothing.
-        let new_cwd = cwd_file.as_ref().and_then(|tmp| {
+        let new_cwd = cwd_dir.as_ref().and_then(|dir| {
             let read = if outcome == Some(Some(0)) {
-                std::fs::read_to_string(tmp).ok().map(|t| std::path::PathBuf::from(t.trim())).filter(|p| p.is_dir())
+                std::fs::read_to_string(dir.join("cwd")).ok().map(|t| std::path::PathBuf::from(t.trim())).filter(|p| p.is_dir())
             } else {
                 None
             };
-            let _ = std::fs::remove_file(tmp);
+            let _ = std::fs::remove_dir_all(dir);
             read
         });
         match outcome {

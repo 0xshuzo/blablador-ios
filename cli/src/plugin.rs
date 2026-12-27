@@ -14,7 +14,10 @@ pub use blablador_engine::tool::{Decision, Kind, Tool, ToolCtx, ToolOutput};
 #[allow(dead_code)]
 pub struct Session<'a> {
     pub id: &'a str,
+    /// The project root.
     pub cwd: &'a Path,
+    /// The shell's current directory (a successful bash `cd`), inside the project.
+    pub shell_cwd: &'a Path,
     pub interactive: bool,
     /// The endpoint's own token count for the first `measured_at` messages, when that measurement was
     /// taken on the model now in use. Lets a plugin anchor a count instead of estimating all of it.

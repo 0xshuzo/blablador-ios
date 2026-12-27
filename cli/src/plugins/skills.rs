@@ -566,7 +566,7 @@ mod tests {
         std::fs::write(other.join("deploy/notes.md"), "extra").unwrap();
         let skills = Skills::new(home.join("own"), vec![other]);
         let cwd = std::env::temp_dir();
-        skills.session_start(&Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 });
+        skills.session_start(&Session { id: "s", cwd: &cwd, shell_cwd: &cwd, interactive: false, measured: None, measured_at: 0 });
         let tool = &skills.tools()[0];
         let cancel = AtomicBool::new(false);
         let ctx = ToolCtx { cwd: &cwd, cancel: &cancel };
@@ -696,7 +696,7 @@ mod tests {
         let viewed = skills.tools()[0].run(&json!({"action": "view", "name": "swarm"}), &ctx);
         assert!(viewed.is_error && viewed.content.contains("type /swarm"), "{}", viewed.content);
         let mut sections = Vec::new();
-        skills.system_prompt(&Session { id: "s-gate-0", cwd: &cwd, interactive: true, measured: None, measured_at: 0 }, &mut sections);
+        skills.system_prompt(&Session { id: "s-gate-0", cwd: &cwd, shell_cwd: &cwd, interactive: true, measured: None, measured_at: 0 }, &mut sections);
         assert!(!sections.concat().contains("- swarm"), "not listed for the model: {sections:?}");
         // A recipe the model loads comes without its team section, with how the user runs it as a team instead.
         let review = skills.tools()[0].run(&json!({"action": "view", "name": "review"}), &ctx);

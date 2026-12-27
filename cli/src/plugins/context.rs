@@ -340,7 +340,7 @@ mod tests {
         std::fs::write(dir.join("lib/deep/x.rs"), "fn x() {}").unwrap();
         std::fs::write(dir.join("lib/deep/y.rs"), "fn y() {}").unwrap();
         let id = format!("test-{}", util::random_hex(8));
-        let session = Session { id: &id, cwd: &dir, interactive: false, measured: None, measured_at: 0 };
+        let session = Session { id: &id, cwd: &dir, shell_cwd: &dir, interactive: false, measured: None, measured_at: 0 };
         let plugin = Context { trusted: false };
         let mut out = ToolOutput { content: "fn x() {}".into(), is_error: false, images: vec![], shown: None, cwd: None };
         plugin.post_tool(&session, &Read, &serde_json::json!({"path": "lib/deep/x.rs"}), &mut out);

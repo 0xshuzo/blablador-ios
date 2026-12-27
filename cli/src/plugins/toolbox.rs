@@ -192,7 +192,7 @@ mod tests {
     fn only_core_tools_go_out_until_a_group_is_turned_on() {
         let groups = ToolGroups::default();
         let host = host(groups.clone());
-        let session = Session { id: "s", cwd: std::path::Path::new("/tmp"), interactive: false, measured: None, measured_at: 0 };
+        let session = Session { id: "s", cwd: std::path::Path::new("/tmp"), shell_cwd: std::path::Path::new("/tmp"), interactive: false, measured: None, measured_at: 0 };
         let prompt = host.system_prompt(&session, "BASE".into());
         assert_eq!(sent(&host), ["read", "bash", "enable_tools"]);
         assert!(!prompt.contains("LEAN GUIDE") && !prompt.contains("TIMER GUIDE"), "{prompt}");
