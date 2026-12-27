@@ -22,7 +22,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        // Back in the app: plain copies made for players, exporters and camera shots are no longer needed.
+        // Back in the app: plain copies made for players and exporters are no longer needed. The camera folder is
+        // left alone: a photo just taken is still there until its activity result has been read.
         de.fz_juelich.blablador.data.EncryptedStorage.removeDecryptedCopies(this)
         vm.appVisible = true
         vm.checkTasks()

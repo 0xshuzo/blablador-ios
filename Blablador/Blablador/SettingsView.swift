@@ -16,6 +16,9 @@ struct SettingsView: View {
 #if os(macOS)
     @State private var blaInstalled = BlaCommand.installed?.path
     @State private var blaMessage: String?
+    @State private var cliAccess = CLIAccess.chatsAndMemoryAllowed
+    @State private var confirmCLIAccess = false
+    @State private var cliAccessError: String?
 #endif
     @AppStorage("ocrEngine") private var ocrEngine: OCREngine = .onDevice
     /// GoalTools.maxRounds, as @AppStorage so the picker follows the saved value.
@@ -261,6 +264,19 @@ struct SettingsView: View {
 
 #if os(macOS)
                 Section {
+                    Toggle("Allow the command-line bla to use chats and memory", isOn: Binding(
+                        get: { cliAccess },
+                        set: { on in
+                            if on {
+                                confirmCLIAccess = true
+                            } else if CLIAccess.setAllowed(false) {
+                                cliAccess = false
+                            } else {
+                                cliAccess = true
+                                cliAccessError = "The Keychain did not confirm that command-line access was revoked. It may still be allowed."
+                            }
+                        }
+                    ))
                     Button(blaInstalled == nil ? "Install the bla command" : "Reinstall the bla command") {
                         do {
                             blaInstalled = try BlaCommand.install().path
@@ -273,7 +289,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Command line")
                 } footer: {
-                    Text("bla is a coding agent for the Terminal: bla \"fix the failing test\", or pipe text in (git diff | bla \"write a commit message\"). It reads and edits files and runs commands, asking first. bla alone starts a chat; bla --help shows the options. Installing gives it a copy of this app's key; install again after changing the key.")
+                    Text("bla is a coding agent for the Terminal: bla \"fix the failing test\", or pipe text in (git diff | bla \"write a commit message\"). It reads and edits files and runs commands, asking first. bla alone starts a chat; bla --help shows the options. Installing gives it a copy of this app's key; install again after changing the key. Allow the command-line bla to use chats and memory: off unless you turn it on; while on, any program that can run the bundled bla can read and change your chats and memory. Turn it off to revoke.")
                 }
 #endif
 
@@ -317,6 +333,26 @@ struct SettingsView: View {
             } message: {
                 Text("Every chat is deleted and every memory is forgotten — what Blablador learned about you, the memories you added and what it remembers of your chats. This can't be undone.")
             }
+#if os(macOS)
+            .confirmationDialog("Allow the command-line bla to use chats and memory?", isPresented: $confirmCLIAccess, titleVisibility: .visible) {
+                Button("Allow") {
+                    if CLIAccess.setAllowed(true) {
+                        cliAccess = true
+                    } else {
+                        cliAccess = false
+                        cliAccessError = "The Keychain did not store the permission. Command-line access stays off."
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("While this is on, any program that can run the bundled bla can read and change your chats and memory. Only turn it on if you use bla from the Terminal.")
+            }
+            .alert("Could not change command-line access", isPresented: Binding(get: { cliAccessError != nil }, set: { if !$0 { cliAccessError = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(cliAccessError ?? "")
+            }
+#endif
         }
         .onAppear { apiKey = store.apiKey }
         .onSubmit(save)

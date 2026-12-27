@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Security
 import SwiftUI
 
 /// Custom instructions, in an encrypted file (UserDefaults before 3.0).
@@ -225,6 +226,66 @@ enum ChatsCommand {
             return 2
         }
         return 0
+    }
+}
+
+/// Whether the command-line `bla` may use the app's chats and memory.
+///
+/// Off until the user allows it in Settings: a process running as the same user can otherwise simply run the
+/// bundled `bla` (signed by the app's developer team) and let it ask the app for chats and memory. The setting is
+/// stored encrypted with the app's key, so another process cannot flip it.
+enum CLIAccess {
+    enum Decision: Equatable {
+        case allow
+        case refuseCaller
+        case refuseConsent(String)
+    }
+
+    /// Pure gate used by the launcher: both the caller signature and the user's consent are required.
+    nonisolated static func decide(command: String, callerIsOurs: Bool, allowed: Bool) -> Decision {
+        if !callerIsOurs { return .refuseCaller }
+        if !allowed {
+            return .refuseConsent("Blablador \(command): command-line access to chats and memory is off. Turn on \"Allow the command-line bla to use chats and memory\" in Blablador's Settings.")
+        }
+        return .allow
+    }
+
+    /// Keychain account holding the consent flag ("1" = allowed), kept in the data-protection keychain only:
+    /// no file and no login-keychain fallback, so another process running as the user cannot forge it.
+    static let account = "cliAccess"
+
+    /// Only the exact data-protection-keychain value "1" allows access; anything else (missing, "0", error) is off.
+    nonisolated static func allowed(value: String?) -> Bool {
+        value == "1"
+    }
+
+    static var chatsAndMemoryAllowed: Bool {
+        let (status, value) = KeychainHelper.readProtected(account)
+        return status == errSecSuccess && allowed(value: value)
+    }
+
+    /// Writes the consent to the data-protection keychain and verifies it by reading back; returns false when it
+    /// could not be persisted (or a revocation could not be confirmed), so the UI never shows a state the Keychain
+    /// does not hold. A read error is not treated as "off".
+    @discardableResult
+    nonisolated static func setAllowed(
+        _ allowed: Bool,
+        write: (Bool) -> OSStatus = { on in
+            on ? KeychainHelper.saveProtected("1", for: CLIAccess.account) : KeychainHelper.deleteProtected(CLIAccess.account)
+        },
+        read: () -> (OSStatus, String?) = { KeychainHelper.readProtected(CLIAccess.account) }
+    ) -> Bool {
+        let wrote = write(allowed)
+        if allowed {
+            if wrote != errSecSuccess { return false }
+            let (status, value) = read()
+            return status == errSecSuccess && CLIAccess.allowed(value: value)
+        }
+        // Revocation is confirmed only by an explicit not-found or a successful read of a non-"1" value.
+        if wrote != errSecSuccess && !KeychainHelper.isNotFound(wrote) { return false }
+        let (status, value) = read()
+        if KeychainHelper.isNotFound(status) { return true }
+        return status == errSecSuccess && !CLIAccess.allowed(value: value)
     }
 }
 

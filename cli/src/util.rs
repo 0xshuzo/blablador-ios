@@ -33,6 +33,8 @@ pub const IDENTITY_ENV: &[&str] = &[
     "BLA_PROJECT",
     // An agent type's limits belong to the agent, not to whatever it runs.
     "BLA_AGENT_PROFILE",
+    // A helper's turn limit belongs to that helper, not to anything it starts.
+    "BLA_MAX_STEPS",
     "BLA_AGENT_TOOLS",
     "BLA_AGENT_DISALLOWED",
     // An audit child's scoped secret-read list: commands and nested bla processes must not inherit it.
