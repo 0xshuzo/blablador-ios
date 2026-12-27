@@ -253,8 +253,11 @@ pub fn workspace_prompt(folder: &Path) -> String {
          change them with edit (old_text must match the file exactly, once) or write (new files and complete rewrites), \
          and run programs, builds and tests with bash ({shell}). Paths are relative to that folder; files outside it are \
          not reachable. Explore before you change, make the smallest change that does the job, and verify it by running \
-         something. Change files only when asked to.",
-        folder.display()
+         something. Change files only when asked to.\n\n{}\n\n{}\n\n{}",
+        folder.display(),
+        blablador_engine::prompt::CONTEXT_MANAGEMENT,
+        blablador_engine::prompt::RECOMMENDED_WORKFLOW,
+        blablador_engine::prompt::worktree_note(folder),
     )
 }
 
@@ -330,6 +333,15 @@ impl EngineEvents for Screen {
 
     fn end_reply(&mut self) {
         self.round_done = true;
+        self.show(true);
+    }
+
+    fn discard_reply(&mut self) {
+        self.round.clear();
+        self.round_reasoning.clear();
+        if let Ok(mut reply) = self.reply.lock() {
+            reply.content = self.before.clone();
+        }
         self.show(true);
     }
 

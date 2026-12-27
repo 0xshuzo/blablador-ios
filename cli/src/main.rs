@@ -93,6 +93,7 @@ Options:
       --telegram-groups    also allow group chats (off: everyone there could give orders)
       --speak           (with serve) read the answers aloud as voice notes
       --quiet           no update of bla at the start of a chat
+      --no-keyring      never ask the system keyring: keep the API key and sealed data in files under ~/.bla
   -l, --models          list the models
   -v, --version         show the version, and whether a newer one is out
       --update          install a newer bla now (same as bla update)
@@ -123,6 +124,28 @@ struct Args {
     speak: bool,
     quiet: bool,
     words: Vec<String>,
+}
+
+/// Removes `--no-keyring` from the arguments before `--` and says whether it was there. Done before any
+/// subcommand or option parsing because the keychain can be touched before the chat options are read (sealing a
+/// session log, or reading the API key).
+fn take_no_keyring(argv: &mut Vec<String>) -> bool {
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    if !argv[..end].iter().any(|a| a == "--no-keyring") {
+        return false;
+    }
+    let mut after_separator = false;
+    argv.retain(|a| {
+        if after_separator {
+            return true;
+        }
+        if a == "--" {
+            after_separator = true;
+            return true;
+        }
+        a != "--no-keyring"
+    });
+    true
 }
 
 fn parse(argv: Vec<String>) -> Result<Args, String> {
@@ -204,7 +227,12 @@ fn fail(message: &str) -> ! {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // `--no-keyring` is read before anything else can ask the system keyring, and kept out of the subcommands'
+    // and options' way.
+    if take_no_keyring(&mut argv) {
+        std::env::set_var("BLABLADOR_NO_KEYRING", "1");
+    }
     // The old Swift bla was started with --cli; accept and ignore it.
     let mut argv: Vec<String> = argv.into_iter().filter(|a| a != "--cli").collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1847,5 +1875,38 @@ fn replay(screen: &mut tui::Screen, agent: &agent::Agent) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::take_no_keyring;
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn no_keyring_is_taken_from_the_options_not_the_question() {
+        let mut a = words(&["--no-keyring", "-m", "m", "hello"]);
+        assert!(take_no_keyring(&mut a));
+        assert_eq!(a, words(&["-m", "m", "hello"]));
+
+        let mut a = words(&["audit", "--no-keyring", "src"]);
+        assert!(take_no_keyring(&mut a));
+        assert_eq!(a, words(&["audit", "src"]));
+
+        let mut a = words(&["--no-keyring"]);
+        assert!(take_no_keyring(&mut a));
+        assert!(a.is_empty());
+
+        // After `--` it is part of the question, not a flag.
+        let mut a = words(&["--", "--no-keyring"]);
+        assert!(!take_no_keyring(&mut a));
+        assert_eq!(a, words(&["--", "--no-keyring"]));
+
+        let mut a = words(&["hello"]);
+        assert!(!take_no_keyring(&mut a));
+        assert_eq!(a, words(&["hello"]));
     }
 }

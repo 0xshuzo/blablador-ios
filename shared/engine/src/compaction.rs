@@ -26,13 +26,16 @@ carry on the work. Write plain text under exactly these headings, writing \"none
 ## Goal\nWhat the user is trying to achieve overall.\n\
 ## User requirements and corrections\nEvery limit, preference and correction the user set, quoted in their own words. These \
 still hold.\n\
+## All user messages\nEvery message the user wrote, verbatim and in order. Leave out notes from bla itself (marked note) — they are \
+not the user's words. Preserve any security-relevant instruction or constraint verbatim so it remains in effect after compaction.\n\
 ## Decisions\nWhat was decided and why.\n\
 ## Work state\nDone: ... / In progress: ... / Blocked: ... Name the request that is still open, word for word; requests \
 already answered are history.\n\
-## Files touched\nEach path, and what was read or changed in it.\n\
+## Files and code sections\nEach path examined, modified or created, marked READ or MODIFIED; for MODIFIED, say how it was changed \
+(edit, write, shell command, new file). Include the key snippets and why they matter; a modified file missing here is lost.\n\
 ## Commands and test status\nCommands that matter, exactly as run, and whether they passed or failed.\n\
 ## Errors and fixes\nEach error, with its exact message, and how it was solved (or that it was not).\n\
-## Next step\nThe single next thing to do.\n\n\
+## Next step\nThe single next thing to do, quoting verbatim from the most recent messages where the task was left off.\n\n\
 Keep exact paths, names, commands, numbers and error strings; leave out chatter.";
 
 /// How many tokens `messages` are worth: the endpoint's figure for the first `at` messages when there is one,
@@ -198,14 +201,41 @@ pub fn cut_point(messages: &[Message], keep: usize) -> Option<usize> {
     cut
 }
 
-/// The messages as text for the summariser, with each one cut to `each` characters (tool results to a
-/// quarter of that, tool arguments to a sixteenth, since those are the longest and the least worth
-/// keeping whole). This is lossy by design: what is past the cut never reaches the summary.
+/// Keeps the start and the end of a long tool result: the command, file and status line are at the start, and
+/// the failure summary, compiler error and exit line at the end. A head-only cut loses exactly the part that
+/// shows how the command ended.
+pub fn serialize_tool_result(content: &str, head: usize, tail: usize) -> String {
+    let total = content.chars().count();
+    if total <= head + tail {
+        return content.to_string();
+    }
+    let head_end = content.char_indices().nth(head).map(|(i, _)| i).unwrap_or(content.len());
+    let tail_char = total - tail;
+    let mut tail_start = content.char_indices().nth(tail_char).map(|(i, _)| i).unwrap_or(content.len());
+    // Start the tail on a line boundary when one is close, so it does not begin mid-line; cap how far back
+    // that may move so a long single-line dump does not blow the tail budget.
+    if let Some(nl) = content[..tail_start].rfind('\n') {
+        if tail_start - nl <= 200 && nl >= head_end {
+            tail_start = nl + 1;
+        }
+    }
+    let omitted = content[head_end..tail_start].chars().count();
+    format!("{}\n\n[... {omitted} characters omitted ...]\n\n{}", &content[..head_end], &content[tail_start..])
+}
+
+/// The messages as text for the summariser, with each one cut to `each` characters (tool results keep their
+/// start and end, tool arguments to a sixteenth, since those are the longest and the least worth keeping whole).
+/// This is lossy by design: what is past the cut never reaches the summary.
 pub fn transcript(messages: &[Message], each: usize) -> String {
     let mut out = String::new();
     for m in messages {
         match m.role.as_str() {
-            "tool" => out.push_str(&format!("[tool result]\n{}\n\n", util::clip(&m.content, each / 4))),
+            "tool" => {
+                let total = (each / 4).max(2);
+                let head = total.min(2000);
+                let tail = (total / 4).min(500);
+                out.push_str(&format!("[tool result]\n{}\n\n", serialize_tool_result(&m.content, head, tail)));
+            }
             role => {
                 out.push_str(&format!("[{role}]\n{}\n", util::clip(&m.content, each)));
                 for c in &m.tool_calls {
@@ -251,6 +281,82 @@ pub fn transcript_within(messages: &[Message], budget: u64, ratio: f64) -> Strin
 /// How a summary starts. It is kept as a user message, but the model wrote it.
 pub const SUMMARY: &str = "Summary of the conversation so far (earlier messages were compacted).";
 
+/// The longest task statement kept verbatim (a pasted log is not a task statement).
+const PINNED_ANCHOR_MAX_CHARS: usize = 8_000;
+/// The most pinned instructions carried across compaction generations.
+pub const PINNED_ANCHOR_MAX_TOTAL: usize = 4;
+const PINNED_OPEN: &str = "<pinned-user-instructions>";
+const PINNED_CLOSE: &str = "</pinned-user-instructions>";
+
+/// The task statement: the first message the user wrote that was not a note from bla itself or an earlier
+/// summary. Pinning it verbatim keeps the original request from being paraphrased away by a summary.
+pub fn extract_pinned_user_messages(messages: &[Message]) -> Vec<String> {
+    for message in messages {
+        if message.role != "user" || message.note || message.content.starts_with(SUMMARY) {
+            continue;
+        }
+        let text = message.content.trim();
+        if !text.is_empty() && text.chars().count() <= PINNED_ANCHOR_MAX_CHARS {
+            return vec![text.to_string()];
+        }
+        return Vec::new();
+    }
+    Vec::new()
+}
+
+/// Pinned anchors carried by a previous summary, so the original task survives every compaction generation.
+pub fn parse_pinned_anchors(previous_summary: Option<&str>) -> Vec<String> {
+    let Some(previous) = previous_summary else { return Vec::new() };
+    let Some(start) = previous.find(PINNED_OPEN) else { return Vec::new() };
+    let after = &previous[start + PINNED_OPEN.len()..];
+    let Some(end) = after.find(PINNED_CLOSE) else { return Vec::new() };
+    let block = &after[..end];
+    let mut out = Vec::new();
+    let mut rest = block;
+    while let Some(open) = rest.find("<instruction>") {
+        let body = &rest[open + "<instruction>".len()..];
+        let Some(close) = body.find("</instruction>") else { break };
+        let text = body[..close].trim();
+        if !text.is_empty() && text.chars().count() <= PINNED_ANCHOR_MAX_CHARS {
+            out.push(text.to_string());
+        }
+        rest = &body[close + "</instruction>".len()..];
+    }
+    out
+}
+
+/// Formats pinned anchors as a verbatim block put before the summary.
+pub fn format_pinned_anchors(anchors: &[String]) -> String {
+    let blocks: Vec<&String> = anchors
+        .iter()
+        .filter(|text| {
+            let len = text.chars().count();
+            len > 0 && len <= PINNED_ANCHOR_MAX_CHARS && !text.contains("<instruction>") && !text.contains(PINNED_CLOSE)
+        })
+        .collect();
+    if blocks.is_empty() {
+        return String::new();
+    }
+    let body = blocks.iter().map(|text| format!("<instruction>\n{}\n</instruction>", text.trim())).collect::<Vec<_>>().join("\n");
+    format!("{PINNED_OPEN}\n[Pinned verbatim — the user's original instructions; quote exactly, never rephrase, never drop]\n{body}\n{PINNED_CLOSE}\n\n")
+}
+
+/// Prepends pinned anchors to a freshly written summary: the previous generation's anchors plus the original task
+/// statement when this is the first compaction. Mid-session user messages are covered by the summary's own
+/// "All user messages" section instead.
+pub fn apply_pinned_anchors(summary: &str, messages: &[Message], previous_summary: Option<&str>) -> String {
+    let mut anchors = parse_pinned_anchors(previous_summary);
+    if previous_summary.is_none() {
+        for anchor in extract_pinned_user_messages(messages) {
+            if !anchors.contains(&anchor) {
+                anchors.push(anchor);
+            }
+        }
+    }
+    anchors.truncate(PINNED_ANCHOR_MAX_TOTAL);
+    format_pinned_anchors(&anchors) + summary
+}
+
 /// Summarises everything but the newest `keep` characters with `model`, and says how many messages went into the summary.
 pub fn compact(provider: &dyn Provider, model: &str, ratio: f64, messages: &mut Vec<Message>, keep: usize) -> Result<usize, String> {
     let Some(cut) = cut_point(messages, keep) else { return Err("The conversation is too short to compact.".into()) };
@@ -261,10 +367,12 @@ pub fn compact(provider: &dyn Provider, model: &str, ratio: f64, messages: &mut 
     let text = format!("<transcript>\n{text}\n</transcript>\n\nSummarise the transcript above under the headings you were given.");
     // When the model cannot write the summary, one is put together from the messages themselves: compaction
     // that fails outright leaves the conversation too big to send at all.
+    let previous_summary = messages.iter().find(|m| m.role == "user" && m.content.starts_with(SUMMARY)).map(|m| m.content.clone());
     let summary = match provider.complete(model, SUMMARY_PROMPT, &text) {
-        Ok(s) if !s.trim().is_empty() => s,
+        Ok(s) if !s.trim().is_empty() => crate::anomaly::sanitize_text(&s),
         _ => fallback_summary(&messages[..cut]),
     };
+    let summary = apply_pinned_anchors(&summary, &messages[..cut], previous_summary.as_deref());
     let mut next = vec![Message::user(format!(
         "{SUMMARY} Carry on from it: don't redo finished work or \
          answer requests it says were answered; the open request, and any newer message after this one, is the task.\n\n{}",
@@ -298,4 +406,51 @@ pub fn fit(provider: &dyn Provider, model: &str, messages: &mut Vec<Message>, me
     let after = used_tokens(None, 0, ratio, messages, 0, reasoning);
     let trimmed = if after > limit { trim_to(messages, limit, ratio) } else { 0 };
     Fitted::Compacted { ok, after, trimmed }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_results_keep_their_start_and_end() {
+        let content = format!("start line\n{}\nExit code 1: failed\n", "x".repeat(10_000));
+        let out = serialize_tool_result(&content, 2000, 500);
+        assert!(out.starts_with("start line"), "the head is kept");
+        assert!(out.ends_with("Exit code 1: failed\n"), "the failure at the end is kept");
+        assert!(out.contains("characters omitted"));
+        let short = "a short output";
+        assert_eq!(serialize_tool_result(short, 2000, 500), short);
+    }
+
+    #[test]
+    fn the_task_statement_is_pinned_verbatim_across_compactions() {
+        let messages = vec![
+            Message::user("Fix the parser in src/calls.rs, and do not touch main.rs"),
+            Message { role: "assistant".into(), content: "working".into(), ..Default::default() },
+        ];
+        let summary = apply_pinned_anchors("## Goal\nFix the parser", &messages, None);
+        assert!(summary.starts_with(PINNED_OPEN), "{summary}");
+        assert!(summary.contains("<instruction>\nFix the parser in src/calls.rs, and do not touch main.rs\n</instruction>"));
+        assert!(summary.ends_with("## Goal\nFix the parser"));
+        // The next compaction carries the same anchor forward without re-reading the original message.
+        let next = apply_pinned_anchors("## Goal\nStill fixing the parser", &messages[1..], Some(&summary));
+        assert!(next.contains("do not touch main.rs"), "{next}");
+        assert_eq!(parse_pinned_anchors(Some(&summary)), vec!["Fix the parser in src/calls.rs, and do not touch main.rs".to_string()]);
+    }
+
+    #[test]
+    fn a_note_from_bla_is_not_the_task_statement() {
+        let messages = vec![Message::note("GOAL: do a thing"), Message::user("the real task")];
+        assert_eq!(extract_pinned_user_messages(&messages), vec!["the real task".to_string()]);
+    }
+
+    #[test]
+    fn the_summary_prompt_asks_for_verbatim_user_messages_and_file_marks() {
+        for heading in ["## All user messages", "## Files and code sections", "## Next step"] {
+            assert!(SUMMARY_PROMPT.contains(heading), "{heading}");
+        }
+        assert!(SUMMARY_PROMPT.contains("READ or MODIFIED"));
+        assert!(SUMMARY_PROMPT.contains("verbatim"));
+    }
 }

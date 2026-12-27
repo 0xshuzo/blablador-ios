@@ -56,6 +56,7 @@ fn bla(home: &Path, work: &Path, args: &[&str]) -> String {
         .current_dir(work)
         .env("BLA_HOME", home)
         .env("BLABLADOR_API_KEY", "test-not-a-key")
+        .env("BLABLADOR_NO_KEYRING", "1")
         .env("BLA_NO_UPDATE_CHECK", "1")
         .env_remove("BLA_AGENT")
         .env_remove("BLA_ROOT")

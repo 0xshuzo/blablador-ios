@@ -126,3 +126,123 @@ fn text_call(block: &str) -> Option<(String, Value)> {
     };
     Some((name, arguments))
 }
+
+/// One literal tool-call frame written as text in the Hermes/Qwen form:
+/// `<tool_call>Name<arg_key>k</arg_key><arg_value>v</arg_value>…</tool_call>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiteralCall {
+    pub name: String,
+    pub arguments: Value,
+    /// The frame is closed and every argument ended properly; a frame cut off mid-value is not runnable.
+    pub complete: bool,
+}
+
+/// Parses every literal tool-call frame in `text`. Returns the calls and the text outside the frames (the model's
+/// ordinary prose before and after them). A frame that is not closed is returned incomplete and dropped from the
+/// remainder, so a retry cannot leave raw frame text in the conversation.
+pub fn parse_literal_calls(text: &str) -> (Vec<LiteralCall>, String) {
+    const OPEN: &str = "<tool_call>";
+    const CLOSE: &str = "</tool_call>";
+    if text.is_empty() {
+        return (Vec::new(), String::new());
+    }
+    let mut calls = Vec::new();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(open) = text[pos..].find(OPEN).map(|i| pos + i) else {
+            parts.push(&text[pos..]);
+            break;
+        };
+        parts.push(&text[pos..open]);
+        let body_start = open + OPEN.len();
+        let Some(close) = text[body_start..].find(CLOSE).map(|i| body_start + i) else {
+            calls.push(LiteralCall { name: String::new(), arguments: Value::Object(Default::default()), complete: false });
+            break;
+        };
+        calls.push(parse_frame(&text[body_start..close]));
+        pos = close + CLOSE.len();
+    }
+    let remainder = parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n");
+    (calls, remainder)
+}
+
+/// The text without any literal tool-call frames (the fallback when a frame cannot be rebuilt).
+pub fn strip_literal_calls(text: &str) -> String {
+    parse_literal_calls(text).1
+}
+
+fn skip_ws(text: &str, mut pos: usize) -> usize {
+    while let Some(c) = text[pos..].chars().next() {
+        if c.is_whitespace() {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn parse_frame(body: &str) -> LiteralCall {
+    const KEY_OPEN: &str = "<arg_key>";
+    const KEY_CLOSE: &str = "</arg_key>";
+    const VAL_OPEN: &str = "<arg_value>";
+    const VAL_CLOSE: &str = "</arg_value>";
+    let start = skip_ws(body, 0);
+    let mut end = start;
+    for (i, c) in body[start..].char_indices() {
+        let ok = if i == 0 { c.is_ascii_alphabetic() || c == '_' } else { c.is_ascii_alphanumeric() || c == '_' || c == '.' };
+        if ok {
+            end = start + i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == start {
+        return LiteralCall { name: String::new(), arguments: Value::Object(Default::default()), complete: false };
+    }
+    let name = body[start..end].to_string();
+    let mut args = serde_json::Map::new();
+    let mut cursor = skip_ws(body, end);
+    loop {
+        if !body[cursor..].starts_with(KEY_OPEN) {
+            break;
+        }
+        let key_start = skip_ws(body, cursor + KEY_OPEN.len());
+        let Some(key_end) = body[key_start..].find(KEY_CLOSE).map(|i| key_start + i) else {
+            return LiteralCall { name, arguments: Value::Object(args), complete: false };
+        };
+        let key = body[key_start..key_end].trim().to_string();
+        if key.is_empty() {
+            return LiteralCall { name, arguments: Value::Object(args), complete: false };
+        }
+        cursor = skip_ws(body, key_end + KEY_CLOSE.len());
+        if !body[cursor..].starts_with(VAL_OPEN) {
+            return LiteralCall { name, arguments: Value::Object(args), complete: false };
+        }
+        let val_start = cursor + VAL_OPEN.len();
+        let value_close = body[val_start..].find(VAL_CLOSE).map(|i| val_start + i);
+        let next_key = body[val_start..].find(KEY_OPEN).map(|i| val_start + i);
+        let (val_end, next_cursor, closed) = match (value_close, next_key) {
+            (Some(close), None) => (close, skip_ws(body, close + VAL_CLOSE.len()), true),
+            (Some(close), Some(next)) if close < next => (close, skip_ws(body, close + VAL_CLOSE.len()), true),
+            (_, Some(next)) => (next, next, false),
+            (None, None) => (body.len(), body.len(), false),
+        };
+        let raw = &body[val_start..val_end];
+        let trimmed = raw.trim();
+        // JSON objects/arrays stay their JSON value; anything else is the string as written.
+        let value = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(raw.to_string()))
+        } else {
+            Value::String(raw.to_string())
+        };
+        args.insert(key, value);
+        cursor = next_cursor;
+        if !closed {
+            return LiteralCall { name, arguments: Value::Object(args), complete: false };
+        }
+    }
+    let complete = body[cursor..].trim().is_empty();
+    LiteralCall { name, arguments: Value::Object(args), complete }
+}

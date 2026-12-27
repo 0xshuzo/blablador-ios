@@ -1555,6 +1555,17 @@ impl Ui for Screen {
         });
     }
 
+    fn discard_reply(&mut self) {
+        self.with(|s| {
+            // The reply just streamed is being asked for again: take back the answer and thinking items it
+            // left on screen, leaving the conversation before it as it was.
+            while matches!(s.items.last().map(|i| &i.kind), Some(Kind::Answer | Kind::Thinking)) {
+                s.items.pop();
+            }
+            s.top = None;
+        });
+    }
+
     fn end_reply(&mut self) {
         if let Some(v) = &mut self.voice {
             v.end_reply();

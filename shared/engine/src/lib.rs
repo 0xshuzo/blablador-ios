@@ -4,6 +4,7 @@
 //! permissions and screen.
 #![forbid(unsafe_code)]
 
+pub mod anomaly;
 pub mod calls;
 pub mod compaction;
 pub mod context;
