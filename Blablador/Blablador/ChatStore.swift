@@ -2025,22 +2025,172 @@ final class ChatStore: ObservableObject {
     static let summaryPrompt = "Summarize this conversation so an assistant can continue it without the original messages. " +
         "Write it in the conversation's language under these headings:\n" +
         "Goal: what the user wants overall.\n" +
-        "Requirements: constraints, preferences and details the user gave.\n" +
+        "Requirements: constraints, preferences and details the user gave, quoted in their own words.\n" +
+        "All user messages: every message the user wrote, verbatim and in order; leave out notes from the app.\n" +
         "Decisions: what was settled, and facts, names and numbers found.\n" +
         "Work state: what is done, results of tools, errors met.\n" +
-        "Next: open questions and the next step.\n" +
+        "Files and code sections: each path marked READ or MODIFIED, how it changed, and the key snippets.\n" +
+        "Next: open questions and the single next step, quoting verbatim where the task was left off.\n" +
         "Files and links: names of documents, files, URLs and code mentioned.\n" +
-        "At most 500 words. Reply with only the summary."
+        "At most 500 words for the other sections; the All user messages section is exempt and must stay verbatim. Reply with only the summary."
 
-    /// `messages` with tool results older than the last `keepToolResults` shortened.
+    /// The original task statement: the first user message, kept verbatim across compaction generations.
+    nonisolated static func pinnedInstruction(from messages: [ChatMessage]) -> String? {
+        for m in messages where m.role == .user && !m.isError {
+            let text = m.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { return text.count <= 8_000 ? text : nil }
+        }
+        return nil
+    }
+
+    /// Pinned instructions carried by a previous summary.
+    nonisolated static func escapePinned(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    nonisolated static func unescapePinned(_ text: String) -> String {
+        text.replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    nonisolated static func parsePinnedAnchors(_ summary: String?) -> [String] {
+        guard let summary, let open = summary.range(of: "<pinned-user-instructions>"),
+              let close = summary.range(of: "</pinned-user-instructions>", range: open.upperBound..<summary.endIndex) else { return [] }
+        let block = String(summary[open.upperBound..<close.lowerBound])
+        var out: [String] = []
+        for part in block.components(separatedBy: "<instruction>").dropFirst() {
+            guard let end = part.range(of: "</instruction>") else { continue }
+            let text = unescapePinned(String(part[..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))
+            if !text.isEmpty && text.count <= 8_000 { out.append(text) }
+        }
+        return out
+    }
+
+    nonisolated static func pinnedBlock(_ anchors: [String]) -> String {
+        let valid = anchors.filter { !$0.isEmpty && $0.count <= 8_000 }
+        guard !valid.isEmpty else { return "" }
+        let body = valid.map { "<instruction>\n\(escapePinned($0))\n</instruction>" }.joined(separator: "\n")
+        return "<pinned-user-instructions>\n[Pinned verbatim — the user's original instructions; quote exactly, never rephrase, never drop]\n\(body)\n</pinned-user-instructions>\n\n"
+    }
+
+    /// Prepends the pinned task statement (and any anchors from the previous summary) to a new summary.
+    nonisolated static func withPinnedAnchors(summary: String, messages: [ChatMessage], previous: String?) -> String {
+        var anchors = parsePinnedAnchors(previous)
+        // An older summary written before anchors existed has none: fall back to the first user message.
+        if anchors.isEmpty, let pin = pinnedInstruction(from: messages), !anchors.contains(pin) { anchors.append(pin) }
+        return pinnedBlock(Array(anchors.prefix(4))) + summary
+    }
+
+    /// Keeps the start and end of a long tool result: the command/status line at the start, failures and exit
+    /// lines at the end.
+    nonisolated static func toolResultHeadTail(_ text: String, head: Int = 2_000, tail: Int = 500) -> String {
+        guard text.count > head + tail else { return text }
+        let omitted = text.count - head - tail
+        return "\(text.prefix(head))\n\n[... \(omitted) characters omitted ...]\n\n\(text.suffix(tail))"
+    }
+
+    /// Sanitises a model reply: orphan `</think>` tags, replacement characters/NUL, and 7+ newline runs.
+    nonisolated static func sanitizeReply(_ text: String) -> String {
+        var out = ""
+        var depth = 0
+        var rest = text[...]
+        while !rest.isEmpty {
+            let open = rest.range(of: "<think>")
+            let close = rest.range(of: "</think>")
+            if let o = open, close == nil || o.lowerBound < close!.lowerBound {
+                out += String(rest[..<o.lowerBound]) + "<think>"
+                depth += 1
+                rest = rest[o.upperBound...]
+            } else if let c = close {
+                out += String(rest[..<c.lowerBound])
+                if depth > 0 { depth -= 1; out += "</think>" }
+                rest = rest[c.upperBound...]
+            } else {
+                out += String(rest)
+                break
+            }
+        }
+        out = out.replacingOccurrences(of: "\u{FFFD}", with: "").replacingOccurrences(of: "\0", with: "")
+        var collapsed = ""
+        var run = 0
+        for ch in out {
+            if ch == "\n" {
+                run += 1
+            } else {
+                collapsed += run >= 7 ? "\n" : String(repeating: "\n", count: run)
+                run = 0
+                collapsed.append(ch)
+            }
+        }
+        collapsed += run >= 7 ? "\n" : String(repeating: "\n", count: run)
+        return collapsed
+    }
+
+    static let repetitionHint = "The previous response repeats the same phrase over and over and adds no new information. Regenerate: give one clear, non-repeating reply; if an action is needed, issue it through a standard tool call."
+    static let prematureHint = "The previous response announced an action you were about to take (e.g. let me check ...) but then stopped without executing it. Regenerate: either issue that action through a standard tool call, or drop the announcement and give a complete, finished reply."
+    static let maxAnomalyRetries = 2
+
+    nonisolated static func lineRepetition(_ text: String) -> Bool {
+        let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard !lines.isEmpty, !text.isEmpty else { return false }
+        var counts: [String: Int] = [:]
+        for line in lines { counts[line, default: 0] += 1 }
+        let maxCount = counts.values.max() ?? 0
+        var maxRatio = 0.0
+        for (line, count) in counts where count >= 2 {
+            maxRatio = max(maxRatio, Double(line.count * count) / Double(text.count))
+        }
+        return maxCount > 10 && maxRatio > 0.2
+    }
+
+    nonisolated static func prematureStop(_ text: String) -> Bool {
+        // Only an action announcement at the start of a sentence counts: "Let me know if ..." or a normal short
+        // answer must not be treated as a premature stop.
+        let lower = text.lowercased()
+        let prefixes = ["let me ", "i'll ", "i will ", "i need to ", "i should ", "next, i'll ", "next, i will ", "next i "]
+        let actions = ["check", "inspect", "read", "look", "run", "test", "build", "implement", "modify", "edit", "write", "create", "fix", "try", "verify", "investigate", "remove"]
+        var announced = false
+        let sentences = lower.components(separatedBy: CharacterSet(charactersIn: "\n.!?")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        for sentence in sentences {
+            let body: String
+            if sentence.hasPrefix("now ") { body = String(sentence.dropFirst(4)) } else { body = sentence }
+            guard let prefix = prefixes.first(where: { body.hasPrefix($0) }) else { continue }
+            let rest = body.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+            let verb = rest.split(separator: " ").first.map(String.init) ?? ""
+            if actions.contains(verb) { announced = true; break }
+        }
+        guard announced else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix(":") || trimmed.hasSuffix("...") || trimmed.hasSuffix("…") { return true }
+        // An announcement at the very end of the reply (even as a complete sentence after a long answer).
+        let lastSentence = sentences.last ?? ""
+        let lastBody = lastSentence.hasPrefix("now ") ? String(lastSentence.dropFirst(4)) : lastSentence
+        if let prefix = prefixes.first(where: { lastBody.hasPrefix($0) }) {
+            let rest = lastBody.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+            let verb = rest.split(separator: " ").first.map(String.init) ?? ""
+            if actions.contains(verb) { return true }
+        }
+        return false
+    }
+
+    /// What is degenerate about a finished reply, with the hint to resample it, or nil when it looks fine.
+    nonisolated static func anomalyHint(answer: String, reasoning: String) -> String? {
+        if lineRepetition(answer) || lineRepetition(reasoning) { return repetitionHint }
+        if !answer.isEmpty && prematureStop(answer) { return prematureHint }
+        return nil
+    }
+
+    /// `messages` with tool results older than the last `keepToolResults` shortened to their start and end (so
+    /// failures and exit lines survive).
     nonisolated static func pruned(_ messages: [[String: Any]]) -> [[String: Any]] {
         let tools = messages.indices.filter { messages[$0]["role"] as? String == "tool" }
         let old = Set(tools.dropLast(keepToolResults))
         return messages.enumerated().map { index, message in
-            guard old.contains(index), let content = message["content"] as? String,
-                  content.count > prunedLength + prunedNote.count else { return message }
+            guard old.contains(index), let content = message["content"] as? String else { return message }
+            let shortened = Self.toolResultHeadTail(content, head: prunedLength, tail: 400)
+            let replacement = shortened + prunedNote
+            guard shortened != content, replacement.count < content.count else { return message }
             var message = message
-            message["content"] = String(content.prefix(prunedLength)) + prunedNote
+            message["content"] = replacement
             return message
         }
     }
@@ -2090,11 +2240,12 @@ final class ChatStore: ObservableObject {
         }
         let summary = Self.splitThinking(reply).answer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !summary.isEmpty, let index = conversations.firstIndex(where: { $0.id == conversation.id }) else { return nil }
-        conversations[index].summary = summary
+        let anchored = Self.withPinnedAnchors(summary: summary, messages: conversation.messages, previous: conversation.summary)
+        conversations[index].summary = anchored
         conversations[index].summaryCount = end
         persist()
         var compacted = conversation
-        compacted.summary = summary
+        compacted.summary = anchored
         compacted.summaryCount = end
         return compacted
     }
@@ -2140,6 +2291,7 @@ final class ChatStore: ObservableObject {
         // Replies cut off at the length limit, and empty replies, get a note and another round, a few times.
         var cutOff = 0
         var emptyNudged = false
+        var anomalyRetries = 0
         // The final round answered with nothing but tool calls: asked once more, firmly and with tools refused.
         var finalRetried = false
 
@@ -2227,6 +2379,7 @@ final class ChatStore: ObservableObject {
                         }
                     }
                 }
+                text = Self.sanitizeReply(text)
                 show(force: true)
                 let streamed = firstPiece.map { Date().timeIntervalSince($0) } ?? 0
                 let written = usageTokens > 0 ? usageTokens : (text.count + reasoning.count) / 4
@@ -2270,6 +2423,14 @@ final class ChatStore: ObservableObject {
                 // Out of retries, or in the final or checking round: a cut-off call still never runs.
                 calls = []
                 updateMessage(replyID) { $0.content = prefix }
+            }
+            if !isFinalRound, !checking, calls.isEmpty, finishReason != "length", !answer.isEmpty,
+               anomalyRetries < Self.maxAnomalyRetries, let hint = Self.anomalyHint(answer: answer, reasoning: reasoning.isEmpty ? Self.splitThinking(text).thinking : reasoning) {
+                // A degenerate reply (repeated lines, announced action that never ran): ask for it again.
+                anomalyRetries += 1
+                updateMessage(replyID) { $0.content = prefix; $0.reasoning = reasoningPrefix }
+                Self.addNote(&messages, hint)
+                continue
             }
             if !isFinalRound, !checking, calls.isEmpty, answer.isEmpty, !Self.containsToolMarkup(text), !emptyNudged {
                 // An empty reply: ask once to go on.

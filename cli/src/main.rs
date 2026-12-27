@@ -1611,7 +1611,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     // A Blablador alias can point at a model with a much smaller window than the one just
                     // left, so the conversation that fitted a moment ago may not fit now. Say so before the
                     // next request fails, rather than after.
-                    let limit = settings.compact_limit(window);
+                    let limit = settings.compact_limit_with_output(window, agent.provider.output_tokens(args));
                     if carried > limit {
                         screen.error(&format!(
                             "This conversation is about {} tokens and {args} holds {} ({} once there is room for a reply).",
@@ -1883,7 +1883,7 @@ fn replay(screen: &mut tui::Screen, agent: &agent::Agent) {
             "tool" => {
                 let name = m.tool_call_id.as_ref().and_then(|id| names.get(id)).cloned().unwrap_or_default();
                 let is_error = m.content.starts_with("Error") || m.content.starts_with("Not allowed");
-                screen.tool_end(&name, &crate::plugin::ToolOutput { content: m.content.clone(), is_error, images: m.images.clone(), shown: None, cwd: None });
+                screen.tool_end(&name, &crate::plugin::ToolOutput { content: m.content.clone(), is_error, images: m.images.clone(), shown: None, cwd: None, timed_out: false, structured: false });
             }
             _ => {}
         }

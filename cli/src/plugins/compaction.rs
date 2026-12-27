@@ -33,7 +33,7 @@ impl Compaction {
         let reasoning = ctx.provider.takes_reasoning(ctx.model);
         let used = used_tokens(ctx.session.measured, ctx.session.measured_at, crate::tokens::ratio(ctx.model), messages, 0, reasoning);
         let window = crate::context::resolve(ctx.model, ctx.provider.context_length(ctx.model));
-        (used, self.settings.compact_limit(window))
+        (used, self.settings.compact_limit_with_output(window, ctx.provider.output_tokens(ctx.model)))
     }
 }
 

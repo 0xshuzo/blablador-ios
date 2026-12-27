@@ -166,7 +166,12 @@ impl Tool for AppTool {
 fn output(result: anyhow::Result<String>) -> ToolOutput {
     match result {
         Ok(text) => ToolOutput::ok(text),
-        Err(error) => ToolOutput::err(format!("{error:#}")),
+        Err(error) => {
+            let text = format!("{error:#}");
+            let mut out = ToolOutput::err(text);
+            out.timed_out = error.downcast_ref::<crate::tools::TimedOut>().is_some();
+            out
+        }
     }
 }
 
@@ -544,7 +549,7 @@ impl Seat {
             return;
         }
         let window = blablador_engine::context::resolve(&self.model, self.provider.context_length(&self.model));
-        let limit = (window as f64 * COMPACT_AT) as u64;
+        let limit = blablador_engine::compaction::compaction_limit(window, COMPACT_AT, None, self.provider.output_tokens(&self.model));
         if used <= limit || used <= self.gave_up_at + self.gave_up_at / 5 {
             return;
         }
@@ -907,7 +912,7 @@ pub fn app_tools(
             kind: Kind::Exec,
             subject: None,
             run: Box::new(move |a| match h.block_on(library.call(&t, a)) {
-                Ok((text, failed)) => ToolOutput { content: text, is_error: failed, images: Vec::new(), shown: None, cwd: None },
+                Ok((text, failed)) => ToolOutput { content: text, is_error: failed, images: Vec::new(), shown: None, cwd: None, timed_out: false, structured: false },
                 Err(error) => ToolOutput::err(format!("{error:#}")),
             }),
         }));
