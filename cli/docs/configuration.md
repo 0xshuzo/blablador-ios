@@ -260,3 +260,7 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
   repeated lines or corrupted characters) is not kept in the conversation: the reply is sanitised or rebuilt, or
   asked for again with a short hint within a small per-reply budget. An identical tool call whose output has not
   changed three times in a row is not run a fourth time until something changes.
+- `BLA_ANOMALY_OBSERVE=1` and `BLA_REPEAT_GUARD_OBSERVE=1` only log what those guards would do (tag and preview on
+  standard error) and leave the reply and the calls alone, for checking for false positives.
+- Harness reminders (such as the plan reminder) are sent as mid-history `system` messages; a server that refuses
+  that role automatically gets them wrapped in `<system-reminder>` as a user message instead, remembered per model.
