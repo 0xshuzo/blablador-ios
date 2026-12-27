@@ -127,6 +127,7 @@ pub const TOOL_GROUPS: &[(&str, &str, &[&str])] = &[
     ("teams", "start a team of agents on one shared board (after the user types /swarm)", &["team_start"]),
     ("artifacts", "keep long results as named files: write, read, list", &["artifact_write", "artifact_read", "artifact_list"]),
     ("chats", "search the user's earlier conversations", &["search_chats"]),
+    ("verify", "independent post-change review with mechanical validation: AuditSpec", &["AuditSpec"]),
 ];
 
 /// The plugins whose part of the system prompt is only about a group's tools, so it is left out until one is on.

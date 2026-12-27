@@ -249,7 +249,7 @@ impl Permissions {
             return match self.mode() {
                 Mode::Yolo => Decision::Allow,
                 Mode::Plan => Decision::Deny("plan mode is read-only; this installs software".into()),
-                _ => Decision::Ask("it installs software, and asks every time".into()),
+                _ => Decision::Ask(tool.ask_reason(args).unwrap_or_else(|| "it asks every time".into())),
             };
         }
         // Yolo asks nothing at all, ask rules included; only a deny rule still stops it.
