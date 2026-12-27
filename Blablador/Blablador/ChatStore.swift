@@ -1983,6 +1983,14 @@ final class ChatStore: ObservableObject {
     }
 
     /// Pinned instructions carried by a previous summary.
+    nonisolated static func escapePinned(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    nonisolated static func unescapePinned(_ text: String) -> String {
+        text.replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&amp;", with: "&")
+    }
+
     nonisolated static func parsePinnedAnchors(_ summary: String?) -> [String] {
         guard let summary, let open = summary.range(of: "<pinned-user-instructions>"),
               let close = summary.range(of: "</pinned-user-instructions>", range: open.upperBound..<summary.endIndex) else { return [] }
@@ -1990,23 +1998,24 @@ final class ChatStore: ObservableObject {
         var out: [String] = []
         for part in block.components(separatedBy: "<instruction>").dropFirst() {
             guard let end = part.range(of: "</instruction>") else { continue }
-            let text = String(part[..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = unescapePinned(String(part[..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))
             if !text.isEmpty && text.count <= 8_000 { out.append(text) }
         }
         return out
     }
 
     nonisolated static func pinnedBlock(_ anchors: [String]) -> String {
-        let valid = anchors.filter { !$0.isEmpty && $0.count <= 8_000 && !$0.contains("<instruction>") && !$0.contains("</pinned-user-instructions>") }
+        let valid = anchors.filter { !$0.isEmpty && $0.count <= 8_000 }
         guard !valid.isEmpty else { return "" }
-        let body = valid.map { "<instruction>\n\($0)\n</instruction>" }.joined(separator: "\n")
+        let body = valid.map { "<instruction>\n\(escapePinned($0))\n</instruction>" }.joined(separator: "\n")
         return "<pinned-user-instructions>\n[Pinned verbatim — the user's original instructions; quote exactly, never rephrase, never drop]\n\(body)\n</pinned-user-instructions>\n\n"
     }
 
     /// Prepends the pinned task statement (and any anchors from the previous summary) to a new summary.
     nonisolated static func withPinnedAnchors(summary: String, messages: [ChatMessage], previous: String?) -> String {
         var anchors = parsePinnedAnchors(previous)
-        if previous == nil, let pin = pinnedInstruction(from: messages), !anchors.contains(pin) { anchors.append(pin) }
+        // An older summary written before anchors existed has none: fall back to the first user message.
+        if anchors.isEmpty, let pin = pinnedInstruction(from: messages), !anchors.contains(pin) { anchors.append(pin) }
         return pinnedBlock(Array(anchors.prefix(4))) + summary
     }
 
@@ -2073,11 +2082,27 @@ final class ChatStore: ObservableObject {
     }
 
     nonisolated static func prematureStop(_ text: String) -> Bool {
+        // Only an action announcement at the start of a sentence counts: "Let me know if ..." or a normal short
+        // answer must not be treated as a premature stop.
         let lower = text.lowercased()
-        let intents = ["let me ", "i'll ", "i will ", "i need to ", "i should ", "next, i"]
-        guard intents.contains(where: { lower.contains($0) }) else { return false }
+        let prefixes = ["let me ", "i'll ", "i will ", "i need to ", "i should ", "next, i'll ", "next, i will ", "next i "]
+        let actions = ["check", "inspect", "read", "look", "run", "test", "build", "implement", "modify", "edit", "write", "create", "fix", "try", "verify", "investigate", "remove"]
+        var announced = false
+        let sentences = lower.components(separatedBy: CharacterSet(charactersIn: "\n.!?")).map { $0.trimmingCharacters(in: .whitespaces) }
+        for sentence in sentences {
+            let body: String
+            if sentence.hasPrefix("now ") { body = String(sentence.dropFirst(4)) } else { body = sentence }
+            guard let prefix = prefixes.first(where: { body.hasPrefix($0) }) else { continue }
+            let rest = body.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+            let verb = rest.split(separator: " ").first.map(String.init) ?? ""
+            if actions.contains(verb) { announced = true; break }
+        }
+        guard announced else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.hasSuffix(":") || trimmed.hasSuffix("...") || trimmed.hasSuffix("…") || text.count < 240
+        if trimmed.hasSuffix(":") || trimmed.hasSuffix("...") || trimmed.hasSuffix("…") || text.count < 240 { return true }
+        // An announcement left open at the very end of the reply.
+        for prefix in prefixes where lower.hasSuffix(prefix.trimmingCharacters(in: .whitespaces)) { return true }
+        return false
     }
 
     /// What is degenerate about a finished reply, with the hint to resample it, or nil when it looks fine.
@@ -2087,15 +2112,17 @@ final class ChatStore: ObservableObject {
         return nil
     }
 
-    /// `messages` with tool results older than the last `keepToolResults` shortened.
+    /// `messages` with tool results older than the last `keepToolResults` shortened to their start and end (so
+    /// failures and exit lines survive).
     nonisolated static func pruned(_ messages: [[String: Any]]) -> [[String: Any]] {
         let tools = messages.indices.filter { messages[$0]["role"] as? String == "tool" }
         let old = Set(tools.dropLast(keepToolResults))
         return messages.enumerated().map { index, message in
-            guard old.contains(index), let content = message["content"] as? String,
-                  content.count > prunedLength + prunedNote.count else { return message }
+            guard old.contains(index), let content = message["content"] as? String else { return message }
+            let shortened = Self.toolResultHeadTail(content, head: prunedLength, tail: 400)
+            guard shortened != content else { return message }
             var message = message
-            message["content"] = String(content.prefix(prunedLength)) + prunedNote
+            message["content"] = shortened + prunedNote
             return message
         }
     }
@@ -2333,7 +2360,7 @@ final class ChatStore: ObservableObject {
                anomalyRetries < Self.maxAnomalyRetries, let hint = Self.anomalyHint(answer: answer, reasoning: reasoning) {
                 // A degenerate reply (repeated lines, announced action that never ran): ask for it again.
                 anomalyRetries += 1
-                updateMessage(replyID) { $0.content = prefix }
+                updateMessage(replyID) { $0.content = prefix; $0.reasoning = reasoningPrefix }
                 Self.addNote(&messages, hint)
                 continue
             }

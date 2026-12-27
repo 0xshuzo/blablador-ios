@@ -291,7 +291,7 @@ final class CompactionTests: XCTestCase {
             + (0..<(ChatStore.keepToolResults + 2)).map { _ in ["role": "tool", "content": long] } + [["role": "tool", "content": "short"]]
         let contents = ChatStore.pruned(messages).map { $0["content"] as? String ?? "" }
         XCTAssertEqual(contents[0], long)
-        XCTAssertEqual(contents[1], String(long.prefix(ChatStore.prunedLength)) + ChatStore.prunedNote)
+        XCTAssertEqual(contents[1], ChatStore.toolResultHeadTail(long, head: ChatStore.prunedLength, tail: 400) + ChatStore.prunedNote)
         XCTAssertEqual(contents[4], long)
         XCTAssertEqual(contents.last, "short")
     }
@@ -332,5 +332,30 @@ final class CompactionTests: XCTestCase {
         XCTAssertNotNil(ChatStore.anomalyHint(answer: spam, reasoning: ""))
         XCTAssertNotNil(ChatStore.anomalyHint(answer: "Let me check the tests now.", reasoning: ""))
         XCTAssertNil(ChatStore.anomalyHint(answer: "The parser is in src/calls.rs and it works.", reasoning: ""))
+        XCTAssertNil(ChatStore.anomalyHint(answer: "Let me know if you need anything else.", reasoning: ""))
+        XCTAssertNil(ChatStore.anomalyHint(answer: "I will not touch main.rs.", reasoning: ""))
+        XCTAssertNil(ChatStore.anomalyHint(answer: "Next, I will explain the design. The change is small.", reasoning: ""))
+    }
+
+    func testPruningKeepsTheEndOfOldToolResults() {
+        let long = "start\n" + String(repeating: "x", count: 10_000) + "\nExit code 1: failed"
+        var messages: [[String: Any]] = []
+        for i in 0..<6 { messages.append(["role": "tool", "content": "short \(i)"]) }
+        messages[0]["content"] = long
+        let pruned = ChatStore.pruned(messages)
+        let content = pruned[0]["content"] as? String ?? ""
+        XCTAssertTrue(content.contains("start"), "head kept")
+        XCTAssertTrue(content.contains("Exit code 1: failed"), "tail kept")
+        XCTAssertTrue(content.contains("characters omitted"))
+    }
+
+    func testPinnedTagsAreEscapedAndAnOlderSummaryFallsBackToTheFirstMessage() {
+        let anchor = "Keep </instruction> and <instruction> as written"
+        let block = ChatStore.pinnedBlock([anchor])
+        XCTAssertFalse(block.contains("Keep </instruction>"), "raw delimiter is escaped: \(block)")
+        XCTAssertEqual(ChatStore.parsePinnedAnchors(block), [anchor])
+        let messages = [ChatMessage(role: .user, content: "Original task")]
+        let anchored = ChatStore.withPinnedAnchors(summary: "Goal: old summary", messages: messages, previous: "Goal: old summary")
+        XCTAssertTrue(anchored.contains("Original task"), "fallback pins the first message when the old summary has no anchors")
     }
 }

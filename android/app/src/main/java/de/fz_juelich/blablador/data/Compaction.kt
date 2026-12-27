@@ -32,6 +32,10 @@ object Compaction {
         ?.content?.trim()
         ?.takeIf { it.isNotEmpty() && it.length <= 8_000 }
 
+    fun escapePinned(text: String): String = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    fun unescapePinned(text: String): String = text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
     /** Pinned instructions carried by a previous summary. */
     fun parsePinnedAnchors(summary: String?): List<String> {
         if (summary == null) return emptyList()
@@ -43,21 +47,22 @@ object Compaction {
         val block = after.substring(0, close)
         return block.split("<instruction>").drop(1).mapNotNull { part ->
             val end = part.indexOf("</instruction>")
-            if (end < 0) null else part.substring(0, end).trim().takeIf { it.isNotEmpty() && it.length <= 8_000 }
+            if (end < 0) null else unescapePinned(part.substring(0, end).trim()).takeIf { it.isNotEmpty() && it.length <= 8_000 }
         }
     }
 
     fun pinnedBlock(anchors: List<String>): String {
-        val valid = anchors.filter { it.isNotEmpty() && it.length <= 8_000 && "<instruction>" !in it && "</pinned-user-instructions>" !in it }
+        val valid = anchors.filter { it.isNotEmpty() && it.length <= 8_000 }
         if (valid.isEmpty()) return ""
-        val body = valid.joinToString("\n") { "<instruction>\n$it\n</instruction>" }
+        val body = valid.joinToString("\n") { "<instruction>\n${escapePinned(it)}\n</instruction>" }
         return "<pinned-user-instructions>\n[Pinned verbatim — the user's original instructions; quote exactly, never rephrase, never drop]\n$body\n</pinned-user-instructions>\n\n"
     }
 
     /** Prepends the pinned task statement (and any anchors from the previous summary) to a new summary. */
     fun withPinnedAnchors(summary: String, messages: List<ChatMessage>, previous: String?): String {
         val anchors = parsePinnedAnchors(previous).toMutableList()
-        if (previous == null) {
+        // An older summary written before anchors existed has none: fall back to the first user message.
+        if (anchors.isEmpty()) {
             pinnedInstruction(messages)?.let { if (it !in anchors) anchors += it }
         }
         return pinnedBlock(anchors.take(4)) + summary
@@ -76,9 +81,13 @@ object Compaction {
         val old = toolIndices.dropLast(KEEP_TOOL_RESULTS).toSet()
         return messages.mapIndexed { index, message ->
             val content = jsonString(message["content"])
-            if (index in old && content != null && content.length > PRUNED_LENGTH + PRUNED_NOTE.length) {
-                JsonObject(message + ("content" to JsonPrimitive(content.take(PRUNED_LENGTH) + PRUNED_NOTE)))
-            } else message
+            if (index in old && content != null) {
+                val shortened = toolResultHeadTail(content, PRUNED_LENGTH, 400)
+                if (shortened != content) {
+                    return@mapIndexed JsonObject(message + ("content" to JsonPrimitive(shortened + PRUNED_NOTE)))
+                }
+            }
+            message
         }
     }
 }

@@ -1514,7 +1514,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (!checking && !isFinalRound && calls.isEmpty() && end != ReplyEnd.cutOff && answer.isNotEmpty() && anomalyRetries < ReplyAnomaly.MAX_RETRIES) {
                 ReplyAnomaly.detect(answer, thought)?.let { hint ->
                     anomalyRetries++
-                    updateMessage(replyId) { it.copy(content = prefix) }
+                    updateMessage(replyId) { it.copy(content = prefix, reasoning = reasoningPrefix) }
                     RoleAlternation.addNote(messages, hint)
                     continue
                 }

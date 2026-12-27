@@ -57,11 +57,22 @@ object ReplyAnomaly {
     }
 
     fun prematureStop(text: String): Boolean {
+        // Only an action announcement at the start of a sentence counts: "Let me know ..." and normal short
+        // answers must not be treated as premature stops.
         val lower = text.lowercase()
-        val intents = listOf("let me ", "i'll ", "i will ", "i need to ", "i should ", "next, i")
-        if (intents.none { it in lower }) return false
+        val prefixes = listOf("let me ", "i'll ", "i will ", "i need to ", "i should ", "next, i'll ", "next, i will ", "next i ")
+        val actions = setOf("check", "inspect", "read", "look", "run", "test", "build", "implement", "modify", "edit", "write", "create", "fix", "try", "verify", "investigate", "remove")
+        val announced = lower.split(Regex("[\\n.!?]")).map { it.trim() }.any { sentence ->
+            val body = if (sentence.startsWith("now ")) sentence.removePrefix("now ") else sentence
+            val prefix = prefixes.firstOrNull { body.startsWith(it) } ?: return@any false
+            val rest = body.removePrefix(prefix).trim()
+            val verb = rest.split(" ").firstOrNull().orEmpty()
+            verb in actions
+        }
+        if (!announced) return false
         val trimmed = text.trim()
-        return trimmed.endsWith(":") || trimmed.endsWith("...") || trimmed.endsWith("…") || text.length < 240
+        if (trimmed.endsWith(":") || trimmed.endsWith("...") || trimmed.endsWith("…") || text.length < 240) return true
+        return prefixes.any { lower.endsWith(it.trim()) }
     }
 
     /** The hint to resample a degenerate reply, or null when it looks fine. */
