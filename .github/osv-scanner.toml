@@ -23,7 +23,3 @@ reason = "chrono is unmaintained (no fixed version); pulled in transitively"
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0192"
 reason = "ttf-parser is unmaintained (no fixed version); pulled in by egui/epaint"
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0724"
-reason = "zbus 5.19.0 is pinned by keyring 4.2.0 (latest 4.x); fixed only in zbus 6.9.0 / keyring 5.0.0-alpha.2 (no stable keyring 5 yet). Tracking issue: https://github.com/surak/blablador-ios/issues/390"
