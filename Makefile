@@ -272,6 +272,7 @@ lint:
 	git diff --check "$(LINT_BASE)" --
 	git -c core.whitespace=tab-in-indent diff --check "$(LINT_BASE)" -- '*.swift' '*.kt' '*.kts' '*.rs' '*.py' '*.yml' '*.yaml'
 	python3 scripts/check-docs.py
+	python3 scripts/check-supply-chain.py
 
 test: test-app
 

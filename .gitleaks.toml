@@ -1,0 +1,13 @@
+# gitleaks configuration: the default rule set plus the matches reviewed and confirmed not to be credentials.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = 'Keychain access group (team id + bundle id), not a secret (KeychainHelper.swift)'
+regexTarget = "line"
+regexes = ['''accessGroup = "4Q84Z7RZ3Z\.de\.fz-juelich\.blablador"''']
+
+[[allowlists]]
+description = 'Generated decision examples: option keys such as "key":"english" trip the generic-api-key entropy heuristic'
+paths = ['''(^|.*/)DecisionExamples\.swift$''', '''(^|.*/)decision-examples\.json$''']
