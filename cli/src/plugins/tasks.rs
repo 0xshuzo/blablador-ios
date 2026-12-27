@@ -36,6 +36,24 @@ struct State {
     nudged: bool,
 }
 
+/// Whether `from` reaches `to` through `blocks` edges in a candidate task graph.
+fn reaches_in(tasks: &[Task], from: u32, to: u32) -> bool {
+    let mut stack = vec![from];
+    let mut seen = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur == to {
+            return true;
+        }
+        if !seen.insert(cur) {
+            continue;
+        }
+        if let Some(task) = tasks.iter().find(|t| t.id == cur) {
+            stack.extend(task.blocks.iter().copied());
+        }
+    }
+    false
+}
+
 impl State {
     fn working(&self) -> bool {
         self.tasks.iter().any(|t| t.status != "completed")
@@ -55,10 +73,6 @@ impl State {
 
     fn find(&self, id: u32) -> Option<&Task> {
         self.tasks.iter().find(|t| t.id == id)
-    }
-
-    fn find_mut(&mut self, id: u32) -> Option<&mut Task> {
-        self.tasks.iter_mut().find(|t| t.id == id)
     }
 
     fn create(&mut self, args: &Value) -> Result<Task, String> {
@@ -134,74 +148,83 @@ impl State {
                 }
             }
         }
-        // Dependencies: adding "blocks" or "blockedBy" must not point at a missing task, itself, or make a cycle.
-        let ids = |key: &str| -> Vec<u32> {
+        // Dependencies: validate the whole candidate graph (including every edge from this update) before
+        // committing anything, so a rejected dependency leaves no partial mutation.
+        let parse_ids = |key: &str| -> Result<Vec<u32>, String> {
+            let mut out = Vec::new();
+            let mut take = |v: &Value| -> Result<(), String> {
+                match v {
+                    Value::Number(n) => out.push(n.as_u64().ok_or_else(|| format!("Invalid task id {n}."))? as u32),
+                    Value::String(s) => {
+                        for word in s.split([',', ' ']) {
+                            let word = word.trim().trim_start_matches('#');
+                            if word.is_empty() {
+                                continue;
+                            }
+                            out.push(word.parse::<u32>().map_err(|_| format!("Invalid task id {word:?}."))?);
+                        }
+                    }
+                    Value::Null => {}
+                    other => return Err(format!("Invalid task id {other}.")),
+                }
+                Ok(())
+            };
             match &args[key] {
-                Value::Array(a) => a.iter().filter_map(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).map(|n| n as u32).collect(),
-                Value::String(s) => s.split([',', ' ']).filter_map(|w| w.trim().parse().ok()).collect(),
-                Value::Number(n) => n.as_u64().map(|n| vec![n as u32]).unwrap_or_default(),
-                _ => Vec::new(),
+                Value::Array(a) => {
+                    for v in a {
+                        take(v)?;
+                    }
+                }
+                Value::String(_) | Value::Number(_) => take(&args[key])?,
+                _ => {}
             }
+            Ok(out)
         };
-        for (key, blocks) in [("addBlocks", true), ("addBlockedBy", false)] {
-            for other in ids(key) {
+        let add_blocks = parse_ids("addBlocks")?;
+        let add_blocked_by = parse_ids("addBlockedBy")?;
+        let mut candidate = self.tasks.clone();
+        if let Some(slot) = candidate.iter_mut().find(|t| t.id == id) {
+            *slot = next.clone();
+        }
+        for (list, blocks) in [(add_blocks, true), (add_blocked_by, false)] {
+            for other in list {
                 if other == id {
                     return Err("A task cannot depend on itself.".into());
                 }
-                if self.find(other).is_none() {
+                if !candidate.iter().any(|t| t.id == other) {
                     return Err(format!("There is no task #{other}."));
                 }
                 // `blocks` means id -> other; `blockedBy` means other -> id.
                 let (from, to) = if blocks { (id, other) } else { (other, id) };
-                if self.reaches(to, from) {
+                if reaches_in(&candidate, to, from) {
                     return Err(format!("That dependency would make a cycle: #{from} blocks #{to}, and #{to} already leads back to #{from}."));
                 }
-                if blocks {
-                    if !next.blocks.contains(&other) {
-                        next.blocks.push(other);
+                if let Some(a) = candidate.iter_mut().find(|t| t.id == id) {
+                    if blocks {
+                        if !a.blocks.contains(&other) {
+                            a.blocks.push(other);
+                            changed = true;
+                        }
+                    } else if !a.blocked_by.contains(&other) {
+                        a.blocked_by.push(other);
                         changed = true;
                     }
-                    if let Some(o) = self.find_mut(other) {
-                        if !o.blocked_by.contains(&id) {
-                            o.blocked_by.push(id);
+                }
+                if let Some(b) = candidate.iter_mut().find(|t| t.id == other) {
+                    if blocks {
+                        if !b.blocked_by.contains(&id) {
+                            b.blocked_by.push(id);
                         }
-                    }
-                } else {
-                    if !next.blocked_by.contains(&other) {
-                        next.blocked_by.push(other);
-                        changed = true;
-                    }
-                    if let Some(o) = self.find_mut(other) {
-                        if !o.blocks.contains(&id) {
-                            o.blocks.push(id);
-                        }
+                    } else if !b.blocks.contains(&id) {
+                        b.blocks.push(id);
                     }
                 }
             }
         }
-        if let Some(slot) = self.find_mut(id) {
-            *slot = next.clone();
-        }
-        Ok((next, changed))
+        self.tasks = candidate;
+        Ok((self.find(id).cloned().expect("task exists"), changed))
     }
 
-    /// Whether `from` reaches `to` through `blocks` edges (used for cycle detection).
-    fn reaches(&self, from: u32, to: u32) -> bool {
-        let mut stack = vec![from];
-        let mut seen = HashSet::new();
-        while let Some(cur) = stack.pop() {
-            if cur == to {
-                return true;
-            }
-            if !seen.insert(cur) {
-                continue;
-            }
-            if let Some(task) = self.find(cur) {
-                stack.extend(task.blocks.iter().copied());
-            }
-        }
-        false
-    }
 
     fn render_list(&self) -> String {
         if self.tasks.is_empty() {
@@ -258,7 +281,12 @@ fn id_arg(args: &Value) -> Option<u32> {
 fn mentions_verification(tasks: &[Task]) -> bool {
     tasks.iter().any(|t| {
         let text = format!("{} {}", t.subject, t.description).to_lowercase();
-        ["verify", "verification", "test", "check", "验证", "测试", "检查"].iter().any(|w| text.contains(w))
+        if ["验证", "测试", "检查"].iter().any(|w| text.contains(w)) {
+            return true;
+        }
+        text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            matches!(word, "verify" | "verification" | "verified" | "test" | "tests" | "testing" | "check" | "checks" | "checking")
+        })
     })
 }
 
@@ -424,32 +452,47 @@ impl Tasks {
         Tasks { state: Arc::default() }
     }
 
-    /// Rebuilds task state from the conversation's task tool calls (resume / branch switch) and reminds the model
-    /// when a task list has been left untouched for ten assistant turns.
-    fn update_from_history(&self, messages: &mut Vec<Message>) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if !state.replayed {
-            let results: std::collections::HashMap<&str, &str> =
-                messages.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m.content.as_str()))).collect();
-            for m in messages.iter() {
-                for c in &m.tool_calls {
-                    let tool = blablador_engine::calls::meant_tool(&c.name);
-                    if !matches!(tool.as_str(), "task_create" | "task_update") {
-                        continue;
-                    }
-                    if results.get(c.id.as_str()).is_some_and(|r| r.starts_with("Error")) {
-                        continue;
-                    }
-                    let Ok(args) = blablador_engine::calls::parse_arguments(&c.arguments) else { continue };
-                    if tool == "task_create" {
-                        let _ = state.create(&args);
-                    } else if let Some(id) = id_arg(&args) {
-                        let _ = state.update(id, &args);
-                    }
+    /// Rebuilds tasks from the conversation's successful task tool calls. Always replays, because /tree moves the
+    /// leaf within the same session; a call whose result is missing or was not a real success (cut off, step
+    /// budget, cancelled, error) is skipped.
+    fn sync_tasks(&self, messages: &[Message]) {
+        let results: std::collections::HashMap<&str, &str> =
+            messages.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m.content.as_str()))).collect();
+        let mut fresh = State::default();
+        for m in messages.iter() {
+            for c in &m.tool_calls {
+                let tool = blablador_engine::calls::meant_tool(&c.name);
+                if !matches!(tool.as_str(), "task_create" | "task_update") {
+                    continue;
+                }
+                let Some(result) = results.get(c.id.as_str()) else { continue };
+                let succeeded = if tool == "task_create" {
+                    result.starts_with("Created task")
+                } else {
+                    result.starts_with("Updated task") || result.starts_with("Deleted task")
+                };
+                if !succeeded {
+                    continue;
+                }
+                let Ok(args) = blablador_engine::calls::parse_arguments(&c.arguments) else { continue };
+                if tool == "task_create" {
+                    let _ = fresh.create(&args);
+                } else if let Some(id) = id_arg(&args) {
+                    let _ = fresh.update(id, &args);
                 }
             }
-            state.replayed = true;
         }
+        let mut state = self.state.lock().unwrap();
+        state.tasks = fresh.tasks;
+        state.hwm = fresh.hwm;
+        state.round = fresh.round;
+        state.replayed = true;
+    }
+
+    /// Rebuilds task state and reminds the model when a task list has been left untouched for ten assistant turns.
+    fn update_from_history(&self, messages: &mut Vec<Message>) -> bool {
+        self.sync_tasks(messages);
+        let mut state = self.state.lock().unwrap();
         if state.tasks.is_empty() || !state.working() {
             return false;
         }
@@ -464,6 +507,17 @@ impl Tasks {
             }
             since_write += 1;
         }
+        // Reconstruct when the last reminder was injected so a resumed session does not repeat it at once.
+        let mut last_reminder = None;
+        let mut seen_assistants = 0usize;
+        for m in messages.iter() {
+            if m.role == "assistant" {
+                seen_assistants += 1;
+            } else if m.note && m.content.contains("The task tools have not been used for") {
+                last_reminder = Some(seen_assistants);
+            }
+        }
+        state.last_reminder_at = last_reminder;
         let since_reminder = state.last_reminder_at.map(|at| assistants.saturating_sub(at)).unwrap_or(usize::MAX);
         if since_write >= 10 && since_reminder >= 10 {
             messages.push(Message::note(format!(
@@ -511,10 +565,11 @@ impl Plugin for Tasks {
     fn before_request(&self, _ctx: &Ctx, messages: &mut Vec<Message>) -> bool {
         self.update_from_history(messages)
     }
-    fn command(&self, _ctx: &Ctx, name: &str, _args: &str, _messages: &mut Vec<Message>) -> Option<Result<CommandResult, String>> {
+    fn command(&self, _ctx: &Ctx, name: &str, _args: &str, messages: &mut Vec<Message>) -> Option<Result<CommandResult, String>> {
         if name != "tasks" {
             return None;
         }
+        self.sync_tasks(messages);
         Some(Ok(CommandResult::Output(self.state.lock().unwrap().render_list())))
     }
 }
@@ -573,6 +628,62 @@ mod tests {
         assert!(cycle.is_error && cycle.content.contains("cycle"), "{}", cycle.content);
         let list = tools[3].run(&json!({}), &ctx);
         assert!(list.content.contains("blocked by #1"), "{}", list.content);
+    }
+
+    #[test]
+    fn same_update_cycles_and_partial_rejections_leave_state_untouched() {
+        let (plugin, tools) = tools();
+        let cancel = AtomicBool::new(false);
+        let ctx = ctx(&cancel);
+        tools[0].run(&json!({"subject": "A"}), &ctx);
+        tools[0].run(&json!({"subject": "B"}), &ctx);
+        tools[0].run(&json!({"subject": "C"}), &ctx);
+        // A single update adding both directions is a cycle and must be refused atomically.
+        let both = tools[2].run(&json!({"taskId": "1", "addBlocks": ["2"], "addBlockedBy": ["2"]}), &ctx);
+        assert!(both.is_error, "{}", both.content);
+        let state = plugin.state.lock().unwrap();
+        assert!(state.find(1).unwrap().blocks.is_empty() && state.find(2).unwrap().blocked_by.is_empty(), "no partial mutation");
+        drop(state);
+        // A later invalid id rejects the whole list, leaving the earlier valid one unlinked.
+        let partial = tools[2].run(&json!({"taskId": "1", "addBlocks": ["2", "99"]}), &ctx);
+        assert!(partial.is_error, "{}", partial.content);
+        let state = plugin.state.lock().unwrap();
+        assert!(state.find(1).unwrap().blocks.is_empty());
+        assert!(state.find(2).unwrap().blocked_by.is_empty());
+        drop(state);
+        // "#2" is the id the list prints, so it is accepted.
+        let hash = tools[2].run(&json!({"taskId": "1", "addBlocks": ["#2"]}), &ctx);
+        assert!(!hash.is_error, "{}", hash.content);
+        assert_eq!(plugin.state.lock().unwrap().find(1).unwrap().blocks, vec![2]);
+        let invalid = tools[2].run(&json!({"taskId": "1", "addBlocks": ["nope"]}), &ctx);
+        assert!(invalid.is_error && invalid.content.contains("Invalid task id"), "{}", invalid.content);
+    }
+
+    #[test]
+    fn verification_matches_words_not_substrings() {
+        let tasks = vec![Task { subject: "Fix latest parser bug".into(), ..Default::default() }];
+        assert!(!mentions_verification(&tasks));
+        let tasks = vec![Task { subject: "Run tests".into(), ..Default::default() }];
+        assert!(mentions_verification(&tasks));
+    }
+
+    #[test]
+    fn replay_skips_calls_that_never_ran_and_rebuilds_on_branch_switches() {
+        let plugin = Tasks::new();
+        let create = crate::llm::ToolCall { id: "c1".into(), name: "task_create".into(), arguments: json!({"subject": "real"}).to_string() };
+        let cut = crate::llm::ToolCall { id: "c2".into(), name: "task_create".into(), arguments: json!({"subject": "never"}).to_string() };
+        let mut messages = vec![
+            Message::user("go"),
+            Message { role: "assistant".into(), tool_calls: vec![create.clone(), cut.clone()], ..Default::default() },
+            Message::tool("c1", "Created task #1: real"),
+            Message::tool("c2", "Not run: your reply was cut off at the model's output limit."),
+        ];
+        plugin.sync_tasks(&messages);
+        assert_eq!(plugin.state.lock().unwrap().tasks.len(), 1, "the cut-off call was not replayed");
+        // A branch switch to a shorter history with no task calls clears the list.
+        let mut rewound = vec![Message::user("go")];
+        plugin.sync_tasks(&mut rewound);
+        assert!(plugin.state.lock().unwrap().tasks.is_empty());
     }
 
     #[test]
