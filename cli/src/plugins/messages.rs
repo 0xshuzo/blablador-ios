@@ -195,8 +195,10 @@ impl Tool for Send {
         format!("→ {}", args["to"].as_str().unwrap_or_default())
     }
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
-        let Some(to) = args["to"].as_str().filter(|t| !t.trim().is_empty()) else { return ToolOutput::err("Say who it is for.") };
-        let Some(text) = args["text"].as_str() else { return ToolOutput::err("Write the message.") };
+        let to_arg = args.get("to").or_else(|| args.get("task_id")).or_else(|| args.get("agent"));
+        let text_arg = args.get("text").or_else(|| args.get("message"));
+        let Some(to) = to_arg.and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) else { return ToolOutput::err("Say who it is for.") };
+        let Some(text) = text_arg.and_then(|v| v.as_str()) else { return ToolOutput::err("Write the message.") };
         let me = crate::registry::self_id().unwrap_or_else(|| "someone".into());
         let my_name = crate::registry::find(&me).map(|a| a.name).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "a bla session".into());
 

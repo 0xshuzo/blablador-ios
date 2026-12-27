@@ -160,7 +160,8 @@ impl Tool for JobStatus {
         Kind::Read
     }
     fn run(&self, args: &Value, _: &ToolCtx) -> ToolOutput {
-        let wanted = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from).or_else(|| args["id"].as_u64().map(|n| n.to_string()));
+        let id_arg = args.get("id").or_else(|| args.get("task_id")).or_else(|| args.get("taskId"));
+        let wanted = id_arg.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from).or_else(|| id_arg.and_then(|v| v.as_u64()).map(|n| n.to_string()));
         match wanted {
             None => ToolOutput::ok(job_list()),
             Some(id) => match job_progress(&id) {
@@ -218,7 +219,8 @@ fn job_progress(id: &str) -> Result<String, String> {
 
 /// A background job's id, however the model spelled it.
 fn id_arg(args: &Value) -> Option<usize> {
-    args["id"].as_u64().map(|i| i as usize).or_else(|| args["id"].as_str().and_then(|s| s.trim().parse().ok()))
+    let id_arg = args.get("id").or_else(|| args.get("task_id")).or_else(|| args.get("taskId"));
+    id_arg.and_then(|v| v.as_u64()).map(|i| i as usize).or_else(|| id_arg.and_then(|v| v.as_str()).and_then(|s| s.trim().parse().ok()))
 }
 
 /// Reads a background job. Here beside `bash` rather than in its own plugin: starting a command and seeing
