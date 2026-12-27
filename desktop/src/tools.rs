@@ -285,6 +285,21 @@ pub fn search_chats(query: &str, chats: &[Conversation]) -> String {
     hits.into_iter().take(MAX_RESULTS).map(|(_, text)| text).collect::<Vec<_>>().join("\n\n")
 }
 
+/// The exit status as the shell reports it: the code, or 128 + signal when a signal ended the process.
+fn exit_status_text(status: &std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return code.to_string();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return format!("{} (signal {signal})", 128 + signal);
+        }
+    }
+    "killed".into()
+}
+
 /// Runs a command in `folder` with a two-minute limit; output and exit status go back to the model.
 pub async fn run_command(command: &str, folder: &Path) -> Result<String> {
     run_command_full(command, folder, false).await.map(|(text, _)| text)
@@ -347,7 +362,7 @@ async fn run_command_full(command: &str, folder: &Path, track_cwd: bool) -> Resu
     if text.chars().count() > MAX_COMMAND_OUTPUT {
         text = shortened(&text, MAX_COMMAND_OUTPUT, save_output(&text).as_deref());
     }
-    Ok((format!("Exit status: {}\n{}", output.status.code().map_or("killed".into(), |c| c.to_string()), text.trim()), new_cwd))
+    Ok((format!("Exit status: {}\n{}", exit_status_text(&output.status), text.trim()), new_cwd))
 }
 
 /// Long output keeps its start (often the first compiler error) and its end (the summary), with a note between
