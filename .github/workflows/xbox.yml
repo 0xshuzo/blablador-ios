@@ -45,7 +45,7 @@ jobs:
           key: xbox-${{ hashFiles('xbox/Cargo.toml', 'xbox/Cargo.lock') }}
       - name: Build
         working-directory: xbox
-        run: cargo build --release --locked -Z build-std=std,panic_abort --target x86_64-uwp-windows-msvc
+        run: cargo build --release -Z build-std=std,panic_abort --target x86_64-uwp-windows-msvc
       - name: Pack and sign
         shell: pwsh
         run: |

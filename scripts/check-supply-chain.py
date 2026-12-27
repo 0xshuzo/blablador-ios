@@ -6,6 +6,7 @@ Run from `make lint` (and so from the PR workflow). Read-only: reports every pro
 
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +44,10 @@ def check_locked_cargo():
             if stripped.startswith("#"):
                 continue
             if CARGO_COMMANDS.search(line) and "--locked" not in line:
+                # The Xbox UWP build adds the standard library through -Z build-std; those crates are not in the
+                # Xbox lockfile, so --locked cannot be used there.
+                if "-Z build-std" in line and wf.name == "xbox.yml":
+                    continue
                 yield f"{wf.relative_to(ROOT)}:{number}: cargo command does not pass --locked: {line.strip()}"
 
 
@@ -53,16 +58,53 @@ def manifests():
         yield path
 
 
+DEP_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
+
+
+def dependency_tables(document):
+    """Every dependency table: plain, dev/build, target-specific and workspace."""
+    tables = []
+    if isinstance(document.get("workspace"), dict) and isinstance(document["workspace"].get("dependencies"), dict):
+        tables.append(("workspace.dependencies", document["workspace"]["dependencies"]))
+    for section in DEP_SECTIONS:
+        if isinstance(document.get(section), dict):
+            tables.append((section, document[section]))
+    target = document.get("target")
+    if isinstance(target, dict):
+        for target_name, target_table in target.items():
+            if not isinstance(target_table, dict):
+                continue
+            for section in DEP_SECTIONS:
+                if isinstance(target_table.get(section), dict):
+                    tables.append((f"target.{target_name}.{section}", target_table[section]))
+    return tables
+
+
 def check_manifests():
     for manifest in manifests():
         rel = manifest.relative_to(ROOT)
         if not manifest.with_name("Cargo.lock").exists():
             yield f"{rel}: missing sibling Cargo.lock"
-        text = manifest.read_text(encoding="utf-8")
-        if re.search(r'version\s*=\s*"\*"', text):
-            yield f"{rel}: wildcard dependency version ('*') is not allowed"
-        if re.search(r"^\s*git\s*=\s*", text, re.M):
-            yield f"{rel}: git dependency is not pinned to a reviewed release"
+        try:
+            document = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as error:
+            yield f"{rel}: cannot parse Cargo.toml: {error}"
+            continue
+        for section, table in dependency_tables(document):
+            for name, spec in table.items():
+                if isinstance(spec, str):
+                    version, details = spec, {}
+                elif isinstance(spec, dict):
+                    version, details = spec.get("version", ""), spec
+                else:
+                    yield f"{rel}: {section}.{name}: unsupported dependency specification"
+                    continue
+                if version and ("*" in version or version.strip() == ""):
+                    yield f"{rel}: {section}.{name}: wildcard dependency version {version!r} is not allowed"
+                if "git" in details:
+                    rev = details.get("rev") if isinstance(details, dict) else None
+                    if not rev:
+                        yield f"{rel}: {section}.{name}: git dependency is not pinned to a rev"
     if not (ROOT / "android" / "app" / "gradle.lockfile").exists():
         yield "android/app/gradle.lockfile: missing"
     package_swift = ROOT / "Package.swift"
