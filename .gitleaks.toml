@@ -12,7 +12,7 @@ regexes = ['''accessGroup = "4Q84Z7RZ3Z\.de\.fz-juelich\.blablador"''']
 description = 'Generated decision examples: only the generic-api-key heuristic on option keys such as "key":"english" in these two files'
 rules = ["generic-api-key"]
 paths = [
-  '''^Blablador/Blablador/DecisionExamples\.swift$''',
-  '''^android/app/src/main/assets/decision-examples\.json$''',
-  '''^app/src/main/assets/decision-examples\.json$''',
+  '''(^|.*/)Blablador/Blablador/DecisionExamples\.swift$''',
+  '''(^|.*/)android/app/src/main/assets/decision-examples\.json$''',
+  '''(^|.*/)app/src/main/assets/decision-examples\.json$''',
 ]
