@@ -32,6 +32,7 @@ mod recipe;
 mod registry;
 mod secret;
 mod session;
+mod sqlite_sessions;
 mod speed;
 mod stats;
 mod team;

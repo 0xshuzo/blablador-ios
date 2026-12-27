@@ -196,6 +196,14 @@ impl Session {
             return Err(format!("no session {id}"));
         }
         let path = dir().join(format!("{id}.jsonl"));
+        if !path.is_file() && crate::sqlite_sessions::enabled() {
+            let db = crate::sqlite_sessions::db_path();
+            if let Some(record) = crate::sqlite_sessions::load_record(&db, id) {
+                let mut session = Session::named(id, Path::new(&record.cwd), &record.model);
+                session.add(0, None, NodeKind::Replace(record.messages));
+                return Ok(session);
+            }
+        }
         let mut lines = vault::lines(&path).map_err(|_| format!("no session {id}"))?;
         let mut session = Session::named(id, Path::new("."), "");
         session.path = path;
@@ -346,6 +354,14 @@ impl Session {
         let key = self.next_key;
         self.append(json!({"type": "message", "id": key, "parent": self.key_of(self.leaf), "at": util::timestamp(), "message": message}));
         self.add(key, self.leaf, NodeKind::Message(message));
+        self.sync_sqlite();
+    }
+
+    /// Mirrors the current conversation into the optional SQLite backend (BLA_SESSION_BACKEND=sqlite).
+    fn sync_sqlite(&self) {
+        if crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available() {
+            let _ = crate::sqlite_sessions::save(self, &crate::sqlite_sessions::db_path());
+        }
     }
 
     /// Adds a node under `parent` and goes on from it. Following the current point is the usual case and
@@ -477,11 +493,14 @@ impl Session {
         let key = self.next_key;
         self.append(json!({"type": "replace", "id": key, "parent": self.key_of(self.leaf), "at": util::timestamp(), "messages": messages}));
         self.add(key, self.leaf, NodeKind::Replace(messages));
+        self.sync_sqlite();
     }
 
     /// Whether there is a session with this id.
     pub fn exists(id: &str) -> bool {
-        valid_id(id) && dir().join(format!("{id}.jsonl")).is_file()
+        valid_id(id)
+            && (dir().join(format!("{id}.jsonl")).is_file()
+                || (crate::sqlite_sessions::enabled() && crate::sqlite_sessions::exists(&crate::sqlite_sessions::db_path(), id)))
     }
 
     pub fn list() -> Vec<Summary> {

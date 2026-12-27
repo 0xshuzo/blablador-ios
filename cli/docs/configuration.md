@@ -260,3 +260,12 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
   repeated lines or corrupted characters) is not kept in the conversation: the reply is sanitised or rebuilt, or
   asked for again with a short hint within a small per-reply budget. An identical tool call whose output has not
   changed three times in a row is not run a fourth time until something changes.
+
+## Sandboxed code and SQLite sessions
+
+- The `codemode` tool group adds `run_code` (enable with `/tools on codemode` or `BLA_TOOL_GROUPS=codemode`): a short
+  JavaScript snippet runs in a temporary directory under Node's permission model (filesystem access limited to that
+  directory, child processes refused, `fetch`/`WebSocket` globals removed), with a 10 s default timeout (max 60 s)
+  and 20k-character output cap. Node.js must be on `PATH`.
+- `BLA_SESSION_BACKEND=sqlite` mirrors each session into `BLA_HOME/sessions.sqlite3` (using the `sqlite3` program)
+  and lets `bla` open a session from it when the JSONL log is missing. The JSONL log remains the source of truth.

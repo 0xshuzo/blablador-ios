@@ -200,7 +200,8 @@ impl Md {
             }
             Event::InlineMath(t) | Event::DisplayMath(t) => {
                 let s = self.style().add_modifier(Modifier::ITALIC);
-                self.text(&t, s);
+                let rendered = super::latex::render(&t);
+                self.text(&rendered, s);
             }
             Event::Html(t) | Event::InlineHtml(t) => {
                 let t = t.trim_end_matches('\n').to_string();
