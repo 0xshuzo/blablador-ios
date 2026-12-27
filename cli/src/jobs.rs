@@ -27,6 +27,54 @@ use crate::util;
 const KEEP: usize = 200_000;
 /// Most returned by one read.
 const SHOW: usize = 30_000;
+/// A shell job whose log grows past this is stopped (256 MB).
+pub const MAX_LOG_BYTES: u64 = 256 * 1024 * 1024;
+/// Job logs older than this are swept at startup.
+pub const LOG_MAX_AGE: Duration = Duration::from_secs(72 * 60 * 60);
+/// Most background shell jobs that may run at once.
+pub const MAX_BACKGROUND: usize = 32;
+
+/// Whether a shell job's log has grown past the cap.
+fn log_over_cap(bytes: u64) -> bool {
+    bytes > MAX_LOG_BYTES
+}
+
+/// Whether any process in the process group `pid` still exists (Unix); false elsewhere.
+fn group_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Command::new("kill").args(["-0", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Removes job logs in `dir` older than `max_age`.
+pub fn clear_logs_in(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= max_age) {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Sweeps old job logs at startup (called from main).
+pub fn clear_old_logs() {
+    let _ = clear_logs_in(&log_dir(), LOG_MAX_AGE);
+}
 
 #[derive(Default)]
 pub struct Buffer {
@@ -135,6 +183,8 @@ struct Job {
     code: Option<Option<i32>>,
     /// A team's folder, where its plan and board are read from.
     dir: Option<PathBuf>,
+    /// The child's process group id, for lingering-process detection.
+    group: Option<u32>,
 }
 
 impl Job {
@@ -145,6 +195,29 @@ impl Job {
                     if let Ok(Some(s)) = child.try_wait() {
                         self.code = Some(s.code());
                     }
+                }
+                // A shell that exited while its process group still has members (a dev server left in the
+                // background, a watcher) is lingering, not done: its output is still being written.
+                let lingering = self.sort == Sort::Shell && self.code.is_some() && self.group.is_some_and(group_alive);
+                if lingering {
+                    // Stop a runaway log at the cap.
+                    if let Some(log) = &self.log {
+                        if std::fs::metadata(log).map(|m| log_over_cap(m.len())).unwrap_or(false) {
+                            if let Some(pid) = self.group {
+                                util::kill_group(pid);
+                            }
+                            return "stopped after its output exceeded 256 MB".into();
+                        }
+                    }
+                    return format!(
+                        "lingering (process group still running) after {}",
+                        self.code
+                            .map(|c| match c {
+                                Some(c) => format!("exit code {c}"),
+                                None => "stopping".into(),
+                            })
+                            .unwrap_or_default()
+                    );
                 }
                 match self.code {
                     None => format!("running for {} s", self.started.elapsed().as_secs()),
@@ -162,7 +235,7 @@ impl Job {
 
     fn running(&mut self) -> bool {
         let status = self.status();
-        status.starts_with("running") || status == "stopping"
+        status.starts_with("running") || status == "stopping" || status.starts_with("lingering")
     }
 
     fn stop(&mut self) {
@@ -190,11 +263,16 @@ impl Job {
                 }
             }
             Body::Child(child) => {
-                if self.code.is_none() {
-                    util::kill_group(child.id());
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    self.code = Some(None);
+                // Also stop a lingering process group whose shell has already exited.
+                let lingering = self.sort == Sort::Shell && self.group.is_some_and(group_alive);
+                if self.code.is_none() || lingering {
+                    let pid = child.id();
+                    util::kill_group(pid);
+                    if self.code.is_none() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        self.code = Some(None);
+                    }
                 }
             }
             // The thread is asked, not killed: an agent has a child of its own to stop and a registry entry to
@@ -467,6 +545,10 @@ pub fn left_running() -> Vec<String> {
 
 impl Jobs {
     fn add(&self, name: Option<&str>, what: &str, sort: Sort, body: Body, output: Arc<Mutex<Buffer>>, agent: Option<String>) -> usize {
+        let body_group = match &body {
+            Body::Child(child) => Some(child.id()),
+            Body::Work(_) => None,
+        };
         let mut list = self.list.lock().unwrap();
         let id = list.iter().map(|j| j.id).max().unwrap_or(0) + 1;
         let name = name.filter(|n| !n.trim().is_empty()).map(String::from).unwrap_or_else(|| util::clip(what, 40).to_string());
@@ -486,6 +568,7 @@ impl Jobs {
             code: None,
             detached: false,
             dir: None,
+            group: body_group,
         });
         id
     }
@@ -613,13 +696,44 @@ impl Jobs {
     pub fn finished(&self, id: usize) -> Option<Option<i32>> {
         let mut list = self.list.lock().unwrap();
         let job = list.iter_mut().find(|j| j.id == id)?;
-        if job.running() {
-            return None;
+        match &mut job.body {
+            Body::Child(child) => {
+                // Foreground waits care about the shell exiting, not about a background grandchild it left
+                // behind: `sleep 30 & echo started` returns as soon as the shell is done.
+                if job.code.is_none() {
+                    if let Ok(Some(s)) = child.try_wait() {
+                        job.code = Some(s.code());
+                    }
+                }
+                job.code
+            }
+            Body::Work(_) => {
+                if job.running() {
+                    None
+                } else {
+                    Some(Some(0))
+                }
+            }
         }
-        match &job.body {
-            Body::Child(_) => Some(job.code.unwrap_or(None)),
-            Body::Work(_) => Some(Some(0)),
+    }
+
+    /// Whether a job is still running (including a shell job lingering in its process group).
+    pub fn job_running(&self, id: usize) -> bool {
+        let mut list = self.list.lock().unwrap();
+        list.iter_mut().find(|j| j.id == id).is_some_and(|j| j.running())
+    }
+
+    /// How many shell jobs are running in the background right now (not the one a foreground call is waiting on).
+    pub fn running_background_shells(&self) -> usize {
+        let fg = foreground();
+        let mut list = self.list.lock().unwrap();
+        let mut count = 0;
+        for job in list.iter_mut() {
+            if job.sort == Sort::Shell && Some(job.id) != fg && job.running() {
+                count += 1;
+            }
         }
+        count
     }
 
     /// Starts work for an agent that already has a job, under that same job.
@@ -859,7 +973,7 @@ impl Jobs {
             .iter_mut()
             .map(|j| {
                 let status = j.status();
-                let running = status.starts_with("running") || status == "stopping";
+                let running = status.starts_with("running") || status == "stopping" || status.starts_with("lingering");
                 Snapshot {
                     id: j.id,
                     name: j.name.clone(),
@@ -933,6 +1047,36 @@ mod tests {
         let second = jobs.output(id, true).unwrap();
         assert!(second.contains("Привет"), "{second}");
         jobs.kill_all();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_left_a_child_running_is_lingering_until_the_group_ends() {
+        let jobs = Jobs::default();
+        let dir = std::env::temp_dir();
+        let id = jobs.start_shell("sleep 1 & echo started", Some("lingering-test"), &dir).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let snap = jobs.all().into_iter().find(|j| j.id == id).unwrap();
+        assert!(snap.running, "the child in the group is still running: {}", snap.status);
+        assert!(snap.status.contains("lingering"), "{}", snap.status);
+        assert_eq!(jobs.finished(id), Some(Some(0)), "the foreground wait sees the shell exit");
+        std::thread::sleep(Duration::from_millis(1200));
+        let snap = jobs.all().into_iter().find(|j| j.id == id).unwrap();
+        assert!(!snap.running, "the group ended: {}", snap.status);
+        assert_eq!(snap.status, "exited with code 0");
+    }
+
+    #[test]
+    fn old_job_logs_are_swept_and_recent_ones_kept() {
+        let dir = std::env::temp_dir().join(format!("bla-logs-{}", crate::util::random_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("old.log");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(clear_logs_in(&dir, Duration::from_secs(3600)), 0, "a fresh log stays");
+        assert_eq!(clear_logs_in(&dir, Duration::ZERO), 1, "age zero removes everything");
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(log_over_cap(MAX_LOG_BYTES + 1) && !log_over_cap(MAX_LOG_BYTES));
     }
 
     #[test]
