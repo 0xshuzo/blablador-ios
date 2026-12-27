@@ -20,11 +20,20 @@ enum Launcher {
             Task { @MainActor in await BlaCommand.run(Array(arguments.dropFirst())) }
             dispatchMain()
         }
-        // Decrypted chats and memories go only to Blablador's own programs (the bla it ships), not to whatever else
-        // runs as this user: the app opens its key without asking, so the caller has to be checked here.
-        if arguments.first == "--chats" || arguments.first == "--memory", !CommandCaller.isOurs() {
-            FileHandle.standardError.write(Data("Blablador \(arguments.first ?? ""): only programs signed by Blablador's developer may use this.\n".utf8))
-            exit(77)
+        // Decrypted chats and memories go only to Blablador's own programs (the bla it ships) AND only when the user
+        // has allowed command-line access in Settings: the app opens its key without asking, so both the caller and
+        // the user's consent are checked here.
+        if let command = arguments.first, command == "--chats" || command == "--memory" {
+            switch CLIAccess.decide(command: command, callerIsOurs: CommandCaller.isOurs(), allowed: CLIAccess.chatsAndMemoryAllowed) {
+            case .allow:
+                break
+            case .refuseCaller:
+                FileHandle.standardError.write(Data("Blablador \(command): only programs signed by Blablador's developer may use this.\n".utf8))
+                exit(77)
+            case .refuseConsent(let message):
+                FileHandle.standardError.write(Data((message + "\n").utf8))
+                exit(77)
+            }
         }
         if arguments.first == "--chats" {
             exit(ChatsCommand.run(Array(arguments.dropFirst())))

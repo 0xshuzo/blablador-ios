@@ -14,6 +14,7 @@ import de.fz_juelich.blablador.data.AgentPrompt
 import de.fz_juelich.blablador.data.AudioPlayback
 import de.fz_juelich.blablador.data.Compaction
 import de.fz_juelich.blablador.data.ReasoningReplay
+import de.fz_juelich.blablador.data.ReplyAnomaly
 import de.fz_juelich.blablador.data.ReplyEnd
 import de.fz_juelich.blablador.data.RoleAlternation
 import de.fz_juelich.blablador.data.TextToolCalls
@@ -257,6 +258,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         refresh()
         EncryptedStorage.removeDecryptedCopies(application)
         viewModelScope.launch(Dispatchers.IO) {
+            EncryptedStorage.sweepOldCameraCopies(application)
             EncryptedStorage.encryptOldFiles(application)
             sweepOrphans()
         }
@@ -591,6 +593,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         deleteAll()
         memory.deleteAll()
         EncryptedStorage.removeDecryptedCopies(getApplication())
+        EncryptedStorage.clearCameraCache(getApplication())
     }
 
     // MARK: Attachments
@@ -1384,6 +1387,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         var nudges = 0
         var continuations = 0
         var emptyNudges = 0
+        var anomalyRetries = 0
         // Where the answer began on screen, when it was continued after a cut-off.
         var answerPrefix: String? = null
         fun goalStatus() = conversations.firstOrNull { it.id == chatId }?.goal?.status
@@ -1462,6 +1466,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+                text = ReplyAnomaly.sanitize(text)
                 show(force = true)
                 replay.succeeded()
                 recordRequest(replyId, model, Latency.request(sentAt, firstAt, System.currentTimeMillis(), usageOut, text.length + reasoning.length))
@@ -1508,6 +1513,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             // An empty reply is nudged once.
             val end = ReplyEnd.of(finishReason, answer, calls.isNotEmpty())
             calls = ReplyEnd.runnable(end, calls)
+            if (!checking && !isFinalRound && calls.isEmpty() && end != ReplyEnd.cutOff && answer.isNotEmpty() && anomalyRetries < ReplyAnomaly.MAX_RETRIES) {
+                ReplyAnomaly.detect(answer, thought)?.let { hint ->
+                    anomalyRetries++
+                    updateMessage(replyId) { it.copy(content = prefix, reasoning = reasoningPrefix) }
+                    RoleAlternation.addNote(messages, hint)
+                    continue
+                }
+            }
             if (checking && (isFinalRound || calls.isEmpty())) {
                 // The check's verdict: keep the answer, or show the corrected one in its place. A cut-off or empty
                 // verdict is not a correction.
@@ -2084,9 +2097,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             .getOrNull()?.trim().orEmpty()
         val index = conversations.indexOfFirst { it.id == conversation.id }
         if (summary.isEmpty() || index < 0) return null
-        conversations[index] = conversations[index].copy(summary = summary, summaryCount = end)
+        val anchored = Compaction.withPinnedAnchors(summary, conversation.messages, conversation.summary)
+        conversations[index] = conversations[index].copy(summary = anchored, summaryCount = end)
         persist()
-        return conversation.copy(summary = summary, summaryCount = end)
+        return conversation.copy(summary = anchored, summaryCount = end)
     }
 
     /**

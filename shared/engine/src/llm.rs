@@ -57,6 +57,12 @@ impl Message {
         Message { role: "user".into(), content: text.into(), note: true, harness: true, ..Default::default() }
     }
 
+    /// A harness reminder: sent as a mid-history `system` message where the server takes one, else wrapped in
+    /// `<system-reminder>` as a user message (see [crate::openai::system_reminder_fallback]).
+    pub fn reminder(text: impl Into<String>) -> Message {
+        Message { role: "system".into(), content: text.into(), note: true, harness: true, ..Default::default() }
+    }
+
     pub fn assistant_text(text: impl Into<String>) -> Message {
         Message { role: "assistant".into(), content: text.into(), ..Default::default() }
     }
@@ -132,6 +138,11 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// The reply budget the model's entry publishes, if anything; used to reserve room when compacting.
+    fn output_tokens(&self, _model: &str) -> Option<u64> {
+        None
+    }
+
     /// The model behind this name, when the provider's list says it is another (an alias), so the model can be told
     /// what it really is.
     /// Whether an assistant message's reasoning is sent back to this model: not once its server refused it.
@@ -160,5 +171,23 @@ pub trait Provider: Send + Sync {
         let request = Request { model, system, messages: &messages, tools: &[], effort: Some("off") };
         let cancel = AtomicBool::new(false);
         Ok(self.stream(&request, &mut |_| {}, &cancel)?.message.content)
+    }
+
+    /// One answer for a compaction summary: a reply cut off at the output limit is salvaged when a usable
+    /// prefix survives (a failed compaction is worse than a shorter summary), and a reply that tried to call a
+    /// tool is refused.
+    fn complete_summary(&self, model: &str, system: &str, user: &str) -> Result<String, String> {
+        let messages = [Message::user(user)];
+        let request = Request { model, system, messages: &messages, tools: &[], effort: Some("off") };
+        let cancel = AtomicBool::new(false);
+        let reply = self.stream(&request, &mut |_| {}, &cancel)?;
+        if !reply.message.tool_calls.is_empty() {
+            return Err("The summary request tried to call a tool.".into());
+        }
+        if reply.finish == "length" {
+            return crate::compaction::salvage_truncated_summary(&reply.message.content)
+                .ok_or_else(|| "The summary was cut off at the output limit before it was usable.".into());
+        }
+        Ok(reply.message.content)
     }
 }

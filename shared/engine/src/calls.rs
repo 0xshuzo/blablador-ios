@@ -37,9 +37,16 @@ fn alias(bare: &str) -> &'static str {
         "search" | "rg" | "ripgrep" | "search_files" | "grep_search" => "grep",
         "find" | "find_files" | "list_files" | "ls" => "glob",
         "todowrite" | "todo_write" | "todo" => "update_plan",
+        "taskcreate" | "task_create" => "task_create",
+        "taskget" | "task_get" => "task_get",
+        "taskupdate" | "task_update" => "task_update",
+        "tasklist" | "task_list" => "task_list",
         "websearch" => "web_search",
         "webfetch" | "fetch" => "read_page",
         "auditspec" | "audit_spec" => "AuditSpec",
+        "subagentlist" | "subagent_list" => "job_status",
+        "taskstop" | "task_stop" => "bash_kill",
+        "messageagent" | "message_agent" => "send_message",
         _ => "",
     }
 }

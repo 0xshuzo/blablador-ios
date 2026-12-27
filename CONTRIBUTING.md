@@ -27,7 +27,7 @@ Kotlin, Rust and Python, two for Markdown, JavaScript and YAML, and tabs for Mak
 Follow the existing layout around an edit, including [CLI rustfmt settings](cli/rustfmt.toml).
 Avoid formatting unrelated files. Review both staged and unstaged diffs before committing.
 
-Run from the root with Git, Make and Python 3. No package install is needed.
+Run from the root with Git, Make and Python 3.11+. No package install is needed.
 
 ```sh
 make lint                         # staged and unstaged changes against HEAD

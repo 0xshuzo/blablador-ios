@@ -48,6 +48,8 @@ pub struct Learned {
     pub blind: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Models whose server refused a request carrying earlier reasoning and took it without: it is left out for them.
     pub no_reasoning: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Models whose server refused a mid-history `system` role and took the `<system-reminder>` fallback.
+    pub no_mid_system: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 pub struct OpenAi {
@@ -179,6 +181,7 @@ pub fn wire(system: &str, messages: &[Message], see: bool, think: bool) -> Vec<V
         }
         let m = &Message { content: text, ..m.clone() };
         match m.role.as_str() {
+            "system" => out.push(json!({"role": "system", "content": m.content})),
             "assistant" => {
                 let mut v = json!({"role": "assistant", "content": if m.content.is_empty() && !m.tool_calls.is_empty() { Value::Null } else { Value::from(m.content.clone()) }});
                 if !m.tool_calls.is_empty() {
@@ -198,6 +201,31 @@ pub fn wire(system: &str, messages: &[Message], see: bool, think: bool) -> Vec<V
         }
     }
     out
+}
+
+/// The fallback for servers that refuse a mid-history `system` role: every system message becomes a user message
+/// wrapped in `<system-reminder>` (already-tagged text is not wrapped twice). Adjacent user messages are then
+/// merged by [wire].
+pub fn system_reminder_fallback(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .filter_map(|m| {
+            if m.role != "system" {
+                return Some(m.clone());
+            }
+            if m.content.trim().is_empty() {
+                return None;
+            }
+            let text = if m.content.trim_start().starts_with("<system-reminder>") {
+                m.content.clone()
+            } else {
+                format!("<system-reminder>\n{}\n</system-reminder>", m.content.trim_end())
+            };
+            // Keep the note flag so `wire` folds it into the last tool result instead of emitting a bare user
+            // message directly after tool results.
+            Some(Message { role: "user".into(), content: text, note: true, ..Default::default() })
+        })
+        .collect()
 }
 
 /// Request fields for a thinking effort.
@@ -314,9 +342,21 @@ impl Provider for OpenAi {
         let pictures = request.messages.iter().any(|m| !m.images.is_empty());
         let see = !self.blind.lock().unwrap().contains(request.model);
         let think = !self.no_reasoning.lock().unwrap().contains(request.model);
+        let has_reminders = request.messages.iter().any(|m| m.role == "system");
+        let mut mid_system = has_reminders && !self.no_mid_system.lock().unwrap().contains(request.model);
+        // Built only when the fallback is actually used: a persisted reminder would otherwise clone the whole
+        // history (images included) on every request.
+        let messages_value = |mid: bool, see: bool, think: bool| -> Value {
+            if mid || !has_reminders {
+                Value::from(wire(request.system, request.messages, see, think))
+            } else {
+                let fallback = system_reminder_fallback(request.messages);
+                Value::from(wire(request.system, &fallback, see, think))
+            }
+        };
         let mut body = json!({
             "model": request.model,
-            "messages": wire(request.system, request.messages, see, think),
+            "messages": messages_value(mid_system, see, think),
             "stream": true,
             "stream_options": {"include_usage": true},
         });
@@ -335,9 +375,24 @@ impl Provider for OpenAi {
         }
         // A model that can't see refuses pictures: ask again with a note in their place, and remember.
         let mut unseen = None;
+        // A server that refuses a mid-history system role gets the `<system-reminder>` fallback, and is remembered.
         let first = match self.transport.post("chat/completions", &body) {
+            Err(e) if mid_system && has_reminders && (e.starts_with("HTTP 400") || e.starts_with("HTTP 422")) => {
+                // Keep the fallback for the later retry branches too: a server that rejects both mid-history
+                // system messages and another feature can then succeed once that other feature is dropped.
+                mid_system = false;
+                body["messages"] = messages_value(false, see, think);
+                let again = self.transport.post("chat/completions", &body);
+                if again.is_ok() {
+                    self.no_mid_system.lock().unwrap().insert(request.model.to_string());
+                }
+                again
+            }
+            other => other,
+        };
+        let first = match first {
             Err(e) if pictures && see && (e.starts_with("HTTP 400") || e.starts_with("HTTP 422")) => {
-                let blind_messages = Value::from(wire(request.system, request.messages, false, think));
+                let blind_messages = messages_value(mid_system, false, think);
                 let seeing = std::mem::replace(&mut body["messages"], blind_messages.clone());
                 let again = self.transport.post("chat/completions", &body);
                 if again.is_ok() {
@@ -356,7 +411,7 @@ impl Provider for OpenAi {
         let thought = think && request.messages.iter().any(|m| m.role == "assistant" && !m.reasoning.is_empty());
         let first = match first {
             Err(e) if thought && (e.starts_with("HTTP 400") || e.starts_with("HTTP 422")) => {
-                let plain = |see| Value::from(wire(request.system, request.messages, see, false));
+                let plain = |see| messages_value(mid_system, see, false);
                 let thinking = std::mem::replace(&mut body["messages"], plain(see));
                 match self.transport.post("chat/completions", &body) {
                     Ok(r) => {
@@ -373,6 +428,7 @@ impl Provider for OpenAi {
             other => other,
         };
         // Servers that don't know an optional field answer 400; ask again without them.
+        let used_fallback = has_reminders && !mid_system;
         let response = match first {
             Err(e) if e.starts_with("HTTP 400") || e.starts_with("HTTP 422") => {
                 let had_effort = body.as_object().is_some_and(|b| b.contains_key("reasoning_effort"));
@@ -408,7 +464,7 @@ impl Provider for OpenAi {
                         let mut last = Err(String::new());
                         for (i, (see_now, think_now)) in tries.into_iter().enumerate() {
                             if i > 0 {
-                                body["messages"] = Value::from(wire(request.system, request.messages, see_now, think_now));
+                                body["messages"] = messages_value(mid_system, see_now, think_now);
                             }
                             last = self.transport.post("chat/completions", &body);
                             if last.is_ok() {
@@ -427,6 +483,9 @@ impl Provider for OpenAi {
             }
             other => other?,
         };
+        if used_fallback && !self.no_mid_system.lock().unwrap().contains(request.model) {
+            self.no_mid_system.lock().unwrap().insert(request.model.to_string());
+        }
         let mut state = StreamState::new();
         let reader = BufReader::new(response);
         for line in reader.lines() {
@@ -470,6 +529,10 @@ impl Provider for OpenAi {
         crate::context::from_entry(&self.entry(model)?)
     }
 
+    fn output_tokens(&self, model: &str) -> Option<u64> {
+        crate::context::output_tokens_from_entry(&self.entry(model)?)
+    }
+
     /// What `/models` says is behind this name: Blablador's aliases and long names have a `root`, the model itself
     /// (`alias-fast` is `openai/gpt-oss-120b`).
     fn model_root(&self, model: &str) -> Option<String> {
@@ -478,5 +541,76 @@ impl Provider for OpenAi {
         // last part, and the server's paths are not the model's business.
         let root = if root.starts_with('/') { root.rsplit('/').find(|p| !p.is_empty()).unwrap_or_default().to_string() } else { root };
         (!root.is_empty() && root != model).then_some(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::Mutex;
+
+    struct Fake {
+        bodies: Mutex<Vec<Value>>,
+        refuse_system: Mutex<bool>,
+    }
+
+    impl Transport for Fake {
+        fn post(&self, _path: &str, body: &Value) -> Result<Box<dyn std::io::Read + Send>, String> {
+            self.bodies.lock().unwrap().push(body.clone());
+            let has_system = body["messages"].as_array().is_some_and(|m| m.iter().skip(1).any(|x| x["role"] == "system"));
+            if has_system && *self.refuse_system.lock().unwrap() {
+                return Err("HTTP 400: system role is not supported here".into());
+            }
+            let reply = json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]});
+            let body = format!("data: {reply}\n\ndata: [DONE]\n\n");
+            Ok(Box::new(Cursor::new(body.into_bytes())))
+        }
+        fn get(&self, _path: &str) -> Result<Value, String> {
+            Ok(json!({"data": []}))
+        }
+    }
+
+    #[test]
+    fn a_system_reminder_goes_as_a_system_message_and_falls_back_when_refused() {
+        let messages = vec![Message::user("hi"), Message::reminder("stay on task"), Message::assistant_text("ok")];
+        let wire = wire("sys", &messages, true, true);
+        assert_eq!(wire[2]["role"], "system");
+        assert_eq!(wire[2]["content"], "stay on task");
+
+        let fallback = system_reminder_fallback(&messages);
+        assert_eq!(fallback[1].role, "user");
+        assert!(fallback[1].content.starts_with("<system-reminder>"));
+        assert!(fallback[1].note, "fallback keeps the note flag so wire folds it into a tool result");
+        assert!(fallback[1].content.contains("stay on task"));
+        // Already-tagged reminders are not wrapped twice.
+        let tagged = system_reminder_fallback(&[Message::reminder("<system-reminder>\nalready\n</system-reminder>")]);
+        assert_eq!(tagged[0].content.matches("<system-reminder>").count(), 1);
+
+        let fake = std::sync::Arc::new(Fake { bodies: Mutex::new(Vec::new()), refuse_system: Mutex::new(true) });
+        struct Shared(std::sync::Arc<Fake>);
+        impl Transport for Shared {
+            fn post(&self, path: &str, body: &Value) -> Result<Box<dyn std::io::Read + Send>, String> {
+                self.0.post(path, body)
+            }
+            fn get(&self, path: &str) -> Result<Value, String> {
+                self.0.get(path)
+            }
+        }
+        let provider = OpenAi::new(Box::new(Shared(fake.clone())));
+        let request = Request { model: "m", system: "sys", messages: &messages, tools: &[], effort: None };
+        let cancel = AtomicBool::new(false);
+        let reply = provider.stream(&request, &mut |_| {}, &cancel).unwrap();
+        assert_eq!(reply.message.content, "ok");
+        let bodies = fake.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "refused, then retried without mid-history system");
+        assert!(bodies[0]["messages"].as_array().unwrap().iter().any(|m| m["role"] == "system"));
+        assert!(!bodies[1]["messages"].as_array().unwrap().iter().skip(1).any(|m| m["role"] == "system"));
+        assert!(bodies[1]["messages"].as_array().unwrap().iter().any(|m| m["content"].as_str().is_some_and(|c| c.contains("<system-reminder>"))));
+        drop(bodies);
+        // The model is remembered: the next request goes straight to the fallback.
+        let _ = provider.stream(&request, &mut |_| {}, &cancel).unwrap();
+        assert_eq!(fake.bodies.lock().unwrap().len(), 3);
+        assert!(!fake.bodies.lock().unwrap()[2]["messages"].as_array().unwrap().iter().skip(1).any(|m| m["role"] == "system"));
     }
 }

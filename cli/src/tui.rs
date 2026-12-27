@@ -1636,7 +1636,7 @@ impl Ui for Screen {
                 Some(item) => {
                     // A plan is always shown in full.
                     item.open = name == "update_plan";
-                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None });
+                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None, timed_out: false, structured: false });
                     // Only a terminal that can draw it decodes it, and only a copy the size of the screen is kept.
                     item.picture = if s.graphics.is_some() {
                         output
@@ -1658,7 +1658,7 @@ impl Ui for Screen {
                 None => {
                     let mut item = Item::new(Kind::Tool, name);
                     s.verb = next_verb(&mut s.last_verb);
-                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None });
+                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None, timed_out: false, structured: false });
                     s.push(item);
                 }
             }
@@ -2318,6 +2318,9 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     // Who is working, re-read about once a second: it comes off disk and only changes when an agent does.
     if s.looked.is_none_or(|at| at.elapsed() > Duration::from_millis(900)) {
         s.looked = Some(Instant::now());
+        // Anything that was let go and has since ended says so, into the mailbox of whoever started it. Done from
+        // here because the screen already beats once a second, so no job needs a thread sitting and waiting.
+        crate::jobs::table().reap();
         // The mode, which /yolo and /safe change as well as Shift+Tab.
         if let Some(Ok(mode)) = s.now.clone().and_then(|now| now("permission-mode", "")) {
             s.info.yolo_ok |= mode == "yolo";
@@ -2373,9 +2376,6 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             .collect();
         s.agent_row = s.agent_row.min(strip(s).len());
     }
-    // Anything that was let go and has since ended says so, into the mailbox of whoever started it. Done from
-    // here because the screen already beats once a second, so no job needs a thread sitting and waiting.
-    crate::jobs::table().reap();
     // What the command in hand has written so far, under the tool call that is running. Read every frame and
     // never consumed, so what the model later reads with bash_output is untouched.
     if let Some(job) = crate::jobs::foreground() {
