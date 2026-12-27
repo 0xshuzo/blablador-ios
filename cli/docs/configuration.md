@@ -255,7 +255,11 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
   prompt bytes) and per tool call to standard error. It is off by default and changes no behaviour.
 - `BLA_SUBAGENT_TIMEOUT_MS` overrides the wall-clock limit of a helper started by the `agent` tool (default 20
   minutes). At 60% of the limit the helper is sent a mailbox message asking it to finish the step in flight and
-  write its report, so a hard stop does not discard what it found.
+  write its report, so a hard stop does not discard what it found. `BLA_SUBAGENT_MAX_TURNS` caps the helper's
+  model-request budget (default 200). A report longer than 1500 characters is written in full to
+  `BLA_HOME/agents/<id>/output.txt`; the parent gets a 512-character preview and the path. The limit caps the
+  configured `maxSteps`/`goalMaxSteps` rather than raising them, and `BLA_MAX_STEPS` (the variable it passes to a
+  helper) is stripped from processes a helper starts.
 - A degenerate model reply (no visible answer, a tool call written as text, an announced action that never ran,
   repeated lines or corrupted characters) is not kept in the conversation: the reply is sanitised or rebuilt, or
   asked for again with a short hint within a small per-reply budget. An identical tool call whose output has not
@@ -272,3 +276,7 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
   and lets `bla` open a session from it when the JSONL log is missing. The JSONL log remains the source of truth.
   **The SQLite index stores full message JSON unencrypted** (owner-only file mode 0600), unlike the vault-sealed
   JSONL log; do not copy or back it up to shared storage.
+- `BLA_ANOMALY_OBSERVE=1` and `BLA_REPEAT_GUARD_OBSERVE=1` only log what those guards would do (tag and preview on
+  standard error) and leave the reply and the calls alone, for checking for false positives.
+- Harness reminders (such as the plan reminder) are sent as mid-history `system` messages; a server that refuses
+  that role automatically gets them wrapped in `<system-reminder>` as a user message instead, remembered per model.

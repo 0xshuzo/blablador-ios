@@ -375,15 +375,50 @@ fn rebuild_literal(message: &mut Message, known: &dyn Fn(&str) -> bool) -> bool 
     true
 }
 
+/// Whether `BLA_ANOMALY_OBSERVE` turns the guard into a logger: it reports what it would have done and leaves the
+/// reply alone.
+fn observe_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+fn observe_enabled() -> bool {
+    observe_on(std::env::var("BLA_ANOMALY_OBSERVE").ok().as_deref())
+}
+
+/// What the guard would do with this reply, without changing it: `None` when it would accept as-is.
+pub fn observe_tag(message: &Message, finish: &str) -> Option<&'static str> {
+    observe_tag_known(message, finish, &|_| true)
+}
+
+fn observe_tag_known(message: &Message, finish: &str, known: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+    let mut probe = message.clone();
+    let mut guard = Guard::new();
+    match check_inner(&mut probe, finish, &mut guard, known) {
+        Check::Retry { tag, .. } => Some(tag),
+        Check::Accept if probe.content != message.content => Some("sanitized"),
+        Check::Accept => None,
+    }
+}
+
 /// Checks one finished reply, sanitising it in place and rebuilding literal tool calls where possible.
 /// `finish` is the provider's finish reason ("stop", "tool_calls", …). Does nothing for "cancelled", "error" or
-/// "length" (the turn loop handles those itself).
+/// "length" (the turn loop handles those itself). With `BLA_ANOMALY_OBSERVE=1` it logs the tag and changes nothing.
 pub fn check(message: &mut Message, finish: &str, guard: &mut Guard) -> Check {
     check_known(message, finish, guard, &|_| true)
 }
 
 /// As [check], but literal tool-call frames are rebuilt only when every call names a tool in `known`.
 pub fn check_known(message: &mut Message, finish: &str, guard: &mut Guard, known: &dyn Fn(&str) -> bool) -> Check {
+    if observe_enabled() {
+        if let Some(tag) = observe_tag_known(message, finish, known) {
+            eprintln!("[output-anomaly][observe] tag={tag} finish={finish} preview={:?}", crate::util::clip(&message.content, 120));
+        }
+        return Check::Accept;
+    }
+    check_inner(message, finish, guard, known)
+}
+
+fn check_inner(message: &mut Message, finish: &str, guard: &mut Guard, known: &dyn Fn(&str) -> bool) -> Check {
     if matches!(finish, "cancelled" | "error" | "aborted" | "length") {
         return Check::Accept;
     }
@@ -649,6 +684,20 @@ mod tests {
         assert_eq!(m.tool_calls.len(), 1);
         let args: serde_json::Value = serde_json::from_str(&m.tool_calls[0].arguments).unwrap();
         assert_eq!(args["content"], value, "the literal value reaches the tool unchanged");
+    }
+
+    #[test]
+    fn observe_reports_the_tag_without_changing_the_reply() {
+        assert!(observe_on(Some("1")) && observe_on(Some("true")) && !observe_on(Some("0")) && !observe_on(None));
+        let spam = "the same line\n".repeat(20);
+        let m = reply(&spam);
+        assert_eq!(observe_tag(&m, "stop"), Some("line-r2-silent"));
+        assert_eq!(observe_tag(&reply("fine"), "stop"), None);
+        assert_eq!(observe_tag(&reply("ok</think> done"), "stop"), Some("sanitized"));
+        let mut m = reply("ok</think> done");
+        let mut guard = Guard::new();
+        let _ = check(&mut m, "stop", &mut guard);
+        assert_eq!(m.content, "ok done", "the normal path still sanitises");
     }
 
     #[test]

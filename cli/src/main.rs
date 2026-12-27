@@ -241,6 +241,7 @@ fn main() {
     // Sessions, history and memories live in ~/.bla: only this user may open it.
     util::secure_home();
     plugins::core_tools::clear_old_outputs();
+    jobs::clear_old_logs();
 
     // `bla update` and its `--check`, with a word after it for the one that only looks.
     if argv.first().is_some_and(|a| a == "update") && (argv.len() == 1 || (argv.len() == 2 && matches!(argv[1].as_str(), "--check" | "--dry-run" | "-n"))) {
@@ -543,6 +544,12 @@ fn main() {
     agent.effort = args.effort.clone().or(settings.effort.clone());
     agent.max_steps = settings.max_steps.max(1);
     agent.goal_max_steps = settings.goal_max_steps.max(1);
+    // A helper started by the `agent` tool gets its own turn limit through this variable; it caps, never raises,
+    // the configured budgets.
+    if let Some(n) = std::env::var("BLA_MAX_STEPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0) {
+        agent.max_steps = agent.max_steps.min(n);
+        agent.goal_max_steps = agent.goal_max_steps.min(n);
+    }
     agent.interactive = chat;
     agent.yes = args.yes;
     agent.instructions = args.system.clone();

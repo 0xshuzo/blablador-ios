@@ -23,6 +23,7 @@ pub mod processes;
 pub use blablador_engine::search;
 pub mod skills;
 pub mod swarm;
+pub mod tasks;
 pub mod timer;
 pub mod toolbox;
 pub mod web;
@@ -43,7 +44,8 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("messages", "Reach the user's other sessions and agents: list_agents, send_message, read_messages"),
     ("timer", "Reminders and repeating ticks that come back as a message: timer_set, and /cron for you"),
     ("plan", "update_plan checklists and /goal: keep working until a goal is reached"),
-    ("codemode", "run_code: sandboxed JavaScript execution in a temporary directory (codemode tool group)"),
+    ("codemode", "run_code: restricted JavaScript execution in a temporary directory (codemode tool group)"),
+    ("tasks", "task_create, task_get, task_update and task_list: structured tasks with dependencies, reminders and /tasks"),
     ("blablador", "Blablador's other models as tools: vision, OCR, image generation, transcription"),
     ("web", "web_search on Blablador's SearXNG and read_page for public pages and PDFs"),
     ("artifacts", "A place for results too long to say: artifact_write, artifact_read, artifact_list"),
@@ -76,6 +78,7 @@ pub const TOOL_PLUGINS: &[&str] = &[
     "ask",
     "plan",
     "codemode",
+    "tasks",
     "lean",
     "tools",
 ];
@@ -117,6 +120,9 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     }
     if on("codemode") {
         plugins.push(Arc::new(codemode::Codemode));
+    if on("tasks") {
+        plugins.push(Arc::new(tasks::Tasks::new()));
+
     }
     if on("blablador") {
         plugins.push(Arc::new(blablador::Blablador::new(&s.endpoint, o.api_key.clone(), &o.model)));
