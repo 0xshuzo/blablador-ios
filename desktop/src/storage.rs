@@ -163,6 +163,8 @@ mod tests {
     #[test]
     fn round_trip() {
         let _env = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_dir = std::env::var_os("BLABLADOR_DATA_DIR");
+        let old_no_keyring = std::env::var_os("BLABLADOR_NO_KEYRING");
         let dir = std::env::temp_dir().join(format!("blablador-test-{}", uuid::Uuid::new_v4()));
         std::env::set_var("BLABLADOR_DATA_DIR", &dir);
         std::env::set_var("BLABLADOR_NO_KEYRING", "1");
@@ -172,11 +174,21 @@ mod tests {
         assert!(!std::fs::read(&file).unwrap().windows(5).any(|w| w == b"hello"));
         assert_eq!(super::read_json::<Vec<String>>(&file).unwrap(), vec!["hello"]);
         let _ = std::fs::remove_dir_all(dir);
+        match old_dir {
+            Some(v) => std::env::set_var("BLABLADOR_DATA_DIR", v),
+            None => std::env::remove_var("BLABLADOR_DATA_DIR"),
+        }
+        match old_no_keyring {
+            Some(v) => std::env::set_var("BLABLADOR_NO_KEYRING", v),
+            None => std::env::remove_var("BLABLADOR_NO_KEYRING"),
+        }
     }
 
     #[test]
     fn a_save_without_a_key_is_reported() {
         let _guard = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_dir = std::env::var_os("BLABLADOR_DATA_DIR");
+        let old_no_keyring = std::env::var_os("BLABLADOR_NO_KEYRING");
         super::UNSAVED.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(super::save_problem().is_none());
         // A key file that is not a key: nothing can be sealed, and nothing is written.
@@ -184,12 +196,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(".storageKey"), "not a key").unwrap();
+        std::env::set_var("BLABLADOR_DATA_DIR", &dir);
+        std::env::set_var("BLABLADOR_NO_KEYRING", "1");
         let store = blablador_vault::Store::new("storageKey", dir.join(".storageKey")).no_keyring();
         assert!(store.cipher(false).is_none());
         super::UNSAVED.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(super::save_problem().unwrap().starts_with("Nothing is being saved"));
         super::UNSAVED.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(dir);
+        match old_dir {
+            Some(v) => std::env::set_var("BLABLADOR_DATA_DIR", v),
+            None => std::env::remove_var("BLABLADOR_DATA_DIR"),
+        }
+        match old_no_keyring {
+            Some(v) => std::env::set_var("BLABLADOR_NO_KEYRING", v),
+            None => std::env::remove_var("BLABLADOR_NO_KEYRING"),
+        }
     }
 
     #[cfg(unix)]
