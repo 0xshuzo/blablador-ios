@@ -221,7 +221,9 @@ pub fn system_reminder_fallback(messages: &[Message]) -> Vec<Message> {
             } else {
                 format!("<system-reminder>\n{}\n</system-reminder>", m.content.trim_end())
             };
-            Some(Message { role: "user".into(), content: text, ..Default::default() })
+            // Keep the note flag so `wire` folds it into the last tool result instead of emitting a bare user
+            // message directly after tool results.
+            Some(Message { role: "user".into(), content: text, note: true, ..Default::default() })
         })
         .collect()
 }
@@ -342,17 +344,19 @@ impl Provider for OpenAi {
         let think = !self.no_reasoning.lock().unwrap().contains(request.model);
         let has_reminders = request.messages.iter().any(|m| m.role == "system");
         let mut mid_system = has_reminders && !self.no_mid_system.lock().unwrap().contains(request.model);
-        let fallback_messages = if has_reminders { system_reminder_fallback(request.messages) } else { Vec::new() };
-        let messages_for = |mid: bool| -> &[Message] {
+        // Built only when the fallback is actually used: a persisted reminder would otherwise clone the whole
+        // history (images included) on every request.
+        let messages_value = |mid: bool, see: bool, think: bool| -> Value {
             if mid || !has_reminders {
-                request.messages
+                Value::from(wire(request.system, request.messages, see, think))
             } else {
-                &fallback_messages
+                let fallback = system_reminder_fallback(request.messages);
+                Value::from(wire(request.system, &fallback, see, think))
             }
         };
         let mut body = json!({
             "model": request.model,
-            "messages": wire(request.system, messages_for(mid_system), see, think),
+            "messages": messages_value(mid_system, see, think),
             "stream": true,
             "stream_options": {"include_usage": true},
         });
@@ -374,11 +378,17 @@ impl Provider for OpenAi {
         // A server that refuses a mid-history system role gets the `<system-reminder>` fallback, and is remembered.
         let first = match self.transport.post("chat/completions", &body) {
             Err(e) if mid_system && has_reminders && (e.starts_with("HTTP 400") || e.starts_with("HTTP 422")) => {
+                let original = body["messages"].clone();
                 mid_system = false;
-                body["messages"] = Value::from(wire(request.system, messages_for(false), see, think));
+                body["messages"] = messages_value(false, see, think);
                 let again = self.transport.post("chat/completions", &body);
                 if again.is_ok() {
                     self.no_mid_system.lock().unwrap().insert(request.model.to_string());
+                } else {
+                    // The refusal may have been about something else: keep the system-role body for the later
+                    // retry branches (reasoning, pictures, effort).
+                    mid_system = true;
+                    body["messages"] = original;
                 }
                 again
             }
@@ -386,7 +396,7 @@ impl Provider for OpenAi {
         };
         let first = match first {
             Err(e) if pictures && see && (e.starts_with("HTTP 400") || e.starts_with("HTTP 422")) => {
-                let blind_messages = Value::from(wire(request.system, messages_for(mid_system), false, think));
+                let blind_messages = messages_value(mid_system, false, think);
                 let seeing = std::mem::replace(&mut body["messages"], blind_messages.clone());
                 let again = self.transport.post("chat/completions", &body);
                 if again.is_ok() {
@@ -405,7 +415,7 @@ impl Provider for OpenAi {
         let thought = think && request.messages.iter().any(|m| m.role == "assistant" && !m.reasoning.is_empty());
         let first = match first {
             Err(e) if thought && (e.starts_with("HTTP 400") || e.starts_with("HTTP 422")) => {
-                let plain = |see| Value::from(wire(request.system, messages_for(mid_system), see, false));
+                let plain = |see| messages_value(mid_system, see, false);
                 let thinking = std::mem::replace(&mut body["messages"], plain(see));
                 match self.transport.post("chat/completions", &body) {
                     Ok(r) => {
@@ -457,7 +467,7 @@ impl Provider for OpenAi {
                         let mut last = Err(String::new());
                         for (i, (see_now, think_now)) in tries.into_iter().enumerate() {
                             if i > 0 {
-                                body["messages"] = Value::from(wire(request.system, messages_for(mid_system), see_now, think_now));
+                                body["messages"] = messages_value(mid_system, see_now, think_now);
                             }
                             last = self.transport.post("chat/completions", &body);
                             if last.is_ok() {
@@ -567,6 +577,7 @@ mod tests {
         let fallback = system_reminder_fallback(&messages);
         assert_eq!(fallback[1].role, "user");
         assert!(fallback[1].content.starts_with("<system-reminder>"));
+        assert!(fallback[1].note, "fallback keeps the note flag so wire folds it into a tool result");
         assert!(fallback[1].content.contains("stay on task"));
         // Already-tagged reminders are not wrapped twice.
         let tagged = system_reminder_fallback(&[Message::reminder("<system-reminder>\nalready\n</system-reminder>")]);
