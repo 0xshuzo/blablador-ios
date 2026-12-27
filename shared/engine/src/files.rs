@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::UnicodeNormalization;
 
 const READ_LINES: usize = 2000;
@@ -257,10 +258,31 @@ fn plain_char(c: char) -> char {
 fn normalised(text: &str, collapse: bool) -> (String, Vec<(usize, usize)>) {
     let mut out = String::new();
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    for (i, c) in text.char_indices() {
-        let end = i + c.len_utf8();
-        // NFKC may expand one source character into several (ﬁ -> fi), each keeping the same source span.
-        for n in c.nfkc() {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut k = 0usize;
+    while k < chars.len() {
+        let start = chars[k].0;
+        let mut end_idx = k + 1;
+        // A cluster is a starter plus its combining marks, a halfwidth kana's voiced mark, or a Hangul
+        // jamo/syllable that composes with the next one. NFKC is applied to the whole cluster, so "e" + U+0301
+        // becomes "é" and its span covers both source characters.
+        while end_idx < chars.len() {
+            let prev = chars[end_idx - 1].1;
+            let cur = chars[end_idx].1;
+            let combining = canonical_combining_class(cur) != 0;
+            let halfwidth_mark = cur == '\u{FF9E}' || cur == '\u{FF9F}';
+            let hangul = (('\u{1100}'..='\u{1112}').contains(&prev) && ('\u{1161}'..='\u{1175}').contains(&cur))
+                || (('\u{1100}'..='\u{1112}').contains(&prev) && ('\u{11A8}'..='\u{11C2}').contains(&cur))
+                || (('\u{AC00}'..='\u{D7A3}').contains(&prev) && ('\u{11A8}'..='\u{11C2}').contains(&cur));
+            if combining || halfwidth_mark || hangul {
+                end_idx += 1;
+            } else {
+                break;
+            }
+        }
+        let end = chars.get(end_idx).map(|(i, _)| *i).unwrap_or(text.len());
+        let cluster = &text[start..end];
+        for n in cluster.nfkc() {
             let c = plain_char(n);
             if collapse && c.is_whitespace() {
                 if out.ends_with(' ') {
@@ -273,8 +295,9 @@ fn normalised(text: &str, collapse: bool) -> (String, Vec<(usize, usize)>) {
             } else {
                 out.push(c);
             }
-            spans.push((i, end));
+            spans.push((start, end));
         }
+        k = end_idx;
     }
     (out, spans)
 }
@@ -290,11 +313,21 @@ fn char_matches(text: &str, old: &str, collapse: bool) -> Vec<(usize, usize)> {
     let index: HashMap<usize, usize> = t.char_indices().enumerate().map(|(n, (b, _))| (b, n)).collect();
     let lead = collapse && old.starts_with(char::is_whitespace);
     let trail = if collapse { &old[old.trim_end().len()..] } else { "" };
+    let mut seen = std::collections::HashSet::new();
     t.match_indices(o.as_str())
         .filter_map(|(b, m)| {
             let first = *index.get(&b)?;
             let last = first + m.chars().count() - 1;
-            Some(widened(text, spans[first].0, spans[last].1, lead, trail))
+            // A match may not start or end in the middle of a compatibility expansion (matching "f" inside
+            // "ﬃ" would replace the whole ligature and drop "fi"); reject such partial matches.
+            if first > 0 && spans[first] == spans[first - 1] {
+                return None;
+            }
+            if last + 1 < spans.len() && spans[last + 1] == spans[last] {
+                return None;
+            }
+            let range = widened(text, spans[first].0, spans[last].1, lead, trail);
+            seen.insert(range).then_some(range)
         })
         .collect()
 }
@@ -364,10 +397,10 @@ fn plain(line: &str) -> String {
 
 /// The ways a near miss may still match, loosest last; each must find exactly one place.
 const LOOSE: &[(&str, fn(&str, &str) -> Vec<(usize, usize)>)] = &[
-    ("typographic quotes and dashes", |t, o| char_matches(t, o, false)),
-    ("trailing whitespace ignored", |t, o| line_matches(t, o, |l| plain(l).trim_end().to_string())),
-    ("indentation ignored", |t, o| line_matches(t, o, |l| plain(l).trim().to_string())),
-    ("whitespace collapsed", |t, o| char_matches(t, o, true)),
+    ("typographic quotes, dashes and compatibility forms (NFKC)", |t, o| char_matches(t, o, false)),
+    ("trailing whitespace or compatibility forms ignored", |t, o| line_matches(t, o, |l| plain(l).trim_end().to_string())),
+    ("indentation or compatibility forms ignored", |t, o| line_matches(t, o, |l| plain(l).trim().to_string())),
+    ("whitespace or compatibility forms collapsed", |t, o| char_matches(t, o, true)),
 ];
 
 /// The leading whitespace of the first line that has text.
@@ -526,7 +559,7 @@ impl Tool for Edit {
         "edit"
     }
     fn description(&self) -> &str {
-        "Change a file you have read by replacing exact text; the result shows the diff. old_text should match the file exactly and occur once (a near miss in quotes, dashes or whitespace is still found if it fits one place only) (or set replace_all to change every occurrence, e.g. to rename). Several changes to one file go in edits, applied in order."
+        "Change a file you have read by replacing exact text; the result shows the diff. old_text should match the file exactly and occur once (a near miss in quotes, dashes, whitespace or compatibility forms such as fullwidth letters or ligatures is still found if it fits one place only) (or set replace_all to change every occurrence, e.g. to rename). Several changes to one file go in edits, applied in order."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -738,11 +771,26 @@ mod tests {
         let edits = vec![Change { old: "ｌｅｔ　ｘ　＝　１；".into(), new: "let y = 2;".into(), all: false }];
         let (out, notes) = apply_edits("let x = 1;\nnext();\n", &edits).unwrap();
         assert_eq!(out, "let y = 2;\nnext();\n");
-        assert!(notes.iter().any(|n| n.contains("matched only with")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("matched only with") && n.contains("compatibility forms")), "{notes:?}");
         // A ligature expands to its plain letters and still maps back to the source span.
         let edits = vec![Change { old: "ﬁle".into(), new: "file".into(), all: false }];
         let (out, _) = apply_edits("the ﬁle is here", &edits).unwrap();
         assert_eq!(out, "the file is here");
+    }
+
+    #[test]
+    fn composed_and_decomposed_forms_match_and_partial_expansions_are_rejected() {
+        // e + combining acute equals the precomposed é across the whole string.
+        let edits = vec![Change { old: "caf\u{00E9}".into(), new: "tea".into(), all: false }];
+        let (out, _) = apply_edits("a cafe\u{0301} here", &edits).unwrap();
+        assert_eq!(out, "a tea here");
+        // Matching only part of a ligature must not replace the whole source character and lose letters.
+        let edits = vec![Change { old: "f".into(), new: "F".into(), all: false }];
+        assert!(apply_edits("the ﬁle is here", &edits).is_err(), "partial expansion match is rejected");
+        // The full expansion still matches.
+        let edits = vec![Change { old: "ﬃ".into(), new: "ffi".into(), all: false }];
+        let (out, _) = apply_edits("oﬃce", &edits).unwrap();
+        assert_eq!(out, "office");
     }
 
     #[test]
