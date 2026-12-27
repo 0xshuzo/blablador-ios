@@ -81,3 +81,18 @@ pub fn random_hex(len: usize) -> String {
     out.truncate(len);
     out
 }
+
+/// The exit code of a finished process, or 128 + the signal number when a signal ended it (the shell convention).
+pub fn exit_code_of(status: &std::process::ExitStatus) -> Option<i32> {
+    if let Some(code) = status.code() {
+        return Some(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return Some(128 + signal);
+        }
+    }
+    None
+}

@@ -1324,7 +1324,12 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 Some(bash) => {
                     let args = serde_json::json!({"command": command});
                     screen.tool_start("bash", command);
-                    let out = bash.run(&args, &plugin::ToolCtx { cwd: &agent.session.cwd, cancel: &agent.cancel });
+                    let out = bash.run(&args, &plugin::ToolCtx { cwd: &agent.session.shell_cwd, root: &agent.session.cwd, cancel: &agent.cancel });
+                    if let Some(cwd) = out.cwd.clone() {
+                        if crate::util::inside(&agent.session.cwd, &cwd) {
+                            agent.session.shell_cwd = cwd;
+                        }
+                    }
                     screen.tool_end("bash", &out);
                     agent.session.push(llm::Message::user(format!("I ran `{command}` in the shell:\n```\n{}\n```", util::clip(&out.content, 20_000))));
                 }
@@ -1878,7 +1883,7 @@ fn replay(screen: &mut tui::Screen, agent: &agent::Agent) {
             "tool" => {
                 let name = m.tool_call_id.as_ref().and_then(|id| names.get(id)).cloned().unwrap_or_default();
                 let is_error = m.content.starts_with("Error") || m.content.starts_with("Not allowed");
-                screen.tool_end(&name, &crate::plugin::ToolOutput { content: m.content.clone(), is_error, images: m.images.clone(), shown: None, timed_out: false, structured: false });
+                screen.tool_end(&name, &crate::plugin::ToolOutput { content: m.content.clone(), is_error, images: m.images.clone(), shown: None, cwd: None, timed_out: false, structured: false });
             }
             _ => {}
         }

@@ -21,7 +21,10 @@ use std::time::SystemTime;
 
 pub struct Session {
     pub id: String,
+    /// The project root: permissions, settings, the system prompt and the resume metadata stay anchored here.
     pub cwd: PathBuf,
+    /// The shell's current directory, changed by a successful bash `cd`; tools resolve relative paths against it.
+    pub shell_cwd: PathBuf,
     pub messages: Vec<Message>,
     path: PathBuf,
     file: Option<File>,
@@ -175,6 +178,7 @@ impl Session {
             path: dir().join(format!("{id}.jsonl")),
             id: id.to_string(),
             cwd: cwd.to_path_buf(),
+            shell_cwd: cwd.to_path_buf(),
             messages: Vec::new(),
             file: None,
             model: model.into(),
@@ -257,6 +261,7 @@ impl Session {
         }
         // Written before bla sealed logs: sealed now, in one step, so the conversation is kept either way.
         vault::seal_log(&session.path);
+        session.shell_cwd = session.cwd.clone();
         session.repair();
         Ok(session)
     }

@@ -803,7 +803,7 @@ mod tests {
     #[ignore = "uses the network"]
     fn live() {
         let ctx_cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: std::path::Path::new("."), cancel: &ctx_cancel };
+        let ctx = ToolCtx { cwd: std::path::Path::new("."), root: std::path::Path::new("."), cancel: &ctx_cancel };
         let found = WebSearch.run(&json!({"query": "Forschungszentrum Jülich"}), &ctx);
         println!("{}", crate::util::clip(&found.content, 800));
         assert!(!found.is_error && found.content.contains("URL: http"));
