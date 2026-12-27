@@ -263,7 +263,10 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
 - A degenerate model reply (no visible answer, a tool call written as text, an announced action that never ran,
   repeated lines or corrupted characters) is not kept in the conversation: the reply is sanitised or rebuilt, or
   asked for again with a short hint within a small per-reply budget. An identical tool call whose output has not
-  changed three times in a row is not run a fourth time until something changes.
+  changed three times in a row is not run a fourth time until something changes; parameterised commands share a
+  template, read-only repeats are counted too, reminders escalate at 8/32/128 runs, two timeouts ask for a
+  different approach, and the turn stops after eight blocked repeats. `BLA_REPEAT_GUARD=off` turns the guard off and
+  `BLA_REPEAT_GUARD_OBSERVE=1` only logs what it would do.
 - `BLA_ANOMALY_OBSERVE=1` and `BLA_REPEAT_GUARD_OBSERVE=1` only log what those guards would do (tag and preview on
   standard error) and leave the reply and the calls alone, for checking for false positives.
 - Harness reminders (such as the plan reminder) are sent as mid-history `system` messages; a server that refuses
