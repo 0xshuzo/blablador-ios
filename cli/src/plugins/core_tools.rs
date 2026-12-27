@@ -229,7 +229,11 @@ fn id_string(args: &Value) -> Option<String> {
 
 /// A background job's id, however the model spelled it.
 fn id_arg(args: &Value) -> Option<usize> {
-    id_string(args).and_then(|s| s.trim_start_matches('#').parse().ok())
+    let raw = id_string(args)?;
+    if let Ok(id) = raw.trim_start_matches('#').parse::<usize>() {
+        return Some(id);
+    }
+    crate::jobs::table().all().into_iter().find(|j| j.agent.as_deref() == Some(raw.trim())).map(|j| j.id)
 }
 
 /// Reads a background job. Here beside `bash` rather than in its own plugin: starting a command and seeing
