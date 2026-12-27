@@ -164,19 +164,153 @@ const REPEAT_NOTE_AT: u32 = 3;
 /// Once an identical call has produced the same output this many times, the next one is not run: the model is
 /// told to use what it got or try something different. A successful edit or write resets the counts (progress).
 const REPEAT_BLOCK_AT: u32 = 3;
+/// How many times the same call may be blocked before the turn is ended (the fuse).
+const REPEAT_BLOCK_MAX: u32 = 8;
+/// Total runs of one call after which the model gets a stronger reminder (when the last three outputs match).
+const REPEAT_RULE_B_AT: u32 = 8;
+/// Total runs at which the reminder escalates further, independently of the earlier reminders.
+const REPEAT_ESCALATE_AT: [u32; 2] = [32, 128];
+/// How many reminders (streak, rule-b, timeout) may be injected into one turn.
+const REPEAT_MAX_INJECTS: u32 = 4;
+/// How many escalation reminders may be injected into one turn.
+const REPEAT_MAX_ESCALATIONS: u32 = 2;
+/// How many reflection notes after repeated blocks may be injected into one turn.
+const REPEAT_MAX_REFLECTS: u32 = 2;
+/// How many timed-out commands in one turn trigger a change-approach reminder.
+const TIMEOUT_REPEAT_AT: u32 = 2;
 
-/// How a call repeats across the turn: how many times in a row it gave the same output, and what that output was.
+/// How a call repeats across the turn: how many times in a row it gave the same output, its run total and recent
+/// output fingerprints, and which reminders/blocks have already been spent on it.
 #[derive(Debug, Default)]
 struct RepeatState {
     count: u32,
     last_hash: Option<u64>,
+    total: u32,
+    recent: Vec<u64>,
+    blocked: u32,
+    streak_reminded: bool,
+    rule_b_fired: bool,
+    escalated: u32,
+    reflected: bool,
 }
 
+/// All repeat state for one turn.
+#[derive(Debug, Default)]
+struct RepeatTracker {
+    keys: HashMap<String, RepeatState>,
+    injects: u32,
+    escalations: u32,
+    reflects: u32,
+    timeouts: u32,
+    timeout_reminded: bool,
+    fuse: bool,
+}
+
+fn truthy(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+/// `BLA_REPEAT_GUARD=off` (or 0/false) turns the whole guard off.
+fn repeat_guard_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false"))
+}
+
+fn repeat_guard_off_env() -> bool {
+    repeat_guard_off(std::env::var("BLA_REPEAT_GUARD").ok().as_deref())
+}
+
+/// `BLA_REPEAT_GUARD_OBSERVE=1` logs what the guard would do and changes nothing.
+fn repeat_observe_on(value: Option<&str>) -> bool {
+    truthy(value)
+}
+
+fn repeat_observe() -> bool {
+    repeat_observe_on(std::env::var("BLA_REPEAT_GUARD_OBSERVE").ok().as_deref())
+}
+
+fn normalize_command(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_option_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    match (chars.next(), chars.next()) {
+        (Some('-'), Some(c)) if c.is_ascii_alphabetic() => chars.all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        _ => false,
+    }
+}
+
+/// Folds volatile digits in a command so parameterised repeats count as the same call: `/tmp/build116.go` ->
+/// `/tmp/build#.go`, `head -n 50` -> `head -n #`, `sleep 5` -> `sleep #`. Quoted tokens, redirections and plain
+/// positional numbers are left alone, so a different real argument is still a different call.
+pub fn templateize_command(norm_cmd: &str) -> String {
+    if norm_cmd.is_empty() {
+        return String::new();
+    }
+    let tokens: Vec<&str> = norm_cmd.split(' ').collect();
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    for (i, token) in tokens.iter().enumerate() {
+        let token = *token;
+        let quoted = token.starts_with(['\'', '"', '`']);
+        let redirect = !token.is_empty() && token.chars().any(|c| "><&;|".contains(c)) && token.chars().all(|c| c.is_ascii_digit() || "><&;|".contains(c));
+        let has_digit = token.chars().any(|c| c.is_ascii_digit());
+        if quoted || redirect || !has_digit {
+            out.push(token.to_string());
+            continue;
+        }
+        if token.chars().all(|c| c.is_ascii_digit()) {
+            let prev = if i > 0 { tokens[i - 1] } else { "" };
+            out.push(if is_option_token(prev) || prev == "sleep" { "#".to_string() } else { token.to_string() });
+            continue;
+        }
+        let mut folded = String::new();
+        for c in token.chars() {
+            if c.is_ascii_digit() {
+                if !folded.ends_with('#') {
+                    folded.push('#');
+                }
+            } else {
+                folded.push(c);
+            }
+        }
+        out.push(folded);
+    }
+    out.join(" ")
+}
+
+/// The key a call repeats under: bash by command template, read-only tools by tool and whitelisted arguments,
+/// everything else by exact name and arguments.
 fn call_key(call: &ToolCall) -> String {
-    // Canonical JSON keeps whitespace inside string values while ignoring formatting differences.
-    let canonical =
-        crate::calls::parse_arguments(&call.arguments).map(|v| v.to_string()).unwrap_or_else(|_| call.arguments.split_whitespace().collect::<String>());
-    format!("{}\u{0}{canonical}", call.name)
+    let tool = crate::calls::meant_tool(&call.name);
+    match tool.as_str() {
+        "bash" => {
+            let args = crate::calls::parse_arguments(&call.arguments).unwrap_or_default();
+            let command = args["command"].as_str().map(String::from).unwrap_or_else(|| call.arguments.clone());
+            format!("bash\u{0}{}", templateize_command(&command))
+        }
+        "read" | "grep" | "glob" | "find" | "ls" => {
+            let args = crate::calls::parse_arguments(&call.arguments).unwrap_or_default();
+            let keys: &[&str] = match tool.as_str() {
+                "read" => &["path", "file_path", "offset", "limit"],
+                "grep" => &["pattern", "path", "glob", "output_mode", "ignore_case", "context", "multiline", "limit"],
+                _ => &["pattern", "path", "limit"],
+            };
+            let mut parts: Vec<String> = Vec::new();
+            for k in keys {
+                let Some(v) = args.get(*k) else { continue };
+                let name = if *k == "file_path" { "path" } else { *k };
+                if name == "path" && parts.iter().any(|p| p.starts_with("path=")) {
+                    continue;
+                }
+                parts.push(format!("{name}={v}"));
+            }
+            format!("readonly\u{0}{tool}\u{0}{}", parts.join("&"))
+        }
+        _ => {
+            let canonical = crate::calls::parse_arguments(&call.arguments).map(|v| v.to_string()).unwrap_or_else(|_| call.arguments.split_whitespace().collect::<String>());
+            format!("{}\u{0}{canonical}", call.name)
+        }
+    }
 }
 
 /// Commands whose repetition is ordinary inspection rather than a stuck loop: git status/log/diff/add/commit
@@ -213,6 +347,20 @@ fn repeat_note(times: u32) -> String {
     format!(
         "\n\n[You have made this exact call {times} times in this message. Use what it gave you, try something different, \
          or tell the user what is in the way.]"
+    )
+}
+
+fn repeat_rule_b_note(times: u32) -> String {
+    format!(
+        "\n\n[You have made this exact call {times} times this turn and its output has not changed. This is not making \
+         progress: use what it gave you, try something different, or tell the user what is in the way.]"
+    )
+}
+
+fn repeat_escalation_note(times: u32) -> String {
+    format!(
+        "\n\n[You have made this exact call {times} times this turn. Stop repeating it: use what it gave you, try a \
+         different approach, or tell the user what is in the way.]"
     )
 }
 
@@ -286,7 +434,7 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
     let mut steps = 0;
     let mut last_step = false;
     let mut nudged = false;
-    let mut repeats: HashMap<String, RepeatState> = HashMap::new();
+    let mut repeats = RepeatTracker::default();
     let mut guard = crate::anomaly::Guard::new();
     let mut length_think_retries = 0usize;
     let mut length_think_off_used = 0usize;
@@ -492,7 +640,10 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
                 }
             }
         }
-        run_tools(host, events, &calls, turn.cancel, &mut repeats);
+        if run_tools(host, events, &calls, turn.cancel, &mut repeats) {
+            events.notice("Stopped: the same call was repeated without progress.");
+            return Ok(());
+        }
         if let Some(notice) = host.after_tools() {
             events.notice(&notice);
             return Ok(());
@@ -503,7 +654,7 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
 
 /// Decides each call in order (asking the user where needed), then runs them: reads in parallel, the rest one by
 /// one. Every call gets its answer in the conversation.
-fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall], cancel: &AtomicBool, repeats: &mut HashMap<String, RepeatState>) {
+fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall], cancel: &AtomicBool, repeats: &mut RepeatTracker) -> bool {
     struct Job {
         index: usize,
         tool: Arc<dyn Tool>,
@@ -511,6 +662,7 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
     }
     let mut outputs: Vec<Option<ToolOutput>> = vec![None; calls.len()];
     let mut blocked: Vec<bool> = vec![false; calls.len()];
+    let mut reflections: Vec<String> = Vec::new();
     let mut jobs: Vec<Job> = Vec::new();
     for (index, call) in calls.iter().enumerate() {
         if let Some(output) = host.intercept(call) {
@@ -534,15 +686,56 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
         // An identical call whose output has not changed three times in a row is not worth running again: the
         // model is told so instead, and has to use the output it has or change its approach.
         let key = call_key(call);
-        if !repeat_exempt(call) {
-            if let Some(state) = repeats.get(&key).filter(|state| state.count >= REPEAT_BLOCK_AT) {
-                outputs[index] = Some(ToolOutput::err(format!(
-                    "Not run: you have already made this exact call {} times and it gave the same output each time. Use what it \
-                     gave you, try something different, or tell the user what is in the way.",
-                    state.count
-                )));
+        let guard_off = repeat_guard_off_env();
+        let observe = repeat_observe();
+        if !guard_off && !repeat_exempt(call) {
+            if repeats.fuse {
+                outputs[index] = Some(ToolOutput::err("Not run: the turn stopped after repeated identical calls."));
                 blocked[index] = true;
                 continue;
+            }
+            let blocked_count = repeats.keys.get(&key).filter(|state| state.count >= REPEAT_BLOCK_AT).map(|state| state.count);
+            if let Some(count) = blocked_count {
+                if observe {
+                    eprintln!("[repeat-guard][observe] tag=block tool={} count={} args={}", call.name, count, crate::util::clip(&call.arguments, 120));
+                } else {
+                    let blocked_times = {
+                        let state = repeats.keys.get_mut(&key).expect("just checked");
+                        state.blocked += 1;
+                        state.blocked
+                    };
+                    let fuse = blocked_times >= REPEAT_BLOCK_MAX;
+                    let mut reason = serde_json::json!({
+                        "error": "DUPLICATE_CALL_BLOCKED",
+                        "tool": call.name,
+                        "args": crate::util::clip(&call.arguments, 300),
+                        "count": count,
+                        "blocked_times": blocked_times,
+                        "instruction": format!(
+                            "Not run: you have already made this exact call {} times and it gave the same output each time. Use what it gave you, try something different, or tell the user what is in the way.",
+                            count
+                        ),
+                    });
+                    if fuse {
+                        reason["terminate"] = serde_json::json!(true);
+                        repeats.fuse = true;
+                    }
+                    outputs[index] = Some(ToolOutput::err(reason.to_string()));
+                    blocked[index] = true;
+                    let first_reflection = blocked_times >= 2 && !repeats.keys.get(&key).is_some_and(|s| s.reflected) && repeats.reflects < REPEAT_MAX_REFLECTS;
+                    if first_reflection {
+                        if let Some(s) = repeats.keys.get_mut(&key) {
+                            s.reflected = true;
+                        }
+                        repeats.reflects += 1;
+                        reflections.push(
+                            "A call was blocked again because it keeps giving the same output. Do not send it again: read what \
+                             you already have, change the approach, or tell the user what is blocking you."
+                                .to_string(),
+                        );
+                    }
+                    continue;
+                }
             }
         }
         let allowed = match host.pre_tool(tool.as_ref(), &mut args) {
@@ -625,17 +818,66 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
         };
         // A blocked call is not a new output: its state stays as it was, so the next identical call is blocked too.
         // Exempt git inspection commands are not counted at all.
-        if !blocked[index] && !repeat_exempt(call) {
+        let guard_off = repeat_guard_off_env();
+        let observe = repeat_observe();
+        if !blocked[index] && !repeat_exempt(call) && !guard_off {
             let hash = output_hash(&content);
-            let state = repeats.entry(call_key(call)).or_default();
+            let RepeatTracker { keys, injects, escalations, .. } = repeats;
+            let state = keys.entry(call_key(call)).or_default();
             if state.last_hash == Some(hash) {
                 state.count += 1;
             } else {
                 state.count = 1;
                 state.last_hash = Some(hash);
+                state.streak_reminded = false;
             }
-            if state.count >= REPEAT_NOTE_AT {
-                content.push_str(&repeat_note(state.count));
+            state.total += 1;
+            state.recent.push(hash);
+            if state.recent.len() > 3 {
+                state.recent.remove(0);
+            }
+            let tail_uniform = state.recent.len() >= 3 && state.recent.iter().all(|h| *h == state.recent[2]);
+            let tier = REPEAT_ESCALATE_AT.iter().filter(|t| state.total >= **t).count() as u32;
+            let mut reminder: Option<String> = None;
+            let mut tag = "reminder";
+            if tail_uniform && tier > state.escalated && *escalations < REPEAT_MAX_ESCALATIONS {
+                state.escalated = tier;
+                *escalations += 1;
+                tag = "escalation";
+                reminder = Some(repeat_escalation_note(state.total));
+            } else if tail_uniform && state.total >= REPEAT_RULE_B_AT && !state.rule_b_fired && *injects < REPEAT_MAX_INJECTS {
+                state.rule_b_fired = true;
+                *injects += 1;
+                tag = "rule-b";
+                reminder = Some(repeat_rule_b_note(state.total));
+            } else if state.count >= REPEAT_NOTE_AT && !state.streak_reminded && *injects < REPEAT_MAX_INJECTS {
+                state.streak_reminded = true;
+                *injects += 1;
+                tag = "streak";
+                reminder = Some(repeat_note(state.count));
+            }
+            if let Some(text) = reminder {
+                if observe {
+                    eprintln!("[repeat-guard][observe] tag={tag} tool={} total={} count={}", call.name, state.total, state.count);
+                } else {
+                    content.push_str(&text);
+                }
+            }
+            // A command that runs into its timeout twice is a stuck approach, not a slow one.
+            if crate::calls::meant_tool(&call.name) == "bash" && content.contains("[stopped after ") {
+                repeats.timeouts += 1;
+                if repeats.timeouts >= TIMEOUT_REPEAT_AT && !repeats.timeout_reminded && repeats.injects < REPEAT_MAX_INJECTS {
+                    repeats.timeout_reminded = true;
+                    repeats.injects += 1;
+                    if observe {
+                        eprintln!("[repeat-guard][observe] tag=timeout count={}", repeats.timeouts);
+                    } else {
+                        content.push_str(
+                            "\n\n[A command has timed out twice this turn. The command or the approach is probably wrong: do not \
+                             run it again unchanged — change the command, narrow the scope, or tell the user what is blocking it.]",
+                        );
+                    }
+                }
             }
         }
         let mut message = Message::tool(&call.id, content);
@@ -644,8 +886,12 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
     }
     // A successful change to the workspace is progress: the same call may now give a different answer.
     if progress {
-        repeats.clear();
+        repeats.keys.clear();
     }
+    for text in reflections {
+        host.push(Message::note(text));
+    }
+    repeats.fuse
 }
 
 #[cfg(test)]
@@ -855,6 +1101,129 @@ mod tests {
         assert!(results[3].contains("Not run: you have already made this exact call 3 times"), "{}", results[3]);
         assert!(results[2].contains("made this exact call 3 times"), "the third run is noted");
         assert!(screen.0.iter().any(|l| l.starts_with("start echo")), "the tool ran at least once");
+    }
+
+    #[test]
+    fn repeat_guard_switches_are_parsed() {
+        assert!(repeat_guard_off(Some("off")) && repeat_guard_off(Some("0")) && !repeat_guard_off(Some("on")) && !repeat_guard_off(None));
+        assert!(repeat_observe_on(Some("1")) && repeat_observe_on(Some("yes")) && !repeat_observe_on(Some("off")));
+    }
+
+    #[test]
+    fn parameterised_commands_share_a_template_but_quoted_arguments_do_not() {
+        assert_eq!(templateize_command("head -n 50 file1"), templateize_command("head -n 60 file2"));
+        assert_eq!(templateize_command("/tmp/build116.go"), "/tmp/build#.go");
+        assert_eq!(templateize_command("sleep 5"), "sleep #");
+        assert_eq!(templateize_command("./migrate.sh 4"), "./migrate.sh 4");
+        assert_eq!(templateize_command("sed -n '10,20p' x"), "sed -n '10,20p' x");
+        assert_eq!(templateize_command("sed -n '10,20p' x"), "sed -n '10,20p' x");
+        assert_ne!(templateize_command("sed -n '10p' x"), templateize_command("sed -n '20p' x"));
+        assert_eq!(templateize_command("echo 2>&1"), "echo 2>&1");
+        let a = ToolCall { id: "a".into(), name: "bash".into(), arguments: r#"{"command":"head -n 50 file1"}"#.into() };
+        let b = ToolCall { id: "b".into(), name: "bash".into(), arguments: r#"{"command":"head   -n  60  file2"}"#.into() };
+        assert_eq!(call_key(&a), call_key(&b));
+        let r1 = ToolCall { id: "r1".into(), name: "read".into(), arguments: r#"{"path":"a.rs","limit":10}"#.into() };
+        let r2 = ToolCall { id: "r2".into(), name: "read".into(), arguments: r#"{"file_path":"a.rs","limit":10}"#.into() };
+        let r3 = ToolCall { id: "r3".into(), name: "read".into(), arguments: r#"{"path":"b.rs","limit":10}"#.into() };
+        assert_eq!(call_key(&r1), call_key(&r2), "read aliases and argument order are one call");
+        assert_ne!(call_key(&r1), call_key(&r3));
+    }
+
+    #[test]
+    fn a_blocked_call_gets_a_structured_reason_and_the_turn_fuses_after_repeated_blocks() {
+        let replies = (0..11).map(|_| (call("echo", r#"{"text": "same"}"#), "tool_calls")).collect();
+        let (host, screen, _) = turn(replies, 20);
+        let blocked: Vec<&str> =
+            host.messages.iter().filter(|m| m.role == "tool" && m.content.contains("DUPLICATE_CALL_BLOCKED")).map(|m| m.content.as_str()).collect();
+        assert!(blocked.len() >= 2, "blocked calls carry a JSON reason: {:?}", blocked);
+        let raw = blocked[0].strip_prefix("Error: ").unwrap_or(blocked[0]);
+        let reason: Value = serde_json::from_str(raw).expect("block reason is JSON");
+        assert_eq!(reason["error"], "DUPLICATE_CALL_BLOCKED");
+        assert_eq!(reason["tool"], "echo");
+        assert!(reason["blocked_times"].as_u64().unwrap() >= 1);
+        assert!(blocked.iter().any(|b| b.contains("\"terminate\":true")), "the eighth block fuses the turn");
+        assert!(host.messages.iter().any(|m| m.note && m.content.contains("blocked again")), "a reflection follows the second block");
+        assert!(screen.0.iter().any(|l| l.contains("repeated without progress")), "{:?}", screen.0);
+    }
+
+    fn run_seq(outputs: Vec<String>) -> Vec<String> {
+        struct Seq(std::sync::Mutex<std::collections::VecDeque<String>>);
+        impl Tool for Seq {
+            fn name(&self) -> &str {
+                "seq"
+            }
+            fn description(&self) -> &str {
+                "seq"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn kind(&self, _args: &Value) -> Kind {
+                Kind::Read
+            }
+            fn run(&self, _args: &Value, _ctx: &ToolCtx) -> ToolOutput {
+                ToolOutput::ok(self.0.lock().unwrap().pop_front().unwrap_or_default())
+            }
+        }
+        let replies = (0..outputs.len()).map(|_| (call("seq", "{}"), "tool_calls")).chain(std::iter::once((Message::assistant_text("done"), "stop"))).collect();
+        let provider = Script { replies: Mutex::new(replies), seen: Mutex::new(Vec::new()), efforts: Mutex::new(Vec::new()) };
+        let mut host = Host { messages: vec![Message::user("hi")], tools: vec![Arc::new(Seq(Mutex::new(outputs.into())))], cwd: std::env::temp_dir() };
+        let cancel = AtomicBool::new(false);
+        let settings =
+            Turn { provider: &provider, model: "m", system: "", effort: None, schemas: &[], budget: 60, max_continuations: MAX_CONTINUATIONS, cancel: &cancel };
+        run(&settings, &mut host, &mut Screen::default()).unwrap();
+        host.messages.iter().filter(|m| m.role == "tool").map(|m| m.content.clone()).collect()
+    }
+
+    #[test]
+    fn repeated_runs_escalate_the_reminder_when_the_output_stops_changing() {
+        // Rule-b: calls 1-7 differ, then 8-10 are the same.
+        let mut outputs: Vec<String> = (1..=7).map(|i| format!("first {i}")).collect();
+        outputs.extend((0..3).map(|_| "same-x".to_string()));
+        let results = run_seq(outputs);
+        assert!(results.iter().any(|r| r.contains("not making progress")), "rule-b reminder: {results:?}");
+        // Escalation: 29 different outputs, then 30-32 the same, so the total reaches 32 with a uniform tail.
+        let mut outputs: Vec<String> = (1..=29).map(|i| format!("second {i}")).collect();
+        outputs.extend((0..3).map(|_| "same-y".to_string()));
+        let results = run_seq(outputs);
+        assert!(results.iter().any(|r| r.contains("Stop repeating it")), "escalation reminder: {results:?}");
+    }
+
+    #[test]
+    fn two_timeouts_in_a_turn_ask_for_a_different_approach() {
+        struct Slow;
+        impl Tool for Slow {
+            fn name(&self) -> &str {
+                "bash"
+            }
+            fn description(&self) -> &str {
+                "slow"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn kind(&self, _args: &Value) -> Kind {
+                Kind::Exec
+            }
+            fn run(&self, args: &Value, _ctx: &ToolCtx) -> ToolOutput {
+                ToolOutput::err(format!("out\n[stopped after {} s]", args["n"].as_u64().unwrap_or(1)))
+            }
+        }
+        let provider = Script {
+            replies: Mutex::new(vec![
+                (call("bash", r#"{"command":"build 1","n":1}"#), "tool_calls"),
+                (call("bash", r#"{"command":"build 2","n":2}"#), "tool_calls"),
+                (Message::assistant_text("done"), "stop"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            efforts: Mutex::new(Vec::new()),
+        };
+        let mut host = Host { messages: vec![Message::user("hi")], tools: vec![Arc::new(Slow)], cwd: std::env::temp_dir() };
+        let cancel = AtomicBool::new(false);
+        let settings =
+            Turn { provider: &provider, model: "m", system: "", effort: None, schemas: &[], budget: 10, max_continuations: MAX_CONTINUATIONS, cancel: &cancel };
+        run(&settings, &mut host, &mut Screen::default()).unwrap();
+        assert!(host.messages.iter().any(|m| m.role == "tool" && m.content.contains("timed out twice")), "timeout reminder injected");
     }
 
     #[test]
