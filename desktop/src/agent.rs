@@ -501,7 +501,7 @@ impl Seat {
             return;
         }
         let window = blablador_engine::context::resolve(&self.model, self.provider.context_length(&self.model));
-        let limit = (window as f64 * COMPACT_AT) as u64;
+        let limit = blablador_engine::compaction::compaction_limit(window, COMPACT_AT, None, self.provider.output_tokens(&self.model));
         if used <= limit || used <= self.gave_up_at + self.gave_up_at / 5 {
             return;
         }
