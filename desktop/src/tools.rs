@@ -285,6 +285,17 @@ pub fn search_chats(query: &str, chats: &[Conversation]) -> String {
     hits.into_iter().take(MAX_RESULTS).map(|(_, text)| text).collect::<Vec<_>>().join("\n\n")
 }
 
+/// The command hit its time limit.
+#[derive(Debug)]
+pub struct TimedOut;
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The command didn't finish within two minutes and was stopped.")
+    }
+}
+impl std::error::Error for TimedOut {}
+
 /// Runs a command in `folder` with a two-minute limit; output and exit status go back to the model.
 pub async fn run_command(command: &str, folder: &Path) -> Result<String> {
     let mut process = if cfg!(windows) {
@@ -303,7 +314,7 @@ pub async fn run_command(command: &str, folder: &Path) -> Result<String> {
     }
     let output = tokio::time::timeout(Duration::from_secs(120), process.output())
         .await
-        .map_err(|_| anyhow!("The command didn't finish within two minutes and was stopped."))??;
+        .map_err(|_| anyhow::Error::new(TimedOut))??;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     let errors = String::from_utf8_lossy(&output.stderr);
     if !errors.trim().is_empty() {

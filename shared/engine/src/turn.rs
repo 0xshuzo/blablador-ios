@@ -185,6 +185,9 @@ const TIMEOUT_REPEAT_AT: u32 = 2;
 struct RepeatState {
     count: u32,
     last_hash: Option<u64>,
+    /// Consecutive same-output runs per exact canonical call; blocking uses this so a different command that
+    /// shares the template is never blocked.
+    exact: HashMap<String, (u32, Option<u64>)>,
     total: u32,
     recent: Vec<u64>,
     blocked: u32,
@@ -321,8 +324,10 @@ pub fn templateize_command(command: &str) -> String {
             out.push(if fold { "#".to_string() } else { token.clone() });
             continue;
         }
-        // A sed-style expression (s/1/2/) is not a path: leave tokens containing '/' alone unless they look like a path.
-        if token.contains('/') && !(token.starts_with('/') || token.starts_with("./") || token.starts_with("../")) {
+        // A sed-style expression (s/1/2/) is not a path: leave tokens containing '/' alone unless they start like a
+        // path or have a segment with a file extension.
+        let path_like = token.starts_with('/') || token.starts_with("./") || token.starts_with("../") || token.split('/').any(|seg| seg.contains('.'));
+        if token.contains('/') && !path_like {
             out.push(token.clone());
             continue;
         }
@@ -374,6 +379,21 @@ fn call_key(call: &ToolCall) -> String {
                 crate::calls::parse_arguments(&call.arguments).map(|v| v.to_string()).unwrap_or_else(|_| call.arguments.split_whitespace().collect::<String>());
             format!("{}\u{0}{canonical}", call.name)
         }
+    }
+}
+
+/// The exact canonical call (quoted command text kept, arguments canonical): blocking keys on this, so a
+/// different concrete command that shares a template runs once and is never blocked as a repeat of another.
+fn exact_call_key(call: &ToolCall) -> String {
+    let tool = crate::calls::meant_tool(&call.name);
+    if tool == "bash" {
+        let args = crate::calls::parse_arguments(&call.arguments).unwrap_or_default();
+        let command = args["command"].as_str().unwrap_or("");
+        format!("bash\u{0}{}", command_tokens(command).join(" "))
+    } else {
+        let canonical =
+            crate::calls::parse_arguments(&call.arguments).map(|v| v.to_string()).unwrap_or_else(|_| call.arguments.split_whitespace().collect::<String>());
+        format!("{}\u{0}{canonical}", call.name)
     }
 }
 
@@ -758,7 +778,8 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
                 blocked[index] = true;
                 continue;
             }
-            let blocked_count = repeats.keys.get(&key).filter(|state| state.count >= REPEAT_BLOCK_AT).map(|state| state.count);
+            let exact = exact_call_key(call);
+            let blocked_count = repeats.keys.get(&key).and_then(|state| state.exact.get(&exact)).filter(|(n, _)| *n >= REPEAT_BLOCK_AT).map(|(n, _)| *n);
             if let Some(count) = blocked_count {
                 if observe {
                     // Simulate the block bookkeeping without blocking or injecting: the call still runs, but its
@@ -802,7 +823,9 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
                         reason["terminate"] = serde_json::json!(true);
                         repeats.fuse = true;
                     }
-                    outputs[index] = Some(ToolOutput::err(reason.to_string()));
+                    let mut blocked_out = ToolOutput::err(reason.to_string());
+                    blocked_out.structured = true;
+                    outputs[index] = Some(blocked_out);
                     blocked[index] = true;
                     let first_reflection = blocked_times >= 2 && !repeats.keys.get(&key).is_some_and(|s| s.reflected) && repeats.reflects < REPEAT_MAX_REFLECTS;
                     if first_reflection {
@@ -895,7 +918,7 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
             progress = true;
         }
         let mut content = match output {
-            Some(o) if o.is_error && !o.content.starts_with("Error") && !o.content.trim_start().starts_with('{') => format!("Error: {}", o.content),
+            Some(o) if o.is_error && !o.structured && !o.content.starts_with("Error") => format!("Error: {}", o.content),
             Some(o) => o.content,
             None => "Cancelled by the user.".into(),
         };
@@ -913,6 +936,13 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
                 state.count = 1;
                 state.last_hash = Some(hash);
                 state.streak_reminded = false;
+            }
+            let exact = exact_call_key(call);
+            let entry = state.exact.entry(exact).or_insert((0, None));
+            if entry.1 == Some(hash) {
+                entry.0 += 1;
+            } else {
+                *entry = (1, Some(hash));
             }
             state.total += 1;
             state.recent.push(hash);
@@ -1220,6 +1250,51 @@ mod tests {
     }
 
     #[test]
+    fn a_different_command_sharing_the_template_is_not_blocked() {
+        let calls: Vec<_> = ["head -n 50 file1", "head -n 50 file1", "head -n 50 file1", "head -n 60 file1", "head -n 60 file1"]
+            .iter()
+            .map(|cmd| {
+                let mut m = Message::assistant_text("");
+                m.tool_calls =
+                    vec![ToolCall { id: format!("h{}", cmd.len()), name: "bash".into(), arguments: serde_json::json!({"command": cmd}).to_string() }];
+                m
+            })
+            .collect();
+        let replies: Vec<(Message, &str)> = calls.into_iter().map(|m| (m, "tool_calls")).collect();
+        struct Fixed;
+        impl Tool for Fixed {
+            fn name(&self) -> &str {
+                "bash"
+            }
+            fn description(&self) -> &str {
+                "bash"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn kind(&self, _: &Value) -> Kind {
+                Kind::Exec
+            }
+            fn run(&self, _: &Value, _: &ToolCtx) -> ToolOutput {
+                ToolOutput::ok("same output")
+            }
+        }
+        let provider = Script {
+            replies: Mutex::new(replies.into_iter().chain(std::iter::once((Message::assistant_text("done"), "stop"))).collect()),
+            seen: Mutex::new(Vec::new()),
+            efforts: Mutex::new(Vec::new()),
+        };
+        let mut host = Host { messages: vec![Message::user("hi")], tools: vec![Arc::new(Fixed)], cwd: std::env::temp_dir() };
+        let cancel = AtomicBool::new(false);
+        let settings =
+            Turn { provider: &provider, model: "m", system: "", effort: None, schemas: &[], budget: 20, max_continuations: MAX_CONTINUATIONS, cancel: &cancel };
+        run(&settings, &mut host, &mut Screen::default()).unwrap();
+        let results: Vec<&str> = host.messages.iter().filter(|m| m.role == "tool").map(|m| m.content.as_str()).collect();
+        assert_eq!(results.len(), 5);
+        assert!(!results.iter().any(|r| r.contains("DUPLICATE_CALL_BLOCKED")), "new exact command is not blocked: {results:?}");
+    }
+
+    #[test]
     fn a_blocked_call_gets_a_structured_reason_and_the_turn_fuses_after_repeated_blocks() {
         let replies = (0..11).map(|_| (call("echo", r#"{"text": "same"}"#), "tool_calls")).collect();
         let (host, screen, _) = turn(replies, 20);
@@ -1227,6 +1302,7 @@ mod tests {
             host.messages.iter().filter(|m| m.role == "tool" && m.content.contains("DUPLICATE_CALL_BLOCKED")).map(|m| m.content.as_str()).collect();
         assert!(blocked.len() >= 2, "blocked calls carry a JSON reason: {:?}", blocked);
         let reason: Value = serde_json::from_str(blocked[0]).expect("block reason is JSON without an Error prefix");
+        let _ = &reason;
         assert_eq!(reason["error"], "DUPLICATE_CALL_BLOCKED");
         assert_eq!(reason["tool"], "echo");
         assert!(reason["blocked_times"].as_u64().unwrap() >= 1);

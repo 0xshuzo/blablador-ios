@@ -156,6 +156,7 @@ impl Tool for ExternalTool {
                 images: Vec::new(),
                 shown: None,
                 timed_out: false,
+                structured: false,
             },
             Err(e) => ToolOutput::err(e),
         }

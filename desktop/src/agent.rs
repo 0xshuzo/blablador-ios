@@ -168,10 +168,8 @@ fn output(result: anyhow::Result<String>) -> ToolOutput {
         Ok(text) => ToolOutput::ok(text),
         Err(error) => {
             let text = format!("{error:#}");
-            let mut out = ToolOutput::err(text.clone());
-            if text.contains("didn't finish within") {
-                out.timed_out = true;
-            }
+            let mut out = ToolOutput::err(text);
+            out.timed_out = error.downcast_ref::<crate::tools::TimedOut>().is_some();
             out
         }
     }
@@ -854,7 +852,7 @@ pub fn app_tools(
             kind: Kind::Exec,
             subject: None,
             run: Box::new(move |a| match h.block_on(library.call(&t, a)) {
-                Ok((text, failed)) => ToolOutput { content: text, is_error: failed, images: Vec::new(), shown: None, timed_out: false },
+                Ok((text, failed)) => ToolOutput { content: text, is_error: failed, images: Vec::new(), shown: None, timed_out: false, structured: false },
                 Err(error) => ToolOutput::err(format!("{error:#}")),
             }),
         }));

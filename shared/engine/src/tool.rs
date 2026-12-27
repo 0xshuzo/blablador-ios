@@ -28,15 +28,17 @@ pub struct ToolOutput {
     pub shown: Option<String>,
     /// The tool stopped the call at its timeout (structured signal, not guessed from output text).
     pub timed_out: bool,
+    /// The error content is already a complete structured message (JSON), not a plain string needing "Error: ".
+    pub structured: bool,
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> ToolOutput {
-        ToolOutput { content: content.into(), is_error: false, images: Vec::new(), shown: None, timed_out: false }
+        ToolOutput { content: content.into(), is_error: false, images: Vec::new(), shown: None, timed_out: false, structured: false }
     }
 
     pub fn err(content: impl Into<String>) -> ToolOutput {
-        ToolOutput { content: content.into(), is_error: true, images: Vec::new(), shown: None, timed_out: false }
+        ToolOutput { content: content.into(), is_error: true, images: Vec::new(), shown: None, timed_out: false, structured: false }
     }
 }
 
