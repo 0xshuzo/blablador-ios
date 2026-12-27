@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Security
 import SwiftUI
 
 /// Custom instructions, in an encrypted file (UserDefaults before 3.0).
@@ -249,35 +250,42 @@ enum CLIAccess {
         return .allow
     }
 
-    /// Keychain account holding the consent flag ("1" = allowed). A Keychain entry, not a file: a plain or
-    /// encrypted file in the app folder could be restored or replayed by another process running as the user.
+    /// Keychain account holding the consent flag ("1" = allowed), kept in the data-protection keychain only:
+    /// no file and no login-keychain fallback, so another process running as the user cannot forge it.
     static let account = "cliAccess"
 
-    /// Only the exact Keychain value "1" allows access; anything else (missing, "0", a legacy file) is off.
+    /// Only the exact data-protection-keychain value "1" allows access; anything else (missing, "0", error) is off.
     nonisolated static func allowed(value: String?) -> Bool {
         value == "1"
     }
 
     static var chatsAndMemoryAllowed: Bool {
-        allowed(value: KeychainHelper.read(account))
+        let (status, value) = KeychainHelper.readProtected(account)
+        return status == errSecSuccess && allowed(value: value)
     }
 
-    /// Writes the consent and verifies it by reading back; returns false when it could not be persisted (or a
-    /// revocation could not be confirmed), so the UI never shows a state the Keychain does not hold.
+    /// Writes the consent to the data-protection keychain and verifies it by reading back; returns false when it
+    /// could not be persisted (or a revocation could not be confirmed), so the UI never shows a state the Keychain
+    /// does not hold. A read error is not treated as "off".
     @discardableResult
     nonisolated static func setAllowed(
         _ allowed: Bool,
-        write: (String, String) -> Void = { KeychainHelper.save($0, for: $1) },
-        read: (String) -> String? = { KeychainHelper.read($0) }
+        write: (Bool) -> OSStatus = { on in
+            on ? KeychainHelper.saveProtected("1", for: CLIAccess.account) : KeychainHelper.deleteProtected(CLIAccess.account)
+        },
+        read: () -> (OSStatus, String?) = { KeychainHelper.readProtected(CLIAccess.account) }
     ) -> Bool {
-        write(allowed ? "1" : "", account)
-        let stored = read(account)
-        if CLIAccess.allowed(value: stored) == allowed {
-            // The old plaintext/encrypted flag file is no longer consulted; remove it when it exists.
-            try? FileManager.default.removeItem(at: AppFolder.url.appendingPathComponent("cli-access.json"))
-            return true
+        let wrote = write(allowed)
+        if allowed {
+            if wrote != errSecSuccess { return false }
+            let (status, value) = read()
+            return status == errSecSuccess && CLIAccess.allowed(value: value)
         }
-        return false
+        // Revocation is confirmed only by an explicit not-found or a successful read of a non-"1" value.
+        if wrote != errSecSuccess && !KeychainHelper.isNotFound(wrote) { return false }
+        let (status, value) = read()
+        if KeychainHelper.isNotFound(status) { return true }
+        return status == errSecSuccess && !CLIAccess.allowed(value: value)
     }
 }
 
