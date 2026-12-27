@@ -39,6 +39,7 @@ fn alias(bare: &str) -> &'static str {
         "todowrite" | "todo_write" | "todo" => "update_plan",
         "websearch" => "web_search",
         "webfetch" | "fetch" => "read_page",
+        "auditspec" | "audit_spec" => "AuditSpec",
         _ => "",
     }
 }
