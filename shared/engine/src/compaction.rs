@@ -432,22 +432,32 @@ pub fn apply_pinned_anchors(summary: &str, messages: &[Message], previous_summar
 /// Summarises an oversized history in chunks, carrying a running summary from one chunk to the next, instead of
 /// silently dropping the oldest messages when one summary request cannot hold them all.
 fn chunked_summary(provider: &dyn Provider, model: &str, ratio: f64, messages: &[Message], budget: u64) -> Result<String, String> {
-    let chunk_budget = (budget * 3 / 4).max(1);
-    // Split by estimated size so each chunk's transcript fits the summary request; a single huge message is a
-    // chunk of its own and [transcript_within] clips it.
-    let target_chars = ((chunk_budget as f64) * ratio.max(1.0)).max(1.0) as usize;
+    // The running summary is sent with every later chunk, so it gets its own quarter of the budget and the
+    // transcript gets the rest; the summary is clipped to that share.
+    let summary_budget = (budget / 4).max(1);
+    let chunk_budget = (budget.saturating_sub(summary_budget) * 3 / 4).max(1);
+    let summary_chars = ((summary_budget as f64) * ratio.max(1.0)).max(1.0) as usize;
+    let target_chars = ((chunk_budget as f64) * ratio.max(1.0) * 0.8).max(1.0) as usize;
     let mut chunks: Vec<&[Message]> = Vec::new();
     let mut start = 0usize;
     while start < messages.len() {
-        let mut end = start;
-        let mut size = 0usize;
+        let mut end = start + 1;
+        let mut size = messages[start].size() + 32;
+        // Grow while the actual transcript (framing included) still fits without leaving anything out.
         while end < messages.len() {
-            let next = messages[end].size();
-            if end > start && size + next > target_chars {
+            let next = messages[end].size() + 32;
+            if size + next > target_chars {
+                break;
+            }
+            if transcript_within(&messages[start..end + 1], chunk_budget, ratio).contains(EARLIER_LEFT_OUT) {
                 break;
             }
             size += next;
             end += 1;
+        }
+        // If framing still pushes it over, shrink until the transcript fits; a single huge message is clipped.
+        while end > start + 1 && transcript_within(&messages[start..end], chunk_budget, ratio).contains(EARLIER_LEFT_OUT) {
+            end = start + (end - start) / 2;
         }
         chunks.push(&messages[start..end]);
         start = end;
@@ -458,8 +468,9 @@ fn chunked_summary(provider: &dyn Provider, model: &str, ratio: f64, messages: &
         let prompt = if summary.is_empty() {
             format!("<transcript>\n{text}\n</transcript>\n\nSummarise the transcript above under the headings you were given.")
         } else {
+            let kept = util::clip(&summary, summary_chars).to_string();
             format!(
-                "<previous-summary>\n{summary}\n</previous-summary>\n\n<transcript>\n{text}\n</transcript>\n\n\
+                "<previous-summary>\n{kept}\n</previous-summary>\n\n<transcript>\n{text}\n</transcript>\n\n\
                  This transcript continues the session summarised above. Update the summary under the same headings, \
                  keeping every still-relevant fact."
             )

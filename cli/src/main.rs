@@ -1599,7 +1599,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     // A Blablador alias can point at a model with a much smaller window than the one just
                     // left, so the conversation that fitted a moment ago may not fit now. Say so before the
                     // next request fails, rather than after.
-                    let limit = settings.compact_limit(window);
+                    let limit = settings.compact_limit_with_output(window, agent.provider.output_tokens(args));
                     if carried > limit {
                         screen.error(&format!(
                             "This conversation is about {} tokens and {args} holds {} ({} once there is room for a reply).",
