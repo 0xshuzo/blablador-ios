@@ -1,6 +1,9 @@
 package de.fz_juelich.blablador
 
+import de.fz_juelich.blablador.data.ChatMessage
+import de.fz_juelich.blablador.data.ChatRole
 import de.fz_juelich.blablador.data.Compaction
+import de.fz_juelich.blablador.data.ReplyAnomaly
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -26,8 +29,39 @@ class CompactionTest {
     }
 
     @Test fun summaryAsksForStructure() {
-        listOf("Goal:", "Requirements:", "Decisions:", "Work state:", "Next:", "Files and links:").forEach {
+        listOf("Goal:", "Requirements:", "All user messages:", "Decisions:", "Work state:", "Files and code sections:", "Next:", "Files and links:").forEach {
             assertTrue(it, it in Compaction.SUMMARY_PROMPT)
         }
+        assertTrue("verbatim" in Compaction.SUMMARY_PROMPT)
+    }
+
+    @Test fun pinnedTaskStatementSurvivesCompaction() {
+        val messages = listOf(ChatMessage(role = ChatRole.user, content = "Fix the parser, do not touch main.rs"),
+            ChatMessage(role = ChatRole.assistant, content = "working"))
+        val first = Compaction.withPinnedAnchors("Goal: fix parser", messages, null)
+        assertTrue(first.startsWith("<pinned-user-instructions>"))
+        assertTrue(first.contains("<instruction>\nFix the parser, do not touch main.rs\n</instruction>"))
+        assertEquals(listOf("Fix the parser, do not touch main.rs"), Compaction.parsePinnedAnchors(first))
+        val next = Compaction.withPinnedAnchors("Goal: still fixing", emptyList(), first)
+        assertTrue(next.contains("do not touch main.rs"))
+    }
+
+    @Test fun toolResultKeepsHeadAndTail() {
+        val text = "start\n" + "x".repeat(10_000) + "\nExit code 1: failed"
+        val out = Compaction.toolResultHeadTail(text)
+        assertTrue(out.startsWith("start\n"))
+        assertTrue(out.endsWith("\nExit code 1: failed"))
+        assertTrue("characters omitted" in out)
+        assertEquals("short", Compaction.toolResultHeadTail("short"))
+    }
+
+    @Test fun replyAnomalySanitisesAndDetectsDegenerateReplies() {
+        assertEquals("hello world", ReplyAnomaly.sanitize("hello</think> world"))
+        assertEquals("<think>plan</think>answer", ReplyAnomaly.sanitize("<think>plan</think>answer"))
+        assertEquals("a\nb", ReplyAnomaly.sanitize("a" + "\n".repeat(9) + "b"))
+        val spam = "same line\n".repeat(20)
+        assertTrue(ReplyAnomaly.detect(spam, "") != null)
+        assertTrue(ReplyAnomaly.detect("Let me check the tests now.", "") != null)
+        assertEquals(null, ReplyAnomaly.detect("The parser is in src/calls.rs and it works.", ""))
     }
 }

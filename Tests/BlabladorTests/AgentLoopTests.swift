@@ -297,9 +297,40 @@ final class CompactionTests: XCTestCase {
     }
 
     func testSummaryAsksForStructure() {
-        for heading in ["Goal:", "Requirements:", "Decisions:", "Work state:", "Next:", "Files and links:"] {
-            XCTAssertTrue(ChatStore.summaryPrompt.contains(heading))
+        for heading in ["Goal:", "Requirements:", "All user messages:", "Decisions:", "Work state:", "Files and code sections:", "Next:", "Files and links:"] {
+            XCTAssertTrue(ChatStore.summaryPrompt.contains(heading), heading)
         }
+        XCTAssertTrue(ChatStore.summaryPrompt.contains("verbatim"))
         XCTAssertEqual(ChatStore.compactionThreshold, 80_000)
+    }
+
+    func testPinnedTaskStatementSurvivesCompaction() {
+        let messages = [ChatMessage(role: .user, content: "Fix the parser, do not touch main.rs"),
+                        ChatMessage(role: .assistant, content: "working")]
+        let first = ChatStore.withPinnedAnchors(summary: "Goal: fix parser", messages: messages, previous: nil)
+        XCTAssertTrue(first.hasPrefix("<pinned-user-instructions>"))
+        XCTAssertTrue(first.contains("<instruction>\nFix the parser, do not touch main.rs\n</instruction>"))
+        XCTAssertEqual(ChatStore.parsePinnedAnchors(first), ["Fix the parser, do not touch main.rs"])
+        let next = ChatStore.withPinnedAnchors(summary: "Goal: still fixing", messages: [], previous: first)
+        XCTAssertTrue(next.contains("do not touch main.rs"))
+    }
+
+    func testToolResultHeadAndTailAreKept() {
+        let text = "start\n" + String(repeating: "x", count: 10_000) + "\nExit code 1: failed"
+        let out = ChatStore.toolResultHeadTail(text)
+        XCTAssertTrue(out.hasPrefix("start\n"))
+        XCTAssertTrue(out.hasSuffix("\nExit code 1: failed"))
+        XCTAssertTrue(out.contains("characters omitted"))
+        XCTAssertEqual(ChatStore.toolResultHeadTail("short"), "short")
+    }
+
+    func testReplyAnomalySanitisesAndDetectsDegenerateReplies() {
+        XCTAssertEqual(ChatStore.sanitizeReply("hello</think> world"), "hello world")
+        XCTAssertEqual(ChatStore.sanitizeReply("<think>plan</think>answer"), "<think>plan</think>answer")
+        XCTAssertEqual(ChatStore.sanitizeReply("a\n\n\n\n\n\n\n\n\nb"), "a\nb")
+        let spam = String(repeating: "same line\n", count: 20)
+        XCTAssertNotNil(ChatStore.anomalyHint(answer: spam, reasoning: ""))
+        XCTAssertNotNil(ChatStore.anomalyHint(answer: "Let me check the tests now.", reasoning: ""))
+        XCTAssertNil(ChatStore.anomalyHint(answer: "The parser is in src/calls.rs and it works.", reasoning: ""))
     }
 }
