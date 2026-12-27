@@ -178,25 +178,32 @@ impl Plan {
 
     /// Rebuilds the plan from the conversation on resume or a branch switch, and reminds the model when a plan
     /// has been left untouched for ten assistant turns.
-    fn update_from_history(&self, messages: &mut Vec<Message>) -> bool {
+    fn update_from_history(&self, messages: &mut Vec<Message>, remind: bool) -> bool {
         let mut state = self.state.lock().unwrap();
-        if !state.replayed {
-            let mut found = None;
-            for m in messages.iter() {
-                for c in &m.tool_calls {
-                    if blablador_engine::calls::meant_tool(&c.name) == "update_plan" {
-                        if let Ok(args) = blablador_engine::calls::parse_arguments(&c.arguments) {
-                            if let Some(plan) = parse_plan(&args) {
-                                found = Some(plan);
-                            }
-                        }
+        // Always replay: /tree moves the leaf within the same session, so the plan from the abandoned branch must
+        // not survive. Only calls whose tool result is not an error count.
+        let results: std::collections::HashMap<&str, &str> =
+            messages.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m.content.as_str()))).collect();
+        let mut found: Option<Vec<(String, String)>> = None;
+        for m in messages.iter() {
+            for c in &m.tool_calls {
+                if blablador_engine::calls::meant_tool(&c.name) != "update_plan" {
+                    continue;
+                }
+                if results.get(c.id.as_str()).is_some_and(|r| r.starts_with("Error")) {
+                    continue;
+                }
+                if let Ok(args) = blablador_engine::calls::parse_arguments(&c.arguments) {
+                    if let Some(plan) = parse_plan(&args) {
+                        found = Some(plan);
                     }
                 }
             }
-            if let Some(plan) = found {
-                state.plan = plan;
-            }
-            state.replayed = true;
+        }
+        state.plan = found.unwrap_or_default();
+        state.replayed = true;
+        if !remind {
+            return false;
         }
         if state.plan.is_empty() || state.plan.iter().all(|(_, s)| s == "done") {
             return false;
@@ -212,6 +219,17 @@ impl Plan {
             }
             since_write += 1;
         }
+        // Reconstruct when the last reminder was injected so a resumed session does not repeat it at once.
+        let mut last_reminder = None;
+        let mut seen_assistants = 0usize;
+        for m in messages.iter() {
+            if m.role == "assistant" {
+                seen_assistants += 1;
+            } else if m.note && m.content.contains("The plan has not been updated for") {
+                last_reminder = Some(seen_assistants);
+            }
+        }
+        state.last_reminder_at = last_reminder;
         let since_reminder = state.last_reminder_at.map(|at| assistants.saturating_sub(at)).unwrap_or(usize::MAX);
         if since_write >= 10 && since_reminder >= 10 {
             messages.push(Message::note(format!(
@@ -269,13 +287,18 @@ impl Plugin for Plan {
     }
 
     fn before_request(&self, _ctx: &Ctx, messages: &mut Vec<Message>) -> bool {
-        self.update_from_history(messages)
+        self.update_from_history(messages, true)
     }
 
-    fn command(&self, _ctx: &Ctx, name: &str, args: &str, _messages: &mut Vec<Message>) -> Option<Result<CommandResult, String>> {
+    fn command(&self, _ctx: &Ctx, name: &str, args: &str, messages: &mut Vec<Message>) -> Option<Result<CommandResult, String>> {
         let mut state = self.state.lock().unwrap();
         match name {
-            "plan" => Some(Ok(CommandResult::Output(if state.plan.is_empty() { "No plan yet.".into() } else { checklist(&state.plan) }))),
+            "plan" => {
+                drop(state);
+                self.update_from_history(messages, false);
+                let state = self.state.lock().unwrap();
+                Some(Ok(CommandResult::Output(if state.plan.is_empty() { "No plan yet.".into() } else { checklist(&state.plan) })))
+            }
             "goal" if args.is_empty() => Some(Ok(CommandResult::Output(match (&state.goal, &state.settled) {
                 (None, _) => "No goal. /goal TEXT sets one.".into(),
                 (Some(g), None) => format!("Goal (working): {g}"),
@@ -353,7 +376,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        resumed.update_from_history(&mut messages);
+        resumed.update_from_history(&mut messages, true);
         assert_eq!(resumed.state.lock().unwrap().plan.len(), 2);
     }
 
@@ -385,9 +408,9 @@ mod tests {
         for _ in 0..9 {
             messages.push(Message::assistant_text("working"));
         }
-        assert!(!plugin.update_from_history(&mut messages), "not yet ten turns");
+        assert!(!plugin.update_from_history(&mut messages, true), "not yet ten turns");
         messages.push(Message::assistant_text("still working"));
-        assert!(plugin.update_from_history(&mut messages), "ten turns without an update");
+        assert!(plugin.update_from_history(&mut messages, true), "ten turns without an update");
         assert!(messages.last().unwrap().content.contains("has not been updated"));
     }
 }

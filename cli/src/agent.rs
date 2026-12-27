@@ -678,6 +678,9 @@ impl Events for UiEvents<'_> {
     fn discard_reply(&mut self) {
         self.0.discard_reply()
     }
+    fn start_reply(&mut self) {
+        self.0.start_reply()
+    }
     fn choose(&mut self, question: &str, options: &[String]) -> Option<String> {
         self.0.choose(question, options)
     }

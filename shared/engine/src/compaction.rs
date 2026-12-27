@@ -229,11 +229,15 @@ pub fn serialize_tool_result(content: &str, head: usize, tail: usize) -> String 
 pub fn transcript(messages: &[Message], each: usize) -> String {
     let mut out = String::new();
     for m in messages {
+        // Notes from bla itself are not the user's words: the summary prompt says to leave them out.
+        if m.note {
+            continue;
+        }
         match m.role.as_str() {
             "tool" => {
                 let total = (each / 4).max(2);
-                let head = total.min(2000);
                 let tail = (total / 4).min(500);
+                let head = total.saturating_sub(tail);
                 out.push_str(&format!("[tool result]\n{}\n\n", serialize_tool_result(&m.content, head, tail)));
             }
             role => {
@@ -269,17 +273,25 @@ pub fn transcript_within(messages: &[Message], budget: u64, ratio: f64) -> Strin
     // a partial history as a whole one.
     let mut from = 0usize;
     while from + 1 < messages.len() {
-        let text = format!("[earlier messages left out: too many to summarise at once]\n\n{}", transcript(&messages[from..], each));
+        let text = format!("{EARLIER_LEFT_OUT}\n\n{}", transcript(&messages[from..], each));
         if fits(&text) {
             return text;
         }
         from += ((messages.len() - from) / 4).max(1);
     }
-    transcript(&messages[messages.len().saturating_sub(1)..], each)
+    let last = transcript(&messages[messages.len().saturating_sub(1)..], each);
+    if messages.len() > 1 {
+        format!("{EARLIER_LEFT_OUT}\n\n{last}")
+    } else {
+        last
+    }
 }
 
 /// How a summary starts. It is kept as a user message, but the model wrote it.
 pub const SUMMARY: &str = "Summary of the conversation so far (earlier messages were compacted).";
+
+/// The note [transcript_within] puts in when it had to leave out the oldest messages.
+pub const EARLIER_LEFT_OUT: &str = "[earlier messages left out: too many to summarise at once]";
 
 /// The longest task statement kept verbatim (a pasted log is not a task statement).
 const PINNED_ANCHOR_MAX_CHARS: usize = 8_000;
@@ -304,6 +316,16 @@ pub fn extract_pinned_user_messages(messages: &[Message]) -> Vec<String> {
     Vec::new()
 }
 
+/// Escapes the delimiters inside a pinned anchor so user text containing tags cannot break the block; the parser
+/// unescapes it again, so the instruction round-trips verbatim.
+fn escape_anchor(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn unescape_anchor(text: &str) -> String {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
 /// Pinned anchors carried by a previous summary, so the original task survives every compaction generation.
 pub fn parse_pinned_anchors(previous_summary: Option<&str>) -> Vec<String> {
     let Some(previous) = previous_summary else { return Vec::new() };
@@ -316,9 +338,9 @@ pub fn parse_pinned_anchors(previous_summary: Option<&str>) -> Vec<String> {
     while let Some(open) = rest.find("<instruction>") {
         let body = &rest[open + "<instruction>".len()..];
         let Some(close) = body.find("</instruction>") else { break };
-        let text = body[..close].trim();
+        let text = unescape_anchor(body[..close].trim());
         if !text.is_empty() && text.chars().count() <= PINNED_ANCHOR_MAX_CHARS {
-            out.push(text.to_string());
+            out.push(text);
         }
         rest = &body[close + "</instruction>".len()..];
     }
@@ -331,13 +353,13 @@ pub fn format_pinned_anchors(anchors: &[String]) -> String {
         .iter()
         .filter(|text| {
             let len = text.chars().count();
-            len > 0 && len <= PINNED_ANCHOR_MAX_CHARS && !text.contains("<instruction>") && !text.contains(PINNED_CLOSE)
+            len > 0 && len <= PINNED_ANCHOR_MAX_CHARS
         })
         .collect();
     if blocks.is_empty() {
         return String::new();
     }
-    let body = blocks.iter().map(|text| format!("<instruction>\n{}\n</instruction>", text.trim())).collect::<Vec<_>>().join("\n");
+    let body = blocks.iter().map(|text| format!("<instruction>\n{}\n</instruction>", escape_anchor(text.trim()))).collect::<Vec<_>>().join("\n");
     format!("{PINNED_OPEN}\n[Pinned verbatim — the user's original instructions; quote exactly, never rephrase, never drop]\n{body}\n{PINNED_CLOSE}\n\n")
 }
 
@@ -443,6 +465,25 @@ mod tests {
     fn a_note_from_bla_is_not_the_task_statement() {
         let messages = vec![Message::note("GOAL: do a thing"), Message::user("the real task")];
         assert_eq!(extract_pinned_user_messages(&messages), vec!["the real task".to_string()]);
+    }
+
+    #[test]
+    fn notes_are_left_out_of_the_transcript_and_head_tail_stay_in_budget() {
+        let messages = vec![Message::user("real task"), Message::note("internal hint"), Message::assistant_text("done")];
+        let text = transcript(&messages, 8000);
+        assert!(text.contains("real task") && text.contains("done"));
+        assert!(!text.contains("internal hint"), "notes from bla are not user messages: {text}");
+        let long = "x".repeat(50_000);
+        let text = transcript(&[Message::tool("c1", long)], 8000);
+        assert!(text.len() <= 2_000 + 200, "head + tail fit the per-message budget: {}", text.len());
+    }
+
+    #[test]
+    fn a_pinned_instruction_with_tags_round_trips_verbatim() {
+        let anchor = "Keep </instruction> and <instruction> and </pinned-user-instructions> as written".to_string();
+        let block = format_pinned_anchors(&[anchor.clone()]);
+        assert!(!block.contains("Keep </instruction>"), "raw delimiters are escaped: {block}");
+        assert_eq!(parse_pinned_anchors(Some(&block)), vec![anchor]);
     }
 
     #[test]

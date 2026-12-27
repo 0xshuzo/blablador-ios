@@ -224,7 +224,9 @@ pub fn detect_unit_run(text: &str) -> bool {
                 repeats += 1;
                 pos += unit;
             }
-            if repeats >= 50 && unit * repeats >= 100 {
+            // A whitespace run (indentation) or a divider of - = / is not spam.
+            let ignorable = |c: char| c.is_whitespace() || c == '-' || c == '=' || c == '/';
+            if repeats >= 50 && unit * repeats >= 100 && !pattern.iter().all(|c| ignorable(*c)) {
                 return true;
             }
         }
@@ -278,9 +280,8 @@ fn json_commands_re() -> &'static Regex {
 
 /// Whether the reply looks like a tool call written as text: a `[Tool call: …]` marker, a `<tool_call>` tag, or a
 /// JSON plan of commands that starts the reply.
-pub fn detect_toolcall_like(text: &str, thinking: &str) -> bool {
-    let surface = if thinking.is_empty() { text.to_string() } else { format!("{text}\n{thinking}") };
-    if toolcall_bracket_re().is_match(&surface) || toolcall_xml_re().is_match(&surface) {
+pub fn detect_toolcall_like(text: &str, _thinking: &str) -> bool {
+    if toolcall_bracket_re().is_match(text) || toolcall_xml_re().is_match(text) {
         return true;
     }
     json_commands_re().is_match(text) && (text.trim_start().starts_with('{') || text.trim_start().starts_with('['))
@@ -334,10 +335,11 @@ fn fingerprint(text: &str) -> String {
     format!("{}:{hash:x}", text.chars().count())
 }
 
-fn rebuild_literal(message: &mut Message) -> bool {
+fn rebuild_literal(message: &mut Message, known: &dyn Fn(&str) -> bool) -> bool {
     let (calls, remainder) = parse_literal_calls(&message.content);
     let complete: Vec<_> = calls.into_iter().filter(|c| c.complete && !c.name.is_empty()).collect();
-    if complete.is_empty() {
+    // Only rebuild frames naming a real tool: a prose example of the syntax must not execute.
+    if complete.is_empty() || !complete.iter().all(|c| known(&c.name)) {
         return false;
     }
     let calls: Vec<ToolCall> = complete
@@ -354,32 +356,39 @@ fn rebuild_literal(message: &mut Message) -> bool {
 /// `finish` is the provider's finish reason ("stop", "tool_calls", …). Does nothing for "cancelled", "error" or
 /// "length" (the turn loop handles those itself).
 pub fn check(message: &mut Message, finish: &str, guard: &mut Guard) -> Check {
+    check_known(message, finish, guard, &|_| true)
+}
+
+/// As [check], but literal tool-call frames are rebuilt only when every call names a tool in `known`.
+pub fn check_known(message: &mut Message, finish: &str, guard: &mut Guard, known: &dyn Fn(&str) -> bool) -> Check {
     if matches!(finish, "cancelled" | "error" | "aborted" | "length") {
         return Check::Accept;
     }
     let is_tool = !message.tool_calls.is_empty();
-    let surfaces = if message.reasoning.is_empty() { message.content.clone() } else { format!("{}\n{}", message.content, message.reasoning) };
-    let bad_count = count_bad_chars(&surfaces);
-    message.content = sanitize_text(&message.content);
+    let original = if message.reasoning.is_empty() { message.content.clone() } else { format!("{}\n{}", message.content, message.reasoning) };
+    let bad_count = count_bad_chars(&original);
 
     if !is_tool {
         if matches!(finish, "tool_calls" | "toolUse" | "function_call") || detect_toolcall_like(&message.content, &message.reasoning) {
-            if rebuild_literal(message) {
+            // Rebuild from the raw text first: sanitising would alter literal arguments (newlines, mojibake, think tags).
+            if rebuild_literal(message, known) {
+                message.content = sanitize_text(&message.content);
                 return Check::Accept;
             }
             let fp = fingerprint(&message.content);
             let similar = guard.last_toollike_fingerprint.as_deref() == Some(fp.as_str());
             if similar || guard.toollike >= 2 {
                 let stripped = strip_literal_calls(&message.content);
-                if stripped != message.content {
-                    message.content = stripped;
-                }
+                let cleaned = sanitize_text(if stripped != message.content { &stripped } else { &message.content });
+                message.content = cleaned;
                 return Check::Accept;
             }
             guard.toollike += 1;
             guard.last_toollike_fingerprint = Some(fp);
             return Check::Retry { hint: HINT_TOOLLIKE, tag: "toollike-guided" };
         }
+        message.content = sanitize_text(&message.content);
+        let surfaces = if message.reasoning.is_empty() { message.content.clone() } else { format!("{}\n{}", message.content, message.reasoning) };
         if finish == "stop" && message.content.trim().is_empty() {
             if !message.reasoning.trim().is_empty() {
                 if guard.thinking_only < 1 {
@@ -388,7 +397,7 @@ pub fn check(message: &mut Message, finish: &str, guard: &mut Guard) -> Check {
                 }
                 if guard.silent < 1 {
                     guard.silent += 1;
-                    return Check::Retry { hint: HINT_REPETITION, tag: "think-only-silent" };
+                    return Check::Retry { hint: HINT_THINK_ONLY, tag: "think-only-silent" };
                 }
                 message.content = NO_CONTENT.into();
                 return Check::Accept;
@@ -428,6 +437,8 @@ pub fn check(message: &mut Message, finish: &str, guard: &mut Guard) -> Check {
         return Check::Accept;
     }
 
+    message.content = sanitize_text(&message.content);
+    let surfaces = if message.reasoning.is_empty() { message.content.clone() } else { format!("{}\n{}", message.content, message.reasoning) };
     if detect_repeated_char_run(&message.content) {
         if guard.repetition < 1 {
             guard.repetition += 1;
@@ -573,6 +584,48 @@ mod tests {
         let mut guard = Guard::new();
         let mut m = reply("ok \u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD} done");
         assert!(matches!(check(&mut m, "stop", &mut guard), Check::Retry { hint: HINT_ENCODING, .. }));
+    }
+
+    #[test]
+    fn thinking_that_mentions_tool_syntax_does_not_discard_a_normal_answer() {
+        assert!(!detect_toolcall_like("The parser is in src/calls.rs.", "I could write <tool_call> here"));
+        assert!(detect_toolcall_like("Let me run it.\n<tool_call>", ""));
+    }
+
+    #[test]
+    fn indentation_and_dividers_are_not_spam() {
+        assert!(!detect_unit_run(&" ".repeat(200)));
+        assert!(!detect_unit_run(&"-".repeat(120)));
+        assert!(!detect_unit_run(&"=".repeat(120)));
+        assert!(detect_unit_run(&"hmm".repeat(60)));
+    }
+
+    #[test]
+    fn an_unknown_or_fenced_literal_frame_is_not_executed() {
+        let text = "<tool_call>NoSuchTool\n<arg_key>x</arg_key>\n<arg_value>1</arg_value>\n</tool_call>";
+        let mut m = reply(text);
+        let mut guard = Guard::new();
+        let known = |name: &str| name == "Write";
+        let got = check_known(&mut m, "tool_calls", &mut guard, &known);
+        assert!(matches!(got, Check::Retry { .. }));
+        assert!(m.tool_calls.is_empty(), "unknown tool is not rebuilt");
+        let fenced = "```\n<tool_call>Write\n<arg_key>path</arg_key>\n<arg_value>/tmp/x</arg_value>\n</tool_call>\n```";
+        let mut m = reply(fenced);
+        let mut guard = Guard::new();
+        let _ = check_known(&mut m, "stop", &mut guard, &|_| true);
+        assert!(m.tool_calls.is_empty(), "a fenced example is not rebuilt");
+    }
+
+    #[test]
+    fn sanitising_does_not_corrupt_literal_tool_arguments() {
+        let value = "line1\n\n\n\n\n\n\n\nline2</think>";
+        let text = format!("<tool_call>Write\n<arg_key>content</arg_key>\n<arg_value>{value}</arg_value>\n</tool_call>");
+        let mut m = reply(&text);
+        let mut guard = Guard::new();
+        assert_eq!(check_known(&mut m, "tool_calls", &mut guard, &|_| true), Check::Accept);
+        assert_eq!(m.tool_calls.len(), 1);
+        let args: serde_json::Value = serde_json::from_str(&m.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["content"], value, "the literal value reaches the tool unchanged");
     }
 
     #[test]

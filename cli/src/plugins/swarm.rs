@@ -516,7 +516,7 @@ impl Tool for AgentTool {
                 std::thread::sleep(Duration::from_millis(500));
             }
             if !timer_finished.load(Ordering::Relaxed) {
-                let _ = crate::registry::send(&timer_id, "harness", "harness", &soft_deadline_note(timeout.saturating_sub(soft)));
+                let _ = crate::registry::deliver(&timer_id, "harness", "harness", &soft_deadline_note(timeout.saturating_sub(soft)), false);
             }
         });
         let job = crate::jobs::table().start_work(described, prompt, Some(id.clone()), crate::jobs::Sort::Agent, move |stop, say| {

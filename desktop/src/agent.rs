@@ -339,8 +339,10 @@ impl EngineEvents for Screen {
     fn discard_reply(&mut self) {
         self.round.clear();
         self.round_reasoning.clear();
+        self.round_done = false;
         if let Ok(mut reply) = self.reply.lock() {
             reply.content = self.before.clone();
+            reply.reasoning = self.reasoning_before.clone();
         }
         self.show(true);
     }

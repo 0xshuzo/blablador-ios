@@ -34,6 +34,8 @@ pub trait Ui {
     /// The reply just streamed is being thrown away and asked for again (a degenerate reply). Hosts that can
     /// erase what they showed do; the rest leave it, and the notice that follows says why.
     fn discard_reply(&mut self) {}
+    /// A new model reply starts streaming; hosts that track per-reply state reset it here.
+    fn start_reply(&mut self) {}
     /// Puts a question with a few options to the user and waits. None where there is nobody to ask — a `--json`
     /// run, a Telegram chat, a subagent — so the model is told to decide for itself instead of hanging.
     fn choose(&mut self, _question: &str, _options: &[String]) -> Option<String> {

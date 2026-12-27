@@ -52,6 +52,8 @@ pub trait Events {
     /// A reply that was streamed is being thrown away and asked for again (a degenerate reply). Hosts that can
     /// erase what they showed do; the rest leave it, and the notice that follows says why.
     fn discard_reply(&mut self) {}
+    /// A new model reply is about to start streaming; hosts that track per-reply state reset it here.
+    fn start_reply(&mut self) {}
     /// Puts a question with a few options to the user and waits. None where there is nobody to ask.
     fn choose(&mut self, _question: &str, _options: &[String]) -> Option<String> {
         None
@@ -171,7 +173,10 @@ struct RepeatState {
 }
 
 fn call_key(call: &ToolCall) -> String {
-    format!("{}\u{0}{}", call.name, call.arguments.split_whitespace().collect::<String>())
+    // Canonical JSON keeps whitespace inside string values while ignoring formatting differences.
+    let canonical =
+        crate::calls::parse_arguments(&call.arguments).map(|v| v.to_string()).unwrap_or_else(|_| call.arguments.split_whitespace().collect::<String>());
+    format!("{}\u{0}{canonical}", call.name)
 }
 
 /// Commands whose repetition is ordinary inspection rather than a stuck loop: git status/log/diff/add/commit
@@ -315,6 +320,7 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
             // A request lost on the way — the connection dropped mid-answer, or a gateway answered 502, 503 or 504 —
             // is sent again rather than ending the turn. What the server refused (a 4xx, a rate limit) is not.
             let mut tries = 0;
+            events.start_reply();
             let reply = loop {
                 let reply = {
                     let mut on = |delta: Delta| {
@@ -432,7 +438,12 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
         }
         // A degenerate reply (no visible answer, repeated lines, corrupted text, a tool call written as text) is
         // not pushed to the conversation: it is asked for again with a short hint, within a small budget.
-        match crate::anomaly::check(&mut reply.message, &reply.finish, &mut guard) {
+        let known_names: Vec<String> = host.tools().iter().map(|t| t.name().to_string()).collect();
+        let known = |name: &str| {
+            let wanted = crate::calls::meant_tool(name);
+            known_names.iter().any(|k| k.eq_ignore_ascii_case(name) || crate::calls::meant_tool(k) == wanted)
+        };
+        match crate::anomaly::check_known(&mut reply.message, &reply.finish, &mut guard, &known) {
             crate::anomaly::Check::Retry { hint, tag } if !last_step => {
                 events.discard_reply();
                 events.notice(&format!("↻ {}", crate::anomaly::notice_for(tag)));
@@ -844,6 +855,15 @@ mod tests {
         assert!(results[3].contains("Not run: you have already made this exact call 3 times"), "{}", results[3]);
         assert!(results[2].contains("made this exact call 3 times"), "the third run is noted");
         assert!(screen.0.iter().any(|l| l.starts_with("start echo")), "the tool ran at least once");
+    }
+
+    #[test]
+    fn call_key_keeps_whitespace_inside_string_values() {
+        let a = ToolCall { id: "a".into(), name: "bash".into(), arguments: r#"{"command":"echo 'a b'"}"#.into() };
+        let b = ToolCall { id: "b".into(), name: "bash".into(), arguments: r#"{"command":"echo 'ab'"}"#.into() };
+        assert_ne!(call_key(&a), call_key(&b));
+        let c = ToolCall { id: "c".into(), name: "bash".into(), arguments: r#"{ "command" : "echo 'a b'" }"#.into() };
+        assert_eq!(call_key(&a), call_key(&c), "formatting differences still share a key");
     }
 
     #[test]
