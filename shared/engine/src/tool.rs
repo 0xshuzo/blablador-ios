@@ -1,7 +1,7 @@
 //! What a tool is: its schema, what kind of thing it does, and how it runs. A host supplies the tools.
 
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 /// What a tool call does, for permission rules and plan mode.
@@ -26,15 +26,17 @@ pub struct ToolOutput {
     /// A picture for the screen only, drawn under the call (one the tool made, such as generate_image's): the
     /// model is not sent it.
     pub shown: Option<String>,
+    /// A new working directory the tool left the session in (bash `cd`): the host moves later calls there.
+    pub cwd: Option<PathBuf>,
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> ToolOutput {
-        ToolOutput { content: content.into(), is_error: false, images: Vec::new(), shown: None }
+        ToolOutput { content: content.into(), is_error: false, images: Vec::new(), shown: None, cwd: None }
     }
 
     pub fn err(content: impl Into<String>) -> ToolOutput {
-        ToolOutput { content: content.into(), is_error: true, images: Vec::new(), shown: None }
+        ToolOutput { content: content.into(), is_error: true, images: Vec::new(), shown: None, cwd: None }
     }
 }
 

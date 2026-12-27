@@ -1636,7 +1636,7 @@ impl Ui for Screen {
                 Some(item) => {
                     // A plan is always shown in full.
                     item.open = name == "update_plan";
-                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None });
+                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None, cwd: None });
                     // Only a terminal that can draw it decodes it, and only a copy the size of the screen is kept.
                     item.picture = if s.graphics.is_some() {
                         output
@@ -1658,7 +1658,7 @@ impl Ui for Screen {
                 None => {
                     let mut item = Item::new(Kind::Tool, name);
                     s.verb = next_verb(&mut s.last_verb);
-                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None });
+                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None, cwd: None });
                     s.push(item);
                 }
             }

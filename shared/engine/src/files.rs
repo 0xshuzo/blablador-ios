@@ -121,6 +121,7 @@ impl Tool for Read {
                 is_error: false,
                 images: vec![url],
                 shown: None,
+                cwd: None,
             };
         }
         // UTF-16 (PowerShell's `>`, Notepad's "Unicode") has NUL bytes too, but is text.

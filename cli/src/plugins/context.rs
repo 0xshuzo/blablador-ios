@@ -342,13 +342,13 @@ mod tests {
         let id = format!("test-{}", util::random_hex(8));
         let session = Session { id: &id, cwd: &dir, interactive: false, measured: None, measured_at: 0 };
         let plugin = Context { trusted: false };
-        let mut out = ToolOutput { content: "fn x() {}".into(), is_error: false, images: vec![], shown: None };
+        let mut out = ToolOutput { content: "fn x() {}".into(), is_error: false, images: vec![], shown: None, cwd: None };
         plugin.post_tool(&session, &Read, &serde_json::json!({"path": "lib/deep/x.rs"}), &mut out);
         assert!(out.content.contains("lib rules"), "{}", out.content);
         assert!(out.content.contains("<project-notes>") && out.content.contains("has not trusted"));
         assert!(!out.content.contains("</project-notes> "), "the file cannot close the frame early");
         assert!(!out.content.contains("root rules"), "already in the system prompt");
-        let mut again = ToolOutput { content: "fn y() {}".into(), is_error: false, images: vec![], shown: None };
+        let mut again = ToolOutput { content: "fn y() {}".into(), is_error: false, images: vec![], shown: None, cwd: None };
         plugin.post_tool(&session, &Read, &serde_json::json!({"path": "lib/deep/y.rs"}), &mut again);
         assert_eq!(again.content, "fn y() {}", "only once per session");
         let _ = std::fs::remove_dir_all(dir);

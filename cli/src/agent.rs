@@ -529,6 +529,10 @@ impl Harness for Seat<'_> {
         &self.session.cwd
     }
 
+    fn set_cwd(&mut self, cwd: std::path::PathBuf) {
+        self.session.cwd = cwd;
+    }
+
     fn before_request(&mut self) {
         // Anything said to this agent since the last step. An agent that never looks at its mailbox is
         // one you cannot talk to: a message sent to a running worker sat there until it exited, while the

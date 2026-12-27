@@ -85,6 +85,8 @@ pub trait Harness {
         None
     }
     fn cwd(&self) -> &Path;
+    /// Moves the working directory for later calls (a bash `cd` that succeeded).
+    fn set_cwd(&mut self, _cwd: std::path::PathBuf) {}
     /// Before each model request: mail to take in, compaction.
     fn before_request(&mut self) {}
     /// After each model request that answered.
@@ -570,12 +572,12 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
         }
     }
 
-    let cwd = host.cwd().to_path_buf();
     let mut i = 0;
     while i < jobs.len() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let cwd = host.cwd().to_path_buf();
         // A run of read-only calls goes in parallel.
         let mut end = i + 1;
         if jobs[i].tool.kind(&jobs[i].args) == Kind::Read {
@@ -603,6 +605,9 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
             timing(&format!("tool {} ms={} ok={}", job.tool.name(), tool_ms, !output.is_error));
             host.post_tool(job.tool.as_ref(), &job.args, &mut output);
             events.tool_end(job.tool.name(), &output);
+            if let Some(cwd) = output.cwd.clone() {
+                host.set_cwd(cwd);
+            }
             outputs[job.index] = Some(output);
         }
         i = end;

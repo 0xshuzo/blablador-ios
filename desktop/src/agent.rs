@@ -534,6 +534,10 @@ impl Harness for Seat {
         &self.cwd
     }
 
+    fn set_cwd(&mut self, cwd: PathBuf) {
+        self.cwd = cwd;
+    }
+
     fn before_request(&mut self) {
         // Questions asked aside meanwhile: not for this answer, and not a reason to abandon it.
         for question in self.aside_questions.lock().unwrap().remove(&self.chat).unwrap_or_default() {
@@ -847,7 +851,7 @@ pub fn app_tools(
             kind: Kind::Exec,
             subject: None,
             run: Box::new(move |a| match h.block_on(library.call(&t, a)) {
-                Ok((text, failed)) => ToolOutput { content: text, is_error: failed, images: Vec::new(), shown: None },
+                Ok((text, failed)) => ToolOutput { content: text, is_error: failed, images: Vec::new(), shown: None, cwd: None },
                 Err(error) => ToolOutput::err(format!("{error:#}")),
             }),
         }));

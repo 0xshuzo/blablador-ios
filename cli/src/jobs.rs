@@ -143,7 +143,7 @@ impl Job {
             Body::Child(child) => {
                 if self.code.is_none() {
                     if let Ok(Some(s)) = child.try_wait() {
-                        self.code = Some(s.code());
+                        self.code = Some(util::exit_code_of(&s));
                     }
                 }
                 match self.code {
@@ -496,9 +496,19 @@ impl Jobs {
         self.start_shell_as(command, name, cwd, Sort::Shell)
     }
 
+    /// Starts a shell command whose displayed text differs from what runs: bash wraps a foreground command to
+    /// read back its working directory, while the user and the model should still see the command they gave.
+    pub fn start_shell_with(&self, command: &str, shown: &str, name: Option<&str>, cwd: &Path) -> Result<usize, String> {
+        self.start_shell_inner(command, shown, name, cwd, Sort::Shell)
+    }
+
     /// As `start_shell`, for bla's own work run as a command (`bla audit`): it is never asked about at exit, and it is
     /// stopped gently, so it can save where it got to.
     pub fn start_shell_as(&self, command: &str, name: Option<&str>, cwd: &Path, sort: Sort) -> Result<usize, String> {
+        self.start_shell_inner(command, command, name, cwd, sort)
+    }
+
+    fn start_shell_inner(&self, command: &str, shown: &str, name: Option<&str>, cwd: &Path, sort: Sort) -> Result<usize, String> {
         // Its output goes straight to a file, not down a pipe to bla.
         //
         // This is what makes "leave it running" true. With pipes, the moment bla exits the read ends close,
@@ -512,7 +522,7 @@ impl Jobs {
         let log = log_dir().join(format!("{root}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{sec:02}-{}.log", crate::util::random_hex(4)));
         std::fs::create_dir_all(log_dir()).map_err(|e| format!("could not make a place for the job's output: {e}"))?;
         let mut writing = std::fs::OpenOptions::new().create(true).append(true).open(&log).map_err(|e| format!("could not open the job's output: {e}"))?;
-        let _ = writeln!(writing, "$ {command}");
+        let _ = writeln!(writing, "$ {shown}");
         let errors = writing.try_clone().map_err(|e| format!("could not open the job's output: {e}"))?;
 
         let (shell, flag) = util::shell();
@@ -530,7 +540,7 @@ impl Jobs {
             cmd.process_group(0);
         }
         let child = cmd.spawn().map_err(|e| format!("could not start the shell: {e}"))?;
-        let id = self.add(name, command, sort, Body::Child(child), Arc::new(Mutex::new(Buffer::default())), None);
+        let id = self.add(name, shown, sort, Body::Child(child), Arc::new(Mutex::new(Buffer::default())), None);
         if let Some(job) = self.list.lock().unwrap().iter_mut().find(|j| j.id == id) {
             job.log = Some(log);
         }
