@@ -14,4 +14,27 @@ final class CLIAccessTests: XCTestCase {
         XCTAssertEqual(CLIAccess.decide(command: "--chats", callerIsOurs: true, allowed: true), .allow)
         XCTAssertEqual(CLIAccess.decide(command: "--memory", callerIsOurs: true, allowed: true), .allow)
     }
+
+    func testOnlyTheKeychainValueOneAllowsAccessAndLegacyFilesAreIgnored() {
+        XCTAssertTrue(CLIAccess.allowed(value: "1"))
+        XCTAssertFalse(CLIAccess.allowed(value: nil))
+        XCTAssertFalse(CLIAccess.allowed(value: "0"))
+        XCTAssertFalse(CLIAccess.allowed(value: "true"))
+    }
+
+    func testConsentPersistenceIsVerifiedAndRevocationCannotFailSilently() {
+        var store: [String: String] = [:]
+        let write: (String, String) -> Void = { value, account in
+            if value.isEmpty { store.removeValue(forKey: account) } else { store[account] = value }
+        }
+        let read: (String) -> String? = { store[$0] }
+        XCTAssertTrue(CLIAccess.setAllowed(true, write: write, read: read))
+        XCTAssertTrue(CLIAccess.allowed(value: store[CLIAccess.account]))
+        XCTAssertTrue(CLIAccess.setAllowed(false, write: write, read: read))
+        XCTAssertFalse(CLIAccess.allowed(value: store[CLIAccess.account]))
+        // A write that does not persist is reported as failure, not success.
+        XCTAssertFalse(CLIAccess.setAllowed(true, write: { _, _ in }, read: { _ in nil }))
+        // A revocation that the Keychain still reports as allowed fails loudly.
+        XCTAssertFalse(CLIAccess.setAllowed(false, write: { _, _ in }, read: { _ in "1" }))
+    }
 }

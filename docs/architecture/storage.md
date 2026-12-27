@@ -70,9 +70,10 @@ encrypted conversation library. This ID serves a different purpose from `blaSess
 `--chats` and `--memory` hand out decrypted data and the app opens its Keychain key for them without asking, so
 the [launcher](../../Blablador/Blablador/BlabladorApp.swift) requires both: the program that started it is signed
 by the app's own developer team, and the user has turned on "Allow the command-line bla to use chats and memory"
-in Settings (exit 77 otherwise). The consent flag is stored encrypted with the app's key
-([CLIAccess](../../Blablador/Blablador/ChatStore.swift)); it is off by default, because any process running as
-the user could otherwise run the bundled `bla` and ask through it. Turning it off revokes access again. `put`
+in Settings (exit 77 otherwise). The consent flag is a Keychain entry ([CLIAccess](../../Blablador/Blablador/ChatStore.swift)),
+not a file, so another process running as the user cannot forge or replay it; it is off by default, because any
+process running as the user could otherwise run the bundled `bla` and ask through it. Turning it off revokes
+access again and the UI reports if the Keychain did not confirm the change. `put`
 ignores the caller's working folder: only the user gives a chat a folder its agent may change.
 
 A chat can be renamed in the app (history context menu or swipe, or the pencil in the toolbar) and in bla

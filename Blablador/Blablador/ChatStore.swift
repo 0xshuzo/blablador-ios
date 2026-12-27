@@ -249,17 +249,35 @@ enum CLIAccess {
         return .allow
     }
 
-    private static var fileURL: URL { AppFolder.url.appendingPathComponent("cli-access.json") }
+    /// Keychain account holding the consent flag ("1" = allowed). A Keychain entry, not a file: a plain or
+    /// encrypted file in the app folder could be restored or replayed by another process running as the user.
+    static let account = "cliAccess"
+
+    /// Only the exact Keychain value "1" allows access; anything else (missing, "0", a legacy file) is off.
+    nonisolated static func allowed(value: String?) -> Bool {
+        value == "1"
+    }
 
     static var chatsAndMemoryAllowed: Bool {
-        get {
-            guard let data = EncryptedStorage.read(fileURL), let values = try? JSONDecoder().decode([Bool].self, from: data) else { return false }
-            return values.first ?? false
+        allowed(value: KeychainHelper.read(account))
+    }
+
+    /// Writes the consent and verifies it by reading back; returns false when it could not be persisted (or a
+    /// revocation could not be confirmed), so the UI never shows a state the Keychain does not hold.
+    @discardableResult
+    nonisolated static func setAllowed(
+        _ allowed: Bool,
+        write: (String, String) -> Void = { KeychainHelper.save($0, for: $1) },
+        read: (String) -> String? = { KeychainHelper.read($0) }
+    ) -> Bool {
+        write(allowed ? "1" : "", account)
+        let stored = read(account)
+        if CLIAccess.allowed(value: stored) == allowed {
+            // The old plaintext/encrypted flag file is no longer consulted; remove it when it exists.
+            try? FileManager.default.removeItem(at: AppFolder.url.appendingPathComponent("cli-access.json"))
+            return true
         }
-        set {
-            try? FileManager.default.createDirectory(at: AppFolder.url, withIntermediateDirectories: true)
-            if let data = try? JSONEncoder().encode([newValue]) { EncryptedStorage.write(data, to: fileURL) }
-        }
+        return false
     }
 }
 

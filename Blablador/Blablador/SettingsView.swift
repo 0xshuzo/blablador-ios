@@ -18,6 +18,7 @@ struct SettingsView: View {
     @State private var blaMessage: String?
     @State private var cliAccess = CLIAccess.chatsAndMemoryAllowed
     @State private var confirmCLIAccess = false
+    @State private var cliAccessError: String?
 #endif
     @AppStorage("ocrEngine") private var ocrEngine: OCREngine = .onDevice
     /// GoalTools.maxRounds, as @AppStorage so the picker follows the saved value.
@@ -266,8 +267,14 @@ struct SettingsView: View {
                     Toggle("Allow the command-line bla to use chats and memory", isOn: Binding(
                         get: { cliAccess },
                         set: { on in
-                            if on { confirmCLIAccess = true }
-                            else { cliAccess = false; CLIAccess.chatsAndMemoryAllowed = false }
+                            if on {
+                                confirmCLIAccess = true
+                            } else if CLIAccess.setAllowed(false) {
+                                cliAccess = false
+                            } else {
+                                cliAccess = true
+                                cliAccessError = "The Keychain did not confirm that command-line access was revoked. It may still be allowed."
+                            }
                         }
                     ))
                     Button(blaInstalled == nil ? "Install the bla command" : "Reinstall the bla command") {
@@ -328,10 +335,22 @@ struct SettingsView: View {
             }
 #if os(macOS)
             .confirmationDialog("Allow the command-line bla to use chats and memory?", isPresented: $confirmCLIAccess, titleVisibility: .visible) {
-                Button("Allow") { cliAccess = true; CLIAccess.chatsAndMemoryAllowed = true }
+                Button("Allow") {
+                    if CLIAccess.setAllowed(true) {
+                        cliAccess = true
+                    } else {
+                        cliAccess = false
+                        cliAccessError = "The Keychain did not store the permission. Command-line access stays off."
+                    }
+                }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("While this is on, any program that can run the bundled bla can read and change your chats and memory. Only turn it on if you use bla from the Terminal.")
+            }
+            .alert("Could not change command-line access", isPresented: Binding(get: { cliAccessError != nil }, set: { if !$0 { cliAccessError = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(cliAccessError ?? "")
             }
 #endif
         }
