@@ -85,8 +85,11 @@ fn live_detached_logs() -> std::collections::HashSet<PathBuf> {
     let Ok(text) = std::fs::read_to_string(util::bla_home().join("left-running.jsonl")) else { return keep };
     for line in text.lines() {
         let Ok(one) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         if let (Some(pid), Some(log)) = (one["pid"].as_u64(), one["log"].as_str()) {
-            if group_alive(pid as u32) {
+            // Only recent records: an old pid can have been reused by an unrelated process.
+            let recent = one["at"].as_u64().is_some_and(|at| now.saturating_sub(at) < 7 * 24 * 3600);
+            if recent && group_alive(pid as u32) {
                 keep.insert(PathBuf::from(log));
             }
         }
@@ -218,20 +221,27 @@ struct Job {
 impl Job {
     /// Stops a shell job whose log has outgrown its cap (any running shell, not only a lingering one).
     fn enforce_cap(&mut self) {
-        if self.sort != Sort::Shell || self.code.is_some() {
+        if self.sort != Sort::Shell {
+            return;
+        }
+        let alive = self.code.is_none() || self.group.is_some_and(group_alive);
+        if !alive {
             return;
         }
         let Some(log) = &self.log else { return };
         let Ok(meta) = std::fs::metadata(log) else { return };
         let limit = if self.max_log_bytes == 0 { MAX_LOG_BYTES } else { self.max_log_bytes };
-        if meta.len() <= limit {
+        let over = if limit == MAX_LOG_BYTES { log_over_cap(meta.len()) } else { meta.len() > limit };
+        if !over {
             return;
         }
         if let Body::Child(child) = &mut self.body {
             let pid = child.id();
             util::kill_group(pid);
-            let _ = child.kill();
-            let _ = child.wait();
+            if self.code.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         self.code = Some(None);
         self.group = None;
@@ -778,6 +788,14 @@ impl Jobs {
                     Some(Some(0))
                 }
             }
+        }
+    }
+
+    /// Checks one job's log cap from outside the screen loop (the shell watchdog calls this).
+    pub fn enforce_cap(&self, id: usize) {
+        let mut list = self.list.lock().unwrap();
+        if let Some(job) = list.iter_mut().find(|j| j.id == id) {
+            job.enforce_cap();
         }
     }
 

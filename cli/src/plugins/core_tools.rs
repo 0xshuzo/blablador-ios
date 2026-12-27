@@ -71,6 +71,15 @@ impl Tool for Bash {
             Ok(id) => id,
             Err(e) => return ToolOutput::err(e),
         };
+        // Watch this job's log cap independently of screen polling: a foreground command may block without any
+        // draw, and a detached job may run without the TUI.
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if !crate::jobs::table().job_running(id) {
+                return;
+            }
+            crate::jobs::table().enforce_cap(id);
+        });
         // Asked to be left running: hand back the job and carry on, without waiting at all.
         if background {
             if let Some(me) = crate::registry::self_id() {
