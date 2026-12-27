@@ -136,7 +136,9 @@ pub fn delete(id: &str) -> Result<(), String> {
         Err(e) => return Err(format!("Could not delete: {e}")),
     }
     if crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available() {
-        let _ = crate::sqlite_sessions::delete(&crate::sqlite_sessions::db_path(), id);
+        if let Err(e) = crate::sqlite_sessions::delete(&crate::sqlite_sessions::db_path(), id) {
+            return Err(format!("Could not delete the session from the SQLite index: {e}"));
+        }
     }
     match std::fs::remove_file(name_path(id)) {
         Ok(()) => Ok(()),
@@ -385,8 +387,9 @@ impl Session {
     /// Mirrors the current conversation into the optional SQLite backend (BLA_SESSION_BACKEND=sqlite).
     fn sync_sqlite(&mut self) {
         if crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available() {
-            let _ = crate::sqlite_sessions::save(self, &crate::sqlite_sessions::db_path());
-            self.sqlite_synced = self.messages.len();
+            if crate::sqlite_sessions::save(self, &crate::sqlite_sessions::db_path()).is_ok() {
+                self.sqlite_synced = self.messages.len();
+            }
         }
     }
 
@@ -409,8 +412,9 @@ impl Session {
                 return;
             }
         }
-        let _ = crate::sqlite_sessions::save(self, &crate::sqlite_sessions::db_path());
-        self.sqlite_synced = self.messages.len();
+        if crate::sqlite_sessions::save(self, &crate::sqlite_sessions::db_path()).is_ok() {
+            self.sqlite_synced = self.messages.len();
+        }
     }
 
     /// Adds a node under `parent` and goes on from it. Following the current point is the usual case and
@@ -482,6 +486,7 @@ impl Session {
         self.append(json!({"type": "leaf", "node": self.key_of(node)}));
         self.leaf = node;
         self.rebuild();
+        self.sqlite_synced = 0;
         self.repair();
     }
 

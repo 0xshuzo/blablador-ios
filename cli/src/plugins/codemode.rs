@@ -78,22 +78,49 @@ impl Tool for RunCode {
         if let Err(e) = std::fs::create_dir_all(&raw) {
             return ToolOutput::err(format!("Could not create a sandbox folder: {e}"));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&raw, std::fs::Permissions::from_mode(0o700));
+        }
         let dir = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
         let script = dir.join("main.mjs");
-        if let Err(e) = std::fs::write(&script, format!("{PRELUDE}{code}\n")) {
-            let _ = std::fs::remove_dir_all(&raw);
-            return ToolOutput::err(format!("Could not write the snippet: {e}"));
+        {
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            match options.open(&script).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{PRELUDE}{code}\n").as_bytes())) {
+                Ok(()) => {}
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&raw);
+                    return ToolOutput::err(format!("Could not write the snippet: {e}"));
+                }
+            }
         }
         let mut cmd = std::process::Command::new("node");
+        // Minimal environment: no API keys, tokens or identity variables from bla's own environment.
+        cmd.env_clear();
+        if let Ok(path) = std::env::var("PATH") {
+            cmd.env("PATH", path);
+        }
+        cmd.env("HOME", &dir).env("TMPDIR", &dir);
         cmd.args(node_args(&dir, &script)).current_dir(&dir);
         let seconds = timeout_seconds(args);
         let outcome = run_capped(cmd, Duration::from_secs(seconds), ctx.cancel, MAX_OUTPUT);
         let _ = std::fs::remove_dir_all(&raw);
-        let (code, timed_out, text) = match outcome {
+        let (code, timed_out, text, overflow) = match outcome {
             Ok(done) => done,
             Err(e) => return ToolOutput::err(format!("Could not run node: {e}. Is Node.js installed and on PATH?")),
         };
-        let text = if text.trim_end().chars().count() > MAX_OUTPUT { format!("{}\n[output cut at {MAX_OUTPUT} characters]", text.trim_end().chars().take(MAX_OUTPUT).collect::<String>()) } else { text.trim_end().to_string() };
+        let trimmed = text.trim_end();
+        let text = if overflow || trimmed.chars().count() > MAX_OUTPUT {
+            format!("{}\n[output cut at {MAX_OUTPUT} characters]", trimmed.chars().take(MAX_OUTPUT).collect::<String>())
+        } else {
+            trimmed.to_string()
+        };
         if timed_out {
             return ToolOutput::err(format!("{text}\n[stopped after {seconds} s]").trim_start().to_string());
         }
@@ -107,11 +134,14 @@ impl Tool for RunCode {
 
 /// Runs a child with piped output while keeping at most `cap` bytes in memory (the rest is drained and dropped),
 /// stopping it on timeout or cancellation. Returns (exit code, timed out, combined output).
-fn run_capped(mut cmd: std::process::Command, timeout: Duration, cancel: &AtomicBool, cap: usize) -> Result<(Option<i32>, bool, String), String> {
+fn run_capped(mut cmd: std::process::Command, timeout: Duration, cancel: &AtomicBool, cap: usize) -> Result<(Option<i32>, bool, String, bool), String> {
     use std::io::Read;
+    use std::sync::atomic::Ordering;
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).stdin(std::process::Stdio::null());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let read_capped = |stream: Option<Box<dyn Read + Send>>| -> std::thread::JoinHandle<Vec<u8>> {
+    let byte_cap = cap.saturating_mul(4);
+    let overflow = std::sync::Arc::new(AtomicBool::new(false));
+    let read_capped = |stream: Option<Box<dyn Read + Send>>, overflow: std::sync::Arc<AtomicBool>| -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut kept = Vec::new();
             if let Some(mut stream) = stream {
@@ -120,9 +150,14 @@ fn run_capped(mut cmd: std::process::Command, timeout: Duration, cancel: &Atomic
                     if n == 0 {
                         break;
                     }
-                    if kept.len() < cap {
-                        let take = (cap - kept.len()).min(n);
+                    if kept.len() < byte_cap {
+                        let take = (byte_cap - kept.len()).min(n);
                         kept.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            overflow.store(true, Ordering::Relaxed);
+                        }
+                    } else {
+                        overflow.store(true, Ordering::Relaxed);
                     }
                     // Drain the rest so the child never blocks on a full pipe.
                 }
@@ -130,8 +165,9 @@ fn run_capped(mut cmd: std::process::Command, timeout: Duration, cancel: &Atomic
             kept
         })
     };
-    let out = read_capped(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let err = read_capped(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    // Store up to 4 bytes per allowed character, so multibyte output is cut by characters later, not mid-sequence.
+    let out = read_capped(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), overflow.clone());
+    let err = read_capped(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>), overflow.clone());
     let started = std::time::Instant::now();
     let mut timed_out = false;
     let code = loop {
@@ -158,7 +194,7 @@ fn run_capped(mut cmd: std::process::Command, timeout: Duration, cancel: &Atomic
         }
         text.push_str(&err_text);
     }
-    Ok((code, timed_out, text))
+    Ok((code, timed_out, text, overflow.load(Ordering::Relaxed)))
 }
 
 use std::sync::atomic::AtomicBool;

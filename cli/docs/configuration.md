@@ -270,3 +270,5 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
   output is capped while reading (20k characters). Node.js must be on `PATH`.
 - `BLA_SESSION_BACKEND=sqlite` mirrors each session into `BLA_HOME/sessions.sqlite3` (using the `sqlite3` program)
   and lets `bla` open a session from it when the JSONL log is missing. The JSONL log remains the source of truth.
+  **The SQLite index stores full message JSON unencrypted** (owner-only file mode 0600), unlike the vault-sealed
+  JSONL log; do not copy or back it up to shared storage.

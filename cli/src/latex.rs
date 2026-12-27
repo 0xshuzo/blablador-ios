@@ -79,7 +79,7 @@ fn command(chars: &[char], i: usize, depth: usize) -> (String, usize) {
     if !next.is_ascii_alphabetic() {
         let piece = match next {
             ',' | ';' | ':' | ' ' | '!' => " ".to_string(),
-            '&' => " ".into(),
+            '&' => "&".into(),
             _ => next.to_string(),
         };
         return (piece, i + 2);
@@ -215,7 +215,7 @@ fn argument(chars: &[char], i: usize, depth: usize) -> (String, usize) {
     }
     // A single command or character.
     if chars[k] == '\\' {
-        let (piece, next) = command(chars, k, depth);
+        let (piece, next) = command(chars, k, depth + 1);
         return (piece, next);
     }
     (chars[k].to_string(), k + 1)

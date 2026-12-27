@@ -3,6 +3,10 @@
 //! It mirrors sessions into `BLA_HOME/sessions.sqlite3` using the `sqlite3` command-line program (no extra crate),
 //! and can load a session back from it when the JSONL log is missing. The JSONL log stays the source of truth;
 //! this is a portable index/backup for tools that prefer SQL.
+//!
+//! EXPOSURE: the SQLite index stores full message JSON UNENCRYPTED (the file is owner-only, mode 0600), while the
+//! JSONL log is vault-sealed. Do not copy or back up `sessions.sqlite3` to shared storage; disable the backend
+//! (unset BLA_SESSION_BACKEND) if plaintext transcripts must not exist on disk.
 
 use crate::llm::Message;
 use crate::util;
@@ -50,6 +54,11 @@ fn sql(db: &Path, statement: &str) -> Result<String, String> {
     let done = util::run(cmd, statement.as_bytes(), Duration::from_secs(10), &cancel).map_err(|e| e.to_string())?;
     if done.code != Some(0) {
         return Err(String::from_utf8_lossy(&done.stderr).trim().to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(db, std::fs::Permissions::from_mode(0o600));
     }
     Ok(String::from_utf8_lossy(&done.stdout).to_string())
 }
@@ -131,6 +140,7 @@ pub fn append_message(db: &Path, record: &Record, seq: usize, message: &Message)
         quote(&record.model),
         quote(&record.title)
     ));
+    statement.push_str(&format!("DELETE FROM messages WHERE session_id = {} AND seq >= {seq};\n", quote(&record.id)));
     statement.push_str(&format!(
         "INSERT OR REPLACE INTO messages (session_id, seq, role, data) VALUES ({}, {seq}, {}, {});\n",
         quote(&record.id),

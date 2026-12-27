@@ -66,7 +66,7 @@ pub(super) fn markdown(text: &str, width: usize, first: &str, first_style: Style
         table: None,
         gap: false,
     };
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     for event in Parser::new_ext(text, opts) {
         md.event(event);
     }
