@@ -50,6 +50,8 @@ pub struct Session {
     next_key: u64,
     /// The node added last, which a line without `parent` follows.
     last: Option<usize>,
+    /// How many messages the SQLite index already has for this session (0 means sync it in full on the next push).
+    sqlite_synced: usize,
 }
 
 pub struct Node {
@@ -130,7 +132,17 @@ pub fn delete(id: &str) -> Result<(), String> {
     if !valid_id(id) || !Session::exists(id) {
         return Err("Only saved bla sessions can be deleted.".into());
     }
-    std::fs::remove_file(dir().join(format!("{id}.jsonl"))).map_err(|e| format!("Could not delete: {e}"))?;
+    let path = dir().join(format!("{id}.jsonl"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Could not delete: {e}")),
+    }
+    if crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available() {
+        if let Err(e) = crate::sqlite_sessions::delete(&crate::sqlite_sessions::db_path(), id) {
+            return Err(format!("Could not delete the session from the SQLite index: {e}"));
+        }
+    }
     match std::fs::remove_file(name_path(id)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -192,6 +204,7 @@ impl Session {
             keys: Default::default(),
             next_key: 0,
             last: None,
+            sqlite_synced: 0,
         }
     }
 
@@ -200,6 +213,22 @@ impl Session {
             return Err(format!("no session {id}"));
         }
         let path = dir().join(format!("{id}.jsonl"));
+        if !path.is_file() && crate::sqlite_sessions::enabled() {
+            let db = crate::sqlite_sessions::db_path();
+            if let Some(record) = crate::sqlite_sessions::load_record(&db, id) {
+                let messages = record.messages;
+                let mut session = Session::named(id, Path::new(&record.cwd), &record.model);
+                session.path = path.clone();
+                session.add(0, None, NodeKind::Replace(messages.clone()));
+                // Materialise the JSONL log from the SQLite record so the next push does not start a log with
+                // only the new message, and repair a session that stopped in the middle of a tool call.
+                session.ensure_file();
+                session.append(json!({"type": "replace", "id": 0, "parent": null, "at": util::timestamp(), "messages": messages}));
+                session.sqlite_synced = session.messages.len();
+                session.repair();
+                return Ok(session);
+            }
+        }
         let mut lines = vault::lines(&path).map_err(|_| format!("no session {id}"))?;
         let mut session = Session::named(id, Path::new("."), "");
         session.path = path;
@@ -349,8 +378,48 @@ impl Session {
 
     pub fn push(&mut self, message: Message) {
         let key = self.next_key;
+        let for_sqlite = message.clone();
         self.append(json!({"type": "message", "id": key, "parent": self.key_of(self.leaf), "at": util::timestamp(), "message": message}));
         self.add(key, self.leaf, NodeKind::Message(message));
+        let seq = self.messages.len() - 1;
+        self.sync_sqlite_push(&for_sqlite, seq);
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Mirrors the current conversation into the optional SQLite backend (BLA_SESSION_BACKEND=sqlite).
+    fn sync_sqlite(&mut self) {
+        if crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available() {
+            if crate::sqlite_sessions::save(self, &crate::sqlite_sessions::db_path()).is_ok() {
+                self.sqlite_synced = self.messages.len();
+            }
+        }
+    }
+
+    /// Adds one message to the SQLite index, falling back to a full sync when the index is behind (first push of
+    /// an existing JSONL session).
+    fn sync_sqlite_push(&mut self, message: &Message, seq: usize) {
+        if !(crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available()) {
+            return;
+        }
+        if self.sqlite_synced == seq {
+            let record = crate::sqlite_sessions::Record {
+                id: self.id.clone(),
+                cwd: self.cwd.display().to_string(),
+                model: self.model.clone(),
+                title: self.title(),
+                messages: Vec::new(),
+            };
+            if crate::sqlite_sessions::append_message(&crate::sqlite_sessions::db_path(), &record, seq, message).is_ok() {
+                self.sqlite_synced = seq + 1;
+                return;
+            }
+        }
+        if crate::sqlite_sessions::save(self, &crate::sqlite_sessions::db_path()).is_ok() {
+            self.sqlite_synced = self.messages.len();
+        }
     }
 
     /// Adds a node under `parent` and goes on from it. Following the current point is the usual case and
@@ -422,6 +491,7 @@ impl Session {
         self.append(json!({"type": "leaf", "node": self.key_of(node)}));
         self.leaf = node;
         self.rebuild();
+        self.sqlite_synced = 0;
         self.repair();
     }
 
@@ -482,11 +552,14 @@ impl Session {
         let key = self.next_key;
         self.append(json!({"type": "replace", "id": key, "parent": self.key_of(self.leaf), "at": util::timestamp(), "messages": messages}));
         self.add(key, self.leaf, NodeKind::Replace(messages));
+        self.sync_sqlite();
     }
 
     /// Whether there is a session with this id.
     pub fn exists(id: &str) -> bool {
-        valid_id(id) && dir().join(format!("{id}.jsonl")).is_file()
+        valid_id(id)
+            && (dir().join(format!("{id}.jsonl")).is_file()
+                || (crate::sqlite_sessions::enabled() && crate::sqlite_sessions::exists(&crate::sqlite_sessions::db_path(), id)))
     }
 
     pub fn list() -> Vec<Summary> {
@@ -521,6 +594,23 @@ impl Session {
             }
             let title = custom_name(&id).unwrap_or_else(|| if title.is_empty() { id.clone() } else { title });
             out.push(Summary { id, cwd, title, branch, modified });
+        }
+        // Include sessions that exist only in the optional SQLite index.
+        if crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available() {
+            let known: std::collections::HashSet<String> = out.iter().map(|s| s.id.clone()).collect();
+            for (id, cwd, title, updated) in crate::sqlite_sessions::list_summaries(&crate::sqlite_sessions::db_path()) {
+                if known.contains(&id) || !valid_id(&id) {
+                    continue;
+                }
+                let title = custom_name(&id).unwrap_or_else(|| if title.is_empty() { id.clone() } else { title });
+                out.push(Summary {
+                    id,
+                    cwd,
+                    title,
+                    branch: None,
+                    modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(updated),
+                });
+            }
         }
         out.sort_by(|a, b| b.modified.cmp(&a.modified));
         out

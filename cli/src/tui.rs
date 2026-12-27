@@ -2038,6 +2038,8 @@ fn wrapped(text: &str, width: usize, first: (&str, Style), rest: (&str, Style), 
 
 #[path = "markdown.rs"]
 mod md;
+#[path = "latex.rs"]
+mod latex;
 use md::markdown;
 
 fn blank() -> Row {

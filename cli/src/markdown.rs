@@ -66,7 +66,7 @@ pub(super) fn markdown(text: &str, width: usize, first: &str, first_style: Style
         table: None,
         gap: false,
     };
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     for event in Parser::new_ext(text, opts) {
         md.event(event);
     }
@@ -200,7 +200,8 @@ impl Md {
             }
             Event::InlineMath(t) | Event::DisplayMath(t) => {
                 let s = self.style().add_modifier(Modifier::ITALIC);
-                self.text(&t, s);
+                let rendered = super::latex::render(&t);
+                self.text(&rendered, s);
             }
             Event::Html(t) | Event::InlineHtml(t) => {
                 let t = t.trim_end_matches('\n').to_string();

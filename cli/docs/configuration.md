@@ -271,3 +271,16 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
   standard error) and leave the reply and the calls alone, for checking for false positives.
 - Harness reminders (such as the plan reminder) are sent as mid-history `system` messages; a server that refuses
   that role automatically gets them wrapped in `<system-reminder>` as a user message instead, remembered per model.
+
+
+## Restricted code and SQLite sessions
+
+- The `codemode` tool group adds `run_code` (enable with `/tools on codemode` or `BLA_TOOL_GROUPS=codemode`): a short
+  JavaScript snippet runs in a temporary directory under Node's permission model (filesystem access limited to that
+  directory, child processes refused). Network access is **not** blocked by the permission model; only the common
+  `fetch`/`WebSocket` globals are removed as a best-effort speed bump. It has a 10 s default timeout (max 60 s) and
+  output is capped while reading (20k characters). Node.js must be on `PATH`.
+- `BLA_SESSION_BACKEND=sqlite` mirrors each session into `BLA_HOME/sessions.sqlite3` (using the `sqlite3` program)
+  and lets `bla` open a session from it when the JSONL log is missing. The JSONL log remains the source of truth.
+  **The SQLite index stores full message JSON unencrypted** (owner-only file mode 0600), unlike the vault-sealed
+  JSONL log; do not copy or back it up to shared storage.

@@ -6,6 +6,7 @@ pub mod aside;
 pub mod ask;
 pub mod blablador;
 pub mod checkpoints;
+pub mod codemode;
 pub mod compaction;
 pub mod context;
 pub mod core_tools;
@@ -44,6 +45,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("messages", "Reach the user's other sessions and agents: list_agents, send_message, read_messages"),
     ("timer", "Reminders and repeating ticks that come back as a message: timer_set, and /cron for you"),
     ("plan", "update_plan checklists and /goal: keep working until a goal is reached"),
+    ("codemode", "run_code: restricted JavaScript execution in a temporary directory (codemode tool group)"),
     ("verify", "AuditSpec: opt-in independent post-change review with mechanical validation (verify tool group)"),
     ("tasks", "task_create, task_get, task_update and task_list: structured tasks with dependencies, reminders and /tasks"),
     ("blablador", "Blablador's other models as tools: vision, OCR, image generation, transcription"),
@@ -77,6 +79,7 @@ pub const TOOL_PLUGINS: &[&str] = &[
     "artifacts",
     "ask",
     "plan",
+    "codemode",
     "verify",
     "tasks",
     "lean",
@@ -117,6 +120,9 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         let plan = plan::Plan::new();
         goals = Some(plan.goals());
         plugins.push(Arc::new(plan));
+    }
+    if on("codemode") {
+        plugins.push(Arc::new(codemode::Codemode));
     }
     if on("verify") {
         plugins.push(Arc::new(verify::Verify::new()));
