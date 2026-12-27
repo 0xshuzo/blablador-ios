@@ -73,6 +73,8 @@ import de.fz_juelich.blablador.data.roomReceived
 import de.fz_juelich.blablador.data.roomStep
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import de.fz_juelich.blablador.data.EncryptedStorage
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -114,16 +116,30 @@ fun RoomMapperScreen(vm: ChatViewModel, onClose: () -> Unit) {
         }
     }
 
-    fun add(uri: Uri) = scope.launch {
-        val jpeg = withContext(Dispatchers.IO) { RoomMapper.prepare(context, uri) } ?: run { error = "Couldn't read a photo."; return@launch }
-        val thumb = withContext(Dispatchers.Default) {
-            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap()
+    fun add(uri: Uri, cameraName: String? = null) = scope.launch {
+        try {
+            val jpeg = withContext(Dispatchers.IO) { RoomMapper.prepare(context, uri) } ?: run { error = "Couldn't read a photo."; return@launch }
+            val thumb = withContext(Dispatchers.Default) {
+                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap()
+            }
+            photos.add(RoomPhoto(jpeg, thumb))
+        } catch (e: CancellationException) {
+            throw e
+        } finally {
+            if (cameraName != null) {
+                withContext(NonCancellable + Dispatchers.IO) { EncryptedStorage.clearCameraFile(context, cameraName) }
+            }
         }
-        photos.add(RoomPhoto(jpeg, thumb))
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { it.forEach(::add) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { it.forEach { uri -> add(uri) } }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken -> if (taken) cameraUri?.let(::add) }
+    var cameraFile by remember { mutableStateOf<String?>(null) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
+        val name = cameraFile
+        if (taken) cameraUri?.let { add(it, name) }
+        else if (name != null) scope.launch(Dispatchers.IO) { EncryptedStorage.clearCameraFile(context, name) }
+        cameraFile = null
+    }
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val data = ply ?: return@rememberLauncherForActivityResult
         if (uri != null) scope.launch(Dispatchers.IO) { context.contentResolver.openOutputStream(uri)?.use { it.write(data) } }
@@ -172,7 +188,9 @@ fun RoomMapperScreen(vm: ChatViewModel, onClose: () -> Unit) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) { Text("Add photos") }
                 OutlinedButton(onClick = {
+                    EncryptedStorage.clearCameraCache(context)
                     val file = File(context.cacheDir, "camera").apply { mkdirs() }.let { File(it, "room.jpg") }
+                    cameraFile = file.name
                     cameraUri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
                     camera.launch(cameraUri!!)
                 }) { Text("Camera") }

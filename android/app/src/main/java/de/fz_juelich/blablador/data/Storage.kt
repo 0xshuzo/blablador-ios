@@ -179,6 +179,11 @@ object EncryptedStorage {
         File(context.cacheDir, "camera").deleteRecursively()
     }
 
+    /** Deletes one camera temp file (only the capture that was read or cancelled, never a newer one). */
+    fun clearCameraFile(context: Context, name: String) {
+        File(File(context.cacheDir, "camera"), name).delete()
+    }
+
     /** Deletes camera temp files older than [maxAgeMs]: leftovers of a cancelled camera, never a pending result. */
     fun sweepOldCameraFiles(directory: File, maxAgeMs: Long = CAMERA_CACHE_MAX_AGE_MS, now: Long = System.currentTimeMillis()): Int {
         var removed = 0

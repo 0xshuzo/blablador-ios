@@ -171,7 +171,9 @@ import de.fz_juelich.blablador.data.DocumentAttachment
 import de.fz_juelich.blablador.data.EncryptedStorage
 import de.fz_juelich.blablador.data.ImageStore
 import de.fz_juelich.blablador.data.Updates
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -918,41 +920,52 @@ private fun Composer(
     var error by remember { mutableStateOf<String?>(null) }
     val canSend = reading == 0 && (draft.isNotBlank() || attachments.isNotEmpty() || documents.isNotEmpty())
 
-    fun addPhoto(uri: Uri) = scope.launch {
+    fun addPhoto(uri: Uri, cameraName: String? = null) = scope.launch {
         val data = try {
             withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = "Couldn't read the photo: ${e.message}"
             null
         } finally {
-            // A camera result lives in cache/camera until read; the picker path has nothing there.
-            withContext(Dispatchers.IO) { EncryptedStorage.clearCameraCache(context) }
+            // Delete only this capture's camera file, and even when the coroutine is cancelled.
+            if (cameraName != null) {
+                withContext(NonCancellable + Dispatchers.IO) { EncryptedStorage.clearCameraFile(context, cameraName) }
+            }
         } ?: return@launch
         attachments.add(withContext(Dispatchers.Default) { ImageStore.jpeg(data, 2048, 90) } ?: data)
     }
 
     val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(4)) { uris -> uris.forEach { addPhoto(it) } }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
+    var cameraFile by remember { mutableStateOf<String?>(null) }
     var scanning by remember { mutableStateOf(false) }
     var scanChoice by remember { mutableStateOf(false) }
 
     /** Reads the text in a picture with the same OCR as photo text and attaches it. */
-    fun scanImage(uri: Uri, name: String) {
+    fun scanImage(uri: Uri, name: String, cameraName: String? = null) {
         reading++
         scope.launch {
             try {
                 val data = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } } ?: return@launch
                 documents.add(vm.readPhotoText(data, name))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) { error = "$name: ${e.message}" } finally {
                 reading--
-                withContext(Dispatchers.IO) { EncryptedStorage.clearCameraCache(context) }
+                if (cameraName != null) {
+                    withContext(NonCancellable + Dispatchers.IO) { EncryptedStorage.clearCameraFile(context, cameraName) }
+                }
             }
         }
     }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
         // A picture taken for scanning is read into text instead of attached.
-        if (taken) cameraUri?.let { if (scanning) scanImage(it, "Scanned text") else addPhoto(it) }
-        else scope.launch(Dispatchers.IO) { EncryptedStorage.clearCameraCache(context) }
+        val name = cameraFile
+        if (taken) cameraUri?.let { if (scanning) scanImage(it, "Scanned text", name) else addPhoto(it, name) }
+        else if (name != null) scope.launch(Dispatchers.IO) { EncryptedStorage.clearCameraFile(context, name) }
+        cameraFile = null
         scanning = false
     }
     val pdfs = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -1111,7 +1124,9 @@ private fun Composer(
             menu = false
             when (action) {
                 PanelAction.Camera -> {
+                    EncryptedStorage.clearCameraCache(context)
                     val file = File(context.cacheDir, "camera").apply { mkdirs() }.let { File(it, "photo.jpg") }
+                    cameraFile = file.name
                     cameraUri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
                     camera.launch(cameraUri!!)
                 }
@@ -1164,7 +1179,9 @@ private fun Composer(
                 Spacer(Modifier.height(8.dp))
                 if (context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)) TextButton(onClick = {
                     scanChoice = false; scanning = true
+                    EncryptedStorage.clearCameraCache(context)
                     val file = File(context.cacheDir, "camera").apply { mkdirs() }.let { File(it, "scan.jpg") }
+                    cameraFile = file.name
                     cameraUri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
                     camera.launch(cameraUri!!)
                 }) { Icon(Icons.Outlined.CameraAlt, null); Spacer(Modifier.width(8.dp)); Text("Camera") }

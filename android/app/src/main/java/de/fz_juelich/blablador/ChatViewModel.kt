@@ -256,7 +256,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         tasks.scheduleAlarm()
         refresh()
         EncryptedStorage.removeDecryptedCopies(application)
-        EncryptedStorage.sweepOldCameraCopies(application)
         viewModelScope.launch(Dispatchers.IO) {
             EncryptedStorage.encryptOldFiles(application)
             sweepOrphans()
