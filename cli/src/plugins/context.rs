@@ -224,9 +224,9 @@ impl Plugin for Context {
             return;
         }
         let Some(given) = args["path"].as_str().or(args["file_path"].as_str()) else { return };
-        let path = util::resolve(session.cwd, given);
+        let path = util::resolve(session.shell_cwd, given);
         let path = path.canonicalize().unwrap_or(path);
-        let files = nested_instruction_files(session.cwd, &path);
+        let files = nested_instruction_files(session.shell_cwd, &path);
         if files.is_empty() {
             return;
         }
@@ -245,7 +245,7 @@ impl Plugin for Context {
     }
     fn user_prompt(&self, session: &Session, text: &mut String) -> Result<(), String> {
         if text.contains('@') {
-            *text = expand_mentions(session.cwd, text);
+            *text = expand_mentions(session.shell_cwd, text);
         }
         Ok(())
     }

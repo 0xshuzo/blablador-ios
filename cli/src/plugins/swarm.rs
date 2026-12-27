@@ -483,7 +483,7 @@ impl Tool for AgentTool {
         // An agent is a background job like any other. It is put in the table whichever way it was asked for,
         // so /jobs shows it while it works, bash_output reads what it has said so far, and bash_kill stops it.
         // Waiting for it is then a choice the caller makes, not something the shape of the code forces.
-        let (cwd, prompt_text) = (ctx.cwd.to_path_buf(), prompt.to_string());
+        let (cwd, prompt_text) = (ctx.root.to_path_buf(), prompt.to_string());
         let agent_id = id.clone();
         let watching = handle.clone();
         // Nobody waits on the far end any more; the sender is kept so the closure's shape is unchanged and
@@ -1342,7 +1342,7 @@ mod tests {
         assert!(!worker.prompt.to_lowercase().contains("planner") && !worker.prompt.contains("board"), "{}", worker.prompt);
         // A post to @planner is refused, alone or among others; a fact with its evidence still goes on the board.
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let asked = post.run(&json!({"to": ["planner"], "text": "which file is mine?"}), &ctx);
         assert!(asked.is_error && asked.content.contains("no planner"), "{}", asked.content);
         assert!(post.run(&json!({"to": ["b", "planner"], "text": "handoff: done, see src/a.rs:1"}), &ctx).is_error);

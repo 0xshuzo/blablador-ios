@@ -531,10 +531,14 @@ impl Harness for Seat<'_> {
         &self.session.shell_cwd
     }
 
+    fn root(&self) -> &std::path::Path {
+        &self.session.cwd
+    }
+
     fn set_cwd(&mut self, cwd: std::path::PathBuf) {
-        // Only the shell's directory moves; Session::cwd stays the project root for permissions, settings,
-        // the system prompt and resume metadata.
-        self.session.shell_cwd = cwd;
+        if crate::util::inside(&self.session.cwd, &cwd) {
+            self.session.shell_cwd = cwd;
+        }
     }
 
     fn before_request(&mut self) {

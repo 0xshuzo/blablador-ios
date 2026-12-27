@@ -600,7 +600,7 @@ for line in sys.stdin:
         assert_eq!(names, vec!["fake__echo", "fake__look"]);
         assert!(mcp.warnings.lock().unwrap().iter().any(|w| w.contains("broken")));
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let echo = &mcp.tools[0];
         assert_eq!(echo.kind(&json!({})), Kind::Exec);
         assert_eq!(mcp.tools[1].kind(&json!({})), Kind::Read);

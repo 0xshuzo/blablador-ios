@@ -181,12 +181,12 @@ impl Tool for DesktopBash {
         "bash"
     }
     fn description(&self) -> &str {
-        "Run a shell command in the workspace folder and get its output and exit status. A successful `cd` persists for later calls. Long output keeps its start and end, and the whole of it is saved to a file whose path the result gives. At most two minutes. Not for interactive programs. To find files or text use glob and grep, to see a file use read."
+        "Run a shell command in the workspace folder and get its output and exit status. On Unix a successful `cd` persists for later calls. Long output keeps its start and end, and the whole of it is saved to a file whose path the result gives. At most two minutes. Not for interactive programs. To find files or text use glob and grep, to see a file use read."
     }
     fn parameters(&self) -> Value {
         json!({"type": "function", "function": {
             "name": "bash",
-            "description": "Run a shell command in the workspace folder and get its output and exit status. A successful `cd` persists for later calls. Long output keeps its start and end, and the whole of it is saved to a file whose path the result gives. At most two minutes. Not for interactive programs. To find files or text use glob and grep, to see a file use read.",
+            "description": "Run a shell command in the workspace folder and get its output and exit status. On Unix a successful `cd` persists for later calls. Long output keeps its start and end, and the whole of it is saved to a file whose path the result gives. At most two minutes. Not for interactive programs. To find files or text use glob and grep, to see a file use read.",
             "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}
         }})
     }
@@ -266,11 +266,10 @@ pub fn folder_suggestion(path: Option<&str>, last: Option<&Path>) -> Option<Path
 }
 
 /// The tools agent mode adds: bla's file tools and a shell, in the folder.
-pub fn workspace_tools(handle: &Handle, folder: &Path) -> Vec<Arc<dyn Tool>> {
+pub fn workspace_tools(handle: &Handle) -> Vec<Arc<dyn Tool>> {
     let mut tools: Vec<Arc<dyn Tool>> = blablador_engine::files::file_tools(Arc::new(blablador_engine::files::Seen::default()));
     tools.push(Arc::new(blablador_engine::search::Glob));
     tools.push(Arc::new(blablador_engine::search::Grep));
-    let _ = folder;
     tools.push(Arc::new(DesktopBash { handle: handle.clone() }));
     tools
 }
@@ -504,7 +503,7 @@ impl Seat {
             return ToolOutput::ok(WORK_DECLINED);
         };
         let handle = Handle::current();
-        self.tools.extend(workspace_tools(&handle, &folder));
+        self.tools.extend(workspace_tools(&handle));
         self.switched = Some(schemas(&self.tools, self.spoken));
         self.cwd = folder.clone();
         self.workspace = Some(folder.clone());
@@ -578,8 +577,18 @@ impl Harness for Seat {
         &self.cwd
     }
 
+    fn root(&self) -> &Path {
+        self.workspace.as_deref().unwrap_or(&self.cwd)
+    }
+
     fn set_cwd(&mut self, cwd: PathBuf) {
-        self.cwd = cwd;
+        if let Some(workspace) = &self.workspace {
+            if blablador_engine::util::inside(workspace, &cwd) {
+                self.cwd = cwd;
+            }
+        } else {
+            self.cwd = cwd;
+        }
     }
 
     fn before_request(&mut self) {
@@ -905,7 +914,7 @@ pub fn app_tools(
     }
     if let Some(folder) = workspace {
         // Agent mode: bla's file tools and a shell, in the workspace.
-        tools.extend(workspace_tools(handle, folder));
+        tools.extend(workspace_tools(handle));
     }
     tools
 }

@@ -55,7 +55,7 @@ impl Tool for Bash {
         "bash"
     }
     fn description(&self) -> &str {
-        "Run a shell command in the working directory and get its output and exit code. A successful `cd` persists for later calls. Long output keeps its start and end (2000 lines or 50 KB in all), and the whole of it is saved to a file whose path the result gives. Default timeout 600 s; a timeout you give is used as given. Not for interactive programs. To find files or text use glob and grep, to see a file use read, not find, grep, cat or sed."
+        "Run a shell command in the working directory and get its output and exit code. On Unix a successful `cd` persists for later calls. Keep the working directory inside the project. Long output keeps its start and end (2000 lines or 50 KB in all), and the whole of it is saved to a file whose path the result gives. Default timeout 600 s; a timeout you give is used as given. Not for interactive programs. To find files or text use glob and grep, to see a file use read, not find, grep, cat or sed."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -383,7 +383,7 @@ mod tests {
         }
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let cwd = std::env::temp_dir();
-        let ctx = ToolCtx { cwd: &cwd, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel };
         let list = JobStatus.run(&json!({}), &ctx);
         assert!(list.content.contains(&format!("job {id}")) && list.content.contains("print-twice"), "{}", list.content);
         let one = JobStatus.run(&json!({"id": id.to_string()}), &ctx);
@@ -474,7 +474,7 @@ mod tests {
         let dir = temp();
         std::fs::write(dir.join("f.txt"), &before).unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let tools = CoreTools::new().tools();
         tools[0].run(&json!({"path": "f.txt"}), &ctx);
         let out = tools[2].run(&json!({"path": "f.txt", "old_text": "line 5\n", "new_text": "line five\n"}), &ctx);
@@ -492,7 +492,7 @@ mod tests {
     fn an_edit_after_a_formatter_needs_no_reread() {
         let dir = temp();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let tools = CoreTools::new().tools();
         let (read, write, edit) = (&tools[0], &tools[1], &tools[2]);
         let f = dir.join("f.rs");
@@ -524,7 +524,7 @@ mod tests {
     fn read_before_write_and_edit() {
         let dir = temp();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let plugin = CoreTools::new();
         let tools = plugin.tools();
         let (read, write, edit) = (&tools[0], &tools[1], &tools[2]);
@@ -548,7 +548,7 @@ mod tests {
         }
         let dir = temp();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let ok = Bash.run(&json!({"command": "echo hi; echo oops >&2"}), &ctx);
         assert_eq!(ok.content, "hi\noops");
         let failed = Bash.run(&json!({"command": "exit 3"}), &ctx);
@@ -586,7 +586,7 @@ mod tests {
         let dir = temp();
         std::fs::create_dir(dir.join("sub")).unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         let moved = Bash.run(&json!({"command": "cd sub"}), &ctx);
         assert!(!moved.is_error);
         assert_eq!(moved.cwd.as_deref(), Some(dir.join("sub").as_path()), "cd is read back");

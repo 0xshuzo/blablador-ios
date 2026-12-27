@@ -342,7 +342,7 @@ mod tests {
         let plugin = Plan::new();
         let tools = plugin.tools();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: std::path::Path::new("."), cancel: &cancel };
+        let ctx = ToolCtx { cwd: std::path::Path::new("."), root: std::path::Path::new("."), cancel: &cancel };
         let out = tools[0].run(&json!({"plan": [{"step": "read", "status": "done"}, {"step": "fix", "status": "in_progress"}]}), &ctx);
         assert_eq!(out.content, "☑ read\n◐ fix");
         let session = Session { id: "s", cwd: std::path::Path::new("."), shell_cwd: std::path::Path::new("."), interactive: true, measured: None, measured_at: 0 };
@@ -358,7 +358,7 @@ mod tests {
         let plugin = Plan::new();
         let tools = plugin.tools();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: std::path::Path::new("."), cancel: &cancel };
+        let ctx = ToolCtx { cwd: std::path::Path::new("."), root: std::path::Path::new("."), cancel: &cancel };
         let session = Session { id: "s1", cwd: std::path::Path::new("."), shell_cwd: std::path::Path::new("."), interactive: true, measured: None, measured_at: 0 };
         plugin.session_start(&session);
         let plan = json!({"plan": [{"step": "read", "status": "done"}, {"step": "fix", "status": "in_progress"}]});
@@ -385,7 +385,7 @@ mod tests {
         let plugin = Plan::new();
         let tools = plugin.tools();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: std::path::Path::new("."), cancel: &cancel };
+        let ctx = ToolCtx { cwd: std::path::Path::new("."), root: std::path::Path::new("."), cancel: &cancel };
         let out = tools[0].run(&json!({"plan": [{"step": "read", "status": "done"}, {"step": "edit", "status": "done"}, {"step": "write", "status": "done"}]}), &ctx);
         assert!(out.content.contains("verification step"), "{}", out.content);
         let checked = tools[0].run(&json!({"plan": [{"step": "read", "status": "done"}, {"step": "edit", "status": "done"}, {"step": "run tests", "status": "done"}]}), &ctx);
@@ -397,7 +397,7 @@ mod tests {
         let plugin = Plan::new();
         let tools = plugin.tools();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: std::path::Path::new("."), cancel: &cancel };
+        let ctx = ToolCtx { cwd: std::path::Path::new("."), root: std::path::Path::new("."), cancel: &cancel };
         let session = Session { id: "s1", cwd: std::path::Path::new("."), shell_cwd: std::path::Path::new("."), interactive: true, measured: None, measured_at: 0 };
         plugin.session_start(&session);
         tools[0].run(&json!({"plan": [{"step": "fix", "status": "in_progress"}]}), &ctx);

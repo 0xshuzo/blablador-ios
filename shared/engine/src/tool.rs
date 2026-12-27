@@ -41,7 +41,10 @@ impl ToolOutput {
 }
 
 pub struct ToolCtx<'a> {
+    /// Where relative paths resolve: the shell's current directory, changed by a successful bash `cd`.
     pub cwd: &'a Path,
+    /// The project root: stays fixed for permissions, settings and identity even after a `cd`.
+    pub root: &'a Path,
     pub cancel: &'a AtomicBool,
 }
 

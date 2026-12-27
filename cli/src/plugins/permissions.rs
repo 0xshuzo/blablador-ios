@@ -88,7 +88,7 @@ impl Rule {
         Rule { tool, pattern, text: trimmed.to_string() }
     }
 
-    fn matches(&self, tool: &str, kind: Kind, subject: Option<&str>, cwd: &Path) -> bool {
+    fn matches(&self, tool: &str, kind: Kind, subject: Option<&str>, root: &Path, cwd: &Path) -> bool {
         // MCP tools: Claude Code's `mcp__server__tool` names match bla's `server__tool`, with * as a wildcard.
         let rule_tool = if tool.starts_with("mcp__") { self.tool.as_str() } else { self.tool.strip_prefix("mcp__").unwrap_or(&self.tool) };
         if rule_tool != "*" && rule_tool != tool && !(rule_tool.contains('*') && util::glob_match(rule_tool, tool, false)) {
@@ -101,7 +101,7 @@ impl Rule {
         }
         // Paths: compare relative to the project when inside it, absolute otherwise.
         let path = util::resolve(cwd, subject);
-        let shown = path.strip_prefix(cwd).map(|p| p.display().to_string()).unwrap_or_else(|_| path.display().to_string());
+        let shown = path.strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_else(|_| path.display().to_string());
         let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
         let pattern = if let Some(rest) = pattern.strip_prefix("~/") { util::home().join(rest).display().to_string() } else { pattern.to_string() };
         util::glob_match(&pattern, &shown, true)
@@ -247,7 +247,7 @@ impl Permissions {
         let s = subject.as_deref();
         // Commands: deny and ask rules hold for any part of `a; b && c`; an allow rule only for a single command.
         let parts = if kind == Kind::Exec { s.map(simple_commands).unwrap_or_default() } else { Vec::new() };
-        let any_part = |rule: &Rule| rule.matches(&name, kind, s, cwd) || parts.iter().any(|p| rule.matches(&name, kind, Some(p), cwd));
+        let any_part = |rule: &Rule| rule.matches(&name, kind, s, root, cwd) || parts.iter().any(|p| rule.matches(&name, kind, Some(p), root, cwd));
         if let Some(rule) = self.deny.iter().find(|r| any_part(r)) {
             return Decision::Deny(format!("the rule {} forbids it", rule.text));
         }
@@ -264,7 +264,7 @@ impl Permissions {
             return Decision::Ask(format!("the rule {} asks first", rule.text));
         }
         let single = kind != Kind::Exec || !s.unwrap_or_default().contains(OPERATORS);
-        if single && self.allow.iter().any(|r| r.matches(&name, kind, s, cwd)) {
+        if single && self.allow.iter().any(|r| r.matches(&name, kind, s, root, cwd)) {
             return Decision::Allow;
         }
         let in_project = |p: &str| util::inside(root, &util::resolve(cwd, p));

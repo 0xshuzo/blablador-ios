@@ -287,17 +287,7 @@ pub fn search_chats(query: &str, chats: &[Conversation]) -> String {
 
 /// The exit status as the shell reports it: the code, or 128 + signal when a signal ended the process.
 fn exit_status_text(status: &std::process::ExitStatus) -> String {
-    if let Some(code) = status.code() {
-        return code.to_string();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return format!("{} (signal {signal})", 128 + signal);
-        }
-    }
-    "killed".into()
+    blablador_engine::util::exit_code_of(status).map(|c| c.to_string()).unwrap_or_else(|| "killed".into())
 }
 
 /// Runs a command in `folder` with a two-minute limit; output and exit status go back to the model.
@@ -311,8 +301,17 @@ pub async fn run_command_tracked(command: &str, folder: &Path) -> Result<(String
     run_command_full(command, folder, true).await
 }
 
+struct CaptureGuard(Option<PathBuf>);
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 async fn run_command_full(command: &str, folder: &Path, track_cwd: bool) -> Result<(String, Option<PathBuf>)> {
-    let mut capture: Option<PathBuf> = None;
+    let mut capture: CaptureGuard = CaptureGuard(None);
     let (program, flag, script) = if cfg!(windows) {
         ("cmd", "/C", command.to_string())
     } else if track_cwd {
@@ -326,7 +325,7 @@ async fn run_command_full(command: &str, folder: &Path, track_cwd: bool) -> Resu
         let file = dir.join("cwd");
         let quoted_command = format!("'{}'", command.replace('\'', "'\\''"));
         let quoted_file = format!("'{}'", file.display().to_string().replace('\'', "'\\''"));
-        capture = Some(dir);
+        capture = CaptureGuard(Some(dir));
         (
             "sh",
             "-lc",
@@ -345,14 +344,12 @@ async fn run_command_full(command: &str, folder: &Path, track_cwd: bool) -> Resu
     let output = tokio::time::timeout(Duration::from_secs(120), process.output())
         .await
         .map_err(|_| anyhow!("The command didn't finish within two minutes and was stopped."))??;
-    let new_cwd = capture.as_ref().and_then(|dir| {
-        let read = if output.status.success() {
+    let new_cwd = capture.0.as_ref().and_then(|dir| {
+        if output.status.success() {
             std::fs::read_to_string(dir.join("cwd")).ok().map(|t| PathBuf::from(t.trim())).filter(|p| p.is_dir())
         } else {
             None
-        };
-        let _ = std::fs::remove_dir_all(dir);
-        read
+        }
     });
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     let errors = String::from_utf8_lossy(&output.stderr);

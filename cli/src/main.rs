@@ -1317,7 +1317,12 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 Some(bash) => {
                     let args = serde_json::json!({"command": command});
                     screen.tool_start("bash", command);
-                    let out = bash.run(&args, &plugin::ToolCtx { cwd: &agent.session.cwd, cancel: &agent.cancel });
+                    let out = bash.run(&args, &plugin::ToolCtx { cwd: &agent.session.shell_cwd, root: &agent.session.cwd, cancel: &agent.cancel });
+                    if let Some(cwd) = out.cwd.clone() {
+                        if crate::util::inside(&agent.session.cwd, &cwd) {
+                            agent.session.shell_cwd = cwd;
+                        }
+                    }
                     screen.tool_end("bash", &out);
                     agent.session.push(llm::Message::user(format!("I ran `{command}` in the shell:\n```\n{}\n```", util::clip(&out.content, 20_000))));
                 }

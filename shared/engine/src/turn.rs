@@ -85,6 +85,10 @@ pub trait Harness {
         None
     }
     fn cwd(&self) -> &Path;
+    /// The project root (fixed), separate from the shell's current directory.
+    fn root(&self) -> &Path {
+        self.cwd()
+    }
     /// Moves the working directory for later calls (a bash `cd` that succeeded).
     fn set_cwd(&mut self, _cwd: std::path::PathBuf) {}
     /// Before each model request: mail to take in, compaction.
@@ -610,7 +614,7 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
             events.tool_start(job.tool.name(), &job.tool.summary(&job.args));
             host.tool_started(job.tool.as_ref(), &job.args);
         }
-        let ctx = ToolCtx { cwd: &cwd, cancel };
+        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel };
         let tool_started = Instant::now();
         let results: Vec<ToolOutput> = if batch.len() == 1 {
             vec![host.run_one(batch[0].tool.as_ref(), &batch[0].args, &ctx, events)]

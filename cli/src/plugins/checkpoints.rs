@@ -70,7 +70,7 @@ impl Plugin for Checkpoints {
             return Decision::Allow;
         }
         let Some(subject) = tool.subject(args) else { return Decision::Allow };
-        let path = util::resolve(session.cwd, &subject);
+        let path = util::resolve(session.shell_cwd, &subject);
         let before = match std::fs::metadata(&path) {
             Ok(m) if m.is_file() && m.len() <= MAX_SNAPSHOT => std::fs::read(&path).ok(),
             Ok(_) => return Decision::Allow,
@@ -83,7 +83,7 @@ impl Plugin for Checkpoints {
     }
     fn post_tool(&self, session: &Session, tool: &dyn Tool, args: &Value, output: &mut crate::plugin::ToolOutput) {
         let Some(subject) = tool.subject(args) else { return };
-        let path = util::resolve(session.cwd, &subject);
+        let path = util::resolve(session.shell_cwd, &subject);
         let Some(index) = self.pending.lock().unwrap().iter().position(|(p, _)| p == &path) else { return };
         let (path, before) = self.pending.lock().unwrap().remove(index);
         if output.is_error {
