@@ -384,7 +384,8 @@ pub fn subagent_env() -> Vec<(String, String)> {
 /// and the path reach the parent's context.
 pub fn deliver_report(parent: &str, agent_id: &str, told: &str, header: &str, full: &str, answer_for_preview: &str, outside: bool) {
     let note = if report_file_needed(answer_for_preview) {
-        let path = crate::registry::output_of(agent_id);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let path = crate::registry::output_of(agent_id).with_file_name(format!("output-{stamp}-{}.txt", crate::util::random_hex(4)));
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

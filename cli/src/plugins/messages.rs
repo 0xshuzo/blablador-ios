@@ -170,11 +170,16 @@ pub fn listing(retired: bool) -> String {
 
 /// The first of `to`, `task_id` or `agent` that holds a usable non-empty value (string or number).
 fn recipient(args: &Value) -> Option<String> {
-    ["to", "task_id", "taskId", "agent"].iter().find_map(|key| match args.get(*key) {
+    let raw = ["to", "task_id", "taskId", "agent"].iter().find_map(|key| match args.get(*key) {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(Value::Number(n)) => Some(n.to_string()),
         _ => None,
-    })
+    })?;
+    // An existing agent/session name wins over interpreting a numeric value as a background job id.
+    if crate::registry::find(&raw).is_some() {
+        return Some(raw);
+    }
+    Some(resolve_recipient(&raw))
 }
 
 fn message_text(args: &Value) -> Option<&str> {
@@ -183,6 +188,9 @@ fn message_text(args: &Value) -> Option<&str> {
 
 /// A numeric task id from job_status is a background job id: resolve it to the agent that job runs.
 fn resolve_recipient(to: &str) -> String {
+    if crate::registry::find(to).is_some() {
+        return to.to_string();
+    }
     let trimmed = to.trim().trim_start_matches('#');
     if let Ok(job_id) = trimmed.parse::<usize>() {
         if let Some(job) = crate::jobs::table().all().into_iter().find(|j| j.id == job_id) {
@@ -215,7 +223,7 @@ impl Tool for Send {
         Kind::Write
     }
     fn subject(&self, args: &Value) -> Option<String> {
-        recipient(args).map(String::from)
+        recipient(args)
     }
     fn summary(&self, args: &Value) -> String {
         format!("→ {}", recipient(args).unwrap_or_default())
