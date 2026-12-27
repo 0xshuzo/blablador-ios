@@ -67,14 +67,50 @@ fn norm(text: &str) -> String {
 }
 
 fn failure_count(text: &str) -> Option<u64> {
-    for line in text.lines() {
-        let lower = line.to_lowercase();
-        if lower.contains("failed") || lower.contains("failures") {
-            let nums: Vec<u64> = line.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).collect();
-            if let Some(n) = nums.first() {
-                return Some(*n);
+    let lower = text.to_lowercase();
+    let bytes = lower.as_bytes();
+    // First look for "<n> failed/failures" (cargo's "test result: FAILED. 1 failed"), ignoring "<n> passed".
+    let mut i = 0;
+    while let Some(found) = lower[i..].find("fail") {
+        let at = i + found;
+        if lower[at..].starts_with("failed") || lower[at..].starts_with("failure") {
+            let mut j = at;
+            while j > 0 && matches!(bytes[j - 1], b' ' | b':' | b'=') {
+                j -= 1;
+            }
+            let end = j;
+            while j > 0 && bytes[j - 1].is_ascii_digit() {
+                j -= 1;
+            }
+            if j < end {
+                if let Ok(n) = lower[j..end].parse::<u64>() {
+                    return Some(n);
+                }
             }
         }
+        i = at + 4;
+    }
+    // Then "<failed|failures>[:= ]<n>".
+    let mut i = 0;
+    while let Some(found) = lower[i..].find("fail") {
+        let at = i + found;
+        let word = if lower[at..].starts_with("failures") {
+            "failures"
+        } else if lower[at..].starts_with("failed") {
+            "failed"
+        } else {
+            i = at + 4;
+            continue;
+        };
+        let rest = &lower[at + word.len()..];
+        let trimmed = rest.trim_start_matches([':', '=', ' ', '\t']);
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && digits.len() < trimmed.len() {
+            if let Ok(n) = digits.parse::<u64>() {
+                return Some(n);
+            }
+        }
+        i = at + word.len();
     }
     None
 }
@@ -143,6 +179,8 @@ fn simple_command_words(command: &str) -> Option<Vec<String>> {
             Some(q) => {
                 if c == q {
                     quote = None;
+                } else if matches!(c, '$' | '`' | '(' | ')') {
+                    return None;
                 } else {
                     cur.push(c);
                 }
@@ -187,7 +225,8 @@ pub fn command_allowed(command: &str) -> bool {
         "python" | "python3" => words.iter().any(|w| w == "-m") && words.iter().any(|w| w == "pytest" || w == "unittest"),
         "node" => words.iter().any(|w| w == "--test"),
         "git" => words.get(1).is_some_and(|sub| matches!(sub.as_str(), "diff" | "show" | "status" | "log" | "grep" | "blame")),
-        "ls" | "wc" | "head" | "tail" | "cat" | "grep" | "rg" | "stat" | "file" | "find" => true,
+        "ls" | "wc" | "head" | "tail" | "cat" | "grep" | "rg" | "stat" | "file" => true,
+        "find" => !words.iter().any(|w| matches!(w.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprint0" | "-fprintf" | "-fls")),
         _ => false,
     }
 }
@@ -733,13 +772,38 @@ impl Tool for AuditSpecTool {
             match parse_report(&outcome.outcome.answer) {
                 Ok(raw) => {
                     let validation = validate_report(&raw, &request, &changed, &base_sha, &runner);
-                    let dir = std::env::temp_dir().join("bla-verify");
-                    let _ = std::fs::create_dir_all(&dir);
+                    // A fresh private directory per report: not pre-creatable by another process, owner-only (0700),
+                    // and the report file itself is created owner-only (0600).
+                    let dir = std::env::temp_dir().join(format!("bla-verify-{}", crate::util::random_hex(10)));
+                    #[cfg(unix)]
+                    let created = {
+                        use std::os::unix::fs::DirBuilderExt;
+                        std::fs::DirBuilder::new().mode(0o700).create(&dir).is_ok()
+                    };
+                    #[cfg(not(unix))]
+                    let created = std::fs::create_dir(&dir).is_ok();
+                    if !created {
+                        return ToolOutput::err("Could not create a private directory for the review report.");
+                    }
                     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                     let path = dir.join(format!("{stamp}-{}.json", crate::util::random_hex(6)));
                     let saved = serde_json::to_string_pretty(&validation.report).unwrap_or_else(|_| "{}".into());
-                    let _ = std::fs::write(&path, saved);
+                    {
+                        #[cfg(unix)]
+                        use std::os::unix::fs::OpenOptionsExt;
+                        let mut options = std::fs::OpenOptions::new();
+                        options.write(true).create_new(true);
+                        #[cfg(unix)]
+                        options.mode(0o600);
+                        if let Ok(mut file) = options.open(&path) {
+                            use std::io::Write;
+                            let _ = file.write_all(saved.as_bytes());
+                        }
+                    }
                     let text = digest(&validation, &path);
+                    if validation.p0_p1.is_empty() {
+                        *self.inner.pending.lock().unwrap() = None;
+                    }
                     if !validation.p0_p1.is_empty() {
                         let fixes: Vec<String> = validation.p0_p1.iter().map(finding_line).collect();
                         *self.inner.pending.lock().unwrap() = Some(format!(
