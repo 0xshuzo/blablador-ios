@@ -259,8 +259,10 @@ pub fn transcript(messages: &[Message], each: usize) -> String {
 /// than it could read and refused it — taking the compaction, and the user's own request, down with it.
 pub fn transcript_within(messages: &[Message], budget: u64, ratio: f64) -> String {
     let fits = |text: &str| estimate_at(ratio, text.len() as u64) <= budget;
-    // First cut each message harder. That is enough when the size comes from a few enormous messages.
-    let mut each = 8_000;
+    // First cut each message harder, starting from an equal share of the budget rather than a fixed 8,000 so a
+    // large chunk actually uses the room it has.
+    let budget_chars = (budget as f64 * ratio.max(1.0)).max(250.0) as usize;
+    let mut each = (budget_chars / messages.len().max(1)).clamp(250, 80_000);
     while each > 250 {
         let text = transcript(messages, each);
         if fits(&text) {
@@ -280,7 +282,7 @@ pub fn transcript_within(messages: &[Message], budget: u64, ratio: f64) -> Strin
         from += ((messages.len() - from) / 4).max(1);
     }
     let last = transcript(&messages[messages.len().saturating_sub(1)..], each);
-    if messages.len() > 1 {
+    if from > 0 {
         format!("{EARLIER_LEFT_OUT}\n\n{last}")
     } else {
         last
@@ -309,7 +311,19 @@ pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
 /// Drops the trailing partial section of a summary cut off at the output limit. `None` when too little survives
 /// to be worth keeping.
 pub fn salvage_truncated_summary(text: &str) -> Option<String> {
-    let last_section = text.rfind("\n## ");
+    // Only split on a heading the summary template asks for, not a "## " inside the user's own text.
+    let headings = [
+        "Goal",
+        "User requirements and corrections",
+        "All user messages",
+        "Decisions",
+        "Work state",
+        "Files and code sections",
+        "Commands and test status",
+        "Errors and fixes",
+        "Next step",
+    ];
+    let last_section = headings.iter().filter_map(|h| text.rfind(&format!("\n## {h}"))).max();
     let body = match last_section {
         Some(at) if at > 0 => text[..at].trim_end(),
         _ => text.trim_end(),
@@ -429,6 +443,21 @@ pub fn apply_pinned_anchors(summary: &str, messages: &[Message], previous_summar
     format_pinned_anchors(&anchors) + summary
 }
 
+/// Clips a running summary to `max_chars` keeping its start and end (the pinned block is at the start and the
+/// latest Work state/Next step at the end).
+fn clip_summary(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let head = (max_chars * 3) / 5;
+    let tail = max_chars.saturating_sub(head);
+    let head_end = text.char_indices().nth(head).map(|(i, _)| i).unwrap_or(text.len());
+    let tail_start = text.char_indices().nth(total - tail).map(|(i, _)| i).unwrap_or(text.len());
+    let omitted = text[head_end..tail_start].chars().count();
+    format!("{}\n\n[... {omitted} characters omitted ...]\n\n{}", &text[..head_end], &text[tail_start..])
+}
+
 /// Summarises an oversized history in chunks, carrying a running summary from one chunk to the next, instead of
 /// silently dropping the oldest messages when one summary request cannot hold them all.
 fn chunked_summary(provider: &dyn Provider, model: &str, ratio: f64, messages: &[Message], budget: u64) -> Result<String, String> {
@@ -442,10 +471,10 @@ fn chunked_summary(provider: &dyn Provider, model: &str, ratio: f64, messages: &
     let mut start = 0usize;
     while start < messages.len() {
         let mut end = start + 1;
-        let mut size = messages[start].size() + 32;
+        let mut size = if messages[start].note { 0 } else { messages[start].size() + 32 };
         // Grow while the actual transcript (framing included) still fits without leaving anything out.
         while end < messages.len() {
-            let next = messages[end].size() + 32;
+            let next = if messages[end].note { 0 } else { messages[end].size() + 32 };
             if size + next > target_chars {
                 break;
             }
@@ -465,21 +494,35 @@ fn chunked_summary(provider: &dyn Provider, model: &str, ratio: f64, messages: &
     let mut summary = String::new();
     for chunk in chunks {
         let text = transcript_within(chunk, chunk_budget, ratio);
+        if text.trim().is_empty() {
+            continue;
+        }
         let prompt = if summary.is_empty() {
             format!("<transcript>\n{text}\n</transcript>\n\nSummarise the transcript above under the headings you were given.")
         } else {
-            let kept = util::clip(&summary, summary_chars).to_string();
+            let kept = clip_summary(&summary, summary_chars);
             format!(
                 "<previous-summary>\n{kept}\n</previous-summary>\n\n<transcript>\n{text}\n</transcript>\n\n\
                  This transcript continues the session summarised above. Update the summary under the same headings, \
                  keeping every still-relevant fact."
             )
         };
-        let part = provider.complete_summary(model, SUMMARY_PROMPT, &prompt)?;
-        if part.trim().is_empty() {
-            return Err("The summary was empty.".into());
+        match provider.complete_summary(model, SUMMARY_PROMPT, &prompt) {
+            Ok(part) if !part.trim().is_empty() => summary = part,
+            Ok(_) => {
+                if summary.is_empty() {
+                    return Err("The summary was empty.".into());
+                }
+                break;
+            }
+            Err(e) => {
+                // Keep the summary built from earlier chunks: dropping it loses everything summarised so far.
+                if summary.is_empty() {
+                    return Err(e);
+                }
+                break;
+            }
         }
-        summary = part;
     }
     Ok(summary)
 }

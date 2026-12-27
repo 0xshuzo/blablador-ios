@@ -218,20 +218,36 @@ fn positive_int(v: &Value) -> Option<u64> {
     (n > 0).then_some(n)
 }
 
-fn find_output_tokens(entry: &Value) -> Option<u64> {
+fn collect_output_tokens(entry: &Value, found: &mut Vec<(String, u64)>) {
     match entry {
         Value::Object(map) => {
             for (k, v) in map {
-                if OUTPUT_KEYS.contains(&k.to_lowercase().as_str()) {
+                let lower = k.to_lowercase();
+                if OUTPUT_KEYS.contains(&lower.as_str()) {
                     if let Some(n) = positive_int(v) {
-                        return Some(n);
+                        if (256..=2_000_000).contains(&n) {
+                            found.push((lower, n));
+                        }
                     }
                 }
+                collect_output_tokens(v, found);
             }
-            map.values().find_map(find_output_tokens)
         }
-        _ => None,
+        Value::Array(items) => {
+            for item in items {
+                collect_output_tokens(item, found);
+            }
+        }
+        _ => {}
     }
+}
+
+fn find_output_tokens(entry: &Value) -> Option<u64> {
+    let mut found = Vec::new();
+    collect_output_tokens(entry, &mut found);
+    // Key priority is global across the whole entry, so a generic max_tokens cannot shadow a nested
+    // max_completion_tokens, and sentinel tiny values are ignored by the 256..=2_000_000 bound.
+    OUTPUT_KEYS.iter().find_map(|key| found.iter().find(|(k, _)| k == key).map(|(_, n)| *n))
 }
 
 /// The reply budget a model entry publishes (`max_output_tokens`, `max_completion_tokens` or `max_tokens`),
@@ -279,6 +295,8 @@ mod tests {
         assert_eq!(output_tokens_from_entry(&entry), Some(8192));
         assert_eq!(output_tokens_from_entry(&json!({"max_tokens": 0})), None);
         assert_eq!(output_tokens_from_entry(&json!({"meta": {"max_output_tokens": 4096.0}})), Some(4096));
+        let entry = json!({"max_tokens": 8, "top_provider": {"max_completion_tokens": 8192}});
+        assert_eq!(output_tokens_from_entry(&entry), Some(8192), "key priority and sane range");
     }
 
     #[test]
