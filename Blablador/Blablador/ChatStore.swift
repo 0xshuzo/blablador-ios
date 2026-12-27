@@ -228,6 +228,41 @@ enum ChatsCommand {
     }
 }
 
+/// Whether the command-line `bla` may use the app's chats and memory.
+///
+/// Off until the user allows it in Settings: a process running as the same user can otherwise simply run the
+/// bundled `bla` (signed by the app's developer team) and let it ask the app for chats and memory. The setting is
+/// stored encrypted with the app's key, so another process cannot flip it.
+enum CLIAccess {
+    enum Decision: Equatable {
+        case allow
+        case refuseCaller
+        case refuseConsent(String)
+    }
+
+    /// Pure gate used by the launcher: both the caller signature and the user's consent are required.
+    nonisolated static func decide(command: String, callerIsOurs: Bool, allowed: Bool) -> Decision {
+        if !callerIsOurs { return .refuseCaller }
+        if !allowed {
+            return .refuseConsent("Blablador \(command): command-line access to chats and memory is off. Turn on \"Allow the command-line bla to use chats and memory\" in Blablador's Settings.")
+        }
+        return .allow
+    }
+
+    private static var fileURL: URL { AppFolder.url.appendingPathComponent("cli-access.json") }
+
+    static var chatsAndMemoryAllowed: Bool {
+        get {
+            guard let data = EncryptedStorage.read(fileURL), let values = try? JSONDecoder().decode([Bool].self, from: data) else { return false }
+            return values.first ?? false
+        }
+        set {
+            try? FileManager.default.createDirectory(at: AppFolder.url, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode([newValue]) { EncryptedStorage.write(data, to: fileURL) }
+        }
+    }
+}
+
 /// State of one window: its open conversation, streaming and settings sheet.
 @MainActor
 final class ChatStore: ObservableObject {
