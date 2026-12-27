@@ -255,6 +255,17 @@ fn plain_char(c: char) -> char {
 /// (fullwidth letters, ligatures, superscripts, ideographic space) are folded with Unicode NFKC; typographic
 /// quotes and dashes are then made plain. With `collapse`, every run of whitespace becomes one space covering the
 /// whole run.
+/// Whether `prev` + `cur` form one Hangul cluster that NFKC composes (L+V, V+T, LV+T, or compatibility jamo
+/// consonant/vowel pairs).
+fn hangul_composes(prev: char, cur: char) -> bool {
+    let l = ('\u{1100}'..='\u{1112}').contains(&prev) && ('\u{1161}'..='\u{1175}').contains(&cur);
+    let vt = ('\u{1161}'..='\u{1175}').contains(&prev) && ('\u{11A8}'..='\u{11C2}').contains(&cur);
+    let lvt = ('\u{AC00}'..='\u{D7A3}').contains(&prev) && (prev as u32 - 0xAC00) % 28 == 0 && ('\u{11A8}'..='\u{11C2}').contains(&cur);
+    let compat_cv = ('\u{3131}'..='\u{314E}').contains(&prev) && ('\u{314F}'..='\u{3163}').contains(&cur);
+    let compat_vc = ('\u{314F}'..='\u{3163}').contains(&prev) && ('\u{3131}'..='\u{314E}').contains(&cur);
+    l || vt || lvt || compat_cv || compat_vc
+}
+
 fn normalised(text: &str, collapse: bool) -> (String, Vec<(usize, usize)>) {
     let mut out = String::new();
     let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -271,17 +282,16 @@ fn normalised(text: &str, collapse: bool) -> (String, Vec<(usize, usize)>) {
             let cur = chars[end_idx].1;
             let combining = canonical_combining_class(cur) != 0;
             let halfwidth_mark = cur == '\u{FF9E}' || cur == '\u{FF9F}';
-            let hangul = (('\u{1100}'..='\u{1112}').contains(&prev) && ('\u{1161}'..='\u{1175}').contains(&cur))
-                || (('\u{1100}'..='\u{1112}').contains(&prev) && ('\u{11A8}'..='\u{11C2}').contains(&cur))
-                || (('\u{AC00}'..='\u{D7A3}').contains(&prev) && ('\u{11A8}'..='\u{11C2}').contains(&cur));
-            if combining || halfwidth_mark || hangul {
+            if combining || halfwidth_mark || hangul_composes(prev, cur) {
                 end_idx += 1;
             } else {
                 break;
             }
         }
         let end = chars.get(end_idx).map(|(i, _)| *i).unwrap_or(text.len());
-        let cluster = &text[start..end];
+        // U+2033 (double prime) is mapped to '"' by plain_char; NFKC would split it into two single primes first.
+        let raw_cluster = text[start..end].replace('\u{2033}', "\"");
+        let cluster = raw_cluster.as_str();
         for n in cluster.nfkc() {
             let c = plain_char(n);
             if collapse && c.is_whitespace() {
@@ -320,10 +330,10 @@ fn char_matches(text: &str, old: &str, collapse: bool) -> Vec<(usize, usize)> {
             let last = first + m.chars().count() - 1;
             // A match may not start or end in the middle of a compatibility expansion (matching "f" inside
             // "ﬃ" would replace the whole ligature and drop "fi"); reject such partial matches.
-            if first > 0 && spans[first] == spans[first - 1] {
+            if first > 0 && spans[first].0 < spans[first - 1].1 {
                 return None;
             }
-            if last + 1 < spans.len() && spans[last + 1] == spans[last] {
+            if last + 1 < spans.len() && spans[last + 1].0 < spans[last].1 {
                 return None;
             }
             let range = widened(text, spans[first].0, spans[last].1, lead, trail);
@@ -773,9 +783,28 @@ mod tests {
         assert_eq!(out, "let y = 2;\nnext();\n");
         assert!(notes.iter().any(|n| n.contains("matched only with") && n.contains("compatibility forms")), "{notes:?}");
         // A ligature expands to its plain letters and still maps back to the source span.
-        let edits = vec![Change { old: "ﬁle".into(), new: "file".into(), all: false }];
+        let edits = vec![Change { old: "file".into(), new: "document".into(), all: false }];
         let (out, _) = apply_edits("the ﬁle is here", &edits).unwrap();
-        assert_eq!(out, "the file is here");
+        assert_eq!(out, "the document is here");
+    }
+
+    #[test]
+    fn hangul_and_double_prime_forms_match_through_nfkc() {
+        // Decomposed L+V+T and compatibility jamo compose like the precomposed syllable.
+        let edits = vec![Change { old: "각".into(), new: "X".into(), all: false }];
+        let (out, _) = apply_edits("\u{1100}\u{1161}\u{11A8}", &edits).unwrap();
+        assert_eq!(out, "X");
+        let edits = vec![Change { old: "가".into(), new: "X".into(), all: false }];
+        let (out, _) = apply_edits("\u{3131}\u{314F}", &edits).unwrap();
+        assert_eq!(out, "X");
+        // A separate trailing T is not swallowed into an LVT syllable cluster.
+        let edits = vec![Change { old: "각".into(), new: "X".into(), all: false }];
+        let (out, _) = apply_edits("각\u{11A8}", &edits).unwrap();
+        assert_eq!(out, "X\u{11A8}");
+        // U+2033 still matches a straight double quote.
+        let edits = vec![Change { old: "a\"b".into(), new: "ok".into(), all: false }];
+        let (out, _) = apply_edits("a\u{2033}b", &edits).unwrap();
+        assert_eq!(out, "ok");
     }
 
     #[test]
@@ -787,10 +816,10 @@ mod tests {
         // Matching only part of a ligature must not replace the whole source character and lose letters.
         let edits = vec![Change { old: "f".into(), new: "F".into(), all: false }];
         assert!(apply_edits("the ﬁle is here", &edits).is_err(), "partial expansion match is rejected");
-        // The full expansion still matches.
-        let edits = vec![Change { old: "ﬃ".into(), new: "ffi".into(), all: false }];
+        // The full expansion still matches (plain old text against the ligature in the file).
+        let edits = vec![Change { old: "ffi".into(), new: "FFI".into(), all: false }];
         let (out, _) = apply_edits("oﬃce", &edits).unwrap();
-        assert_eq!(out, "office");
+        assert_eq!(out, "oFFIce");
     }
 
     #[test]
