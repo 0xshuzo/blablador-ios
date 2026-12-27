@@ -37,7 +37,7 @@ pub fn measure(agent: &Agent) -> crate::tokens::Context {
 pub fn context_sections(agent: &Agent, settings: &Settings) -> Sections {
     let (window, source) = window_of(agent);
     let used = measure(agent);
-    let limit = settings.compact_limit(window);
+    let limit = settings.compact_limit_with_output(window, agent.provider.output_tokens(&agent.model));
     // The window is shown whole: what is in it, what is still free, and the slice held back so there is
     // somewhere to put a reply. Auto-compaction is part of the picture rather than a footnote.
     let buffer = window.saturating_sub(limit);
@@ -163,7 +163,7 @@ pub fn autocompact_page(agent: &Agent, settings: &Settings) -> Panel {
         .flat_map(|(_, rows)| rows)
         .filter(|r| matches!(r, Row::Set(s) if s.key == "autoCompactWindow" || s.key == "autoCompact"))
         .collect();
-    let limit = settings.compact_limit(window);
+    let limit = settings.compact_limit_with_output(window, agent.provider.output_tokens(&agent.model));
     Panel::simple(
         "Auto-compact window",
         vec![
@@ -214,7 +214,7 @@ fn config_sections(agent: &Agent, settings: &Settings) -> Sections {
                 label: "Auto-compact window",
                 value: shown.unwrap_or_else(|| "auto".into()),
                 options: window_options(window),
-                help: format!("auto follows the model: {}% of its window, {} here.", (settings.auto_compact_ratio * 100.0) as u64, short(settings.compact_limit(window))),
+                help: format!("auto follows the model: {}% of its window, {} here.", (settings.auto_compact_ratio * 100.0) as u64, short(settings.compact_limit_with_output(window, agent.provider.output_tokens(&agent.model)))),
             }),
             Row::Set(Setting {
                 key: "autoCompactRatio",

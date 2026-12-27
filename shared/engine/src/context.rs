@@ -206,6 +206,56 @@ pub fn from_table(model: &str) -> Option<u64> {
     keys.into_iter().find(|(k, _)| matches(&k.to_lowercase(), &model)).map(|(_, v)| *v)
 }
 
+/// The reply budget keys a model entry may publish.
+const OUTPUT_KEYS: [&str; 3] = ["max_output_tokens", "max_completion_tokens", "max_tokens"];
+
+fn positive_int(v: &Value) -> Option<u64> {
+    let n = match v {
+        Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64))?,
+        Value::String(s) => s.trim().replace(',', "").parse().ok()?,
+        _ => return None,
+    };
+    (n > 0).then_some(n)
+}
+
+fn collect_output_tokens(entry: &Value, found: &mut Vec<(String, u64)>) {
+    match entry {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let lower = k.to_lowercase();
+                if OUTPUT_KEYS.contains(&lower.as_str()) {
+                    if let Some(n) = positive_int(v) {
+                        if (256..=2_000_000).contains(&n) {
+                            found.push((lower, n));
+                        }
+                    }
+                }
+                collect_output_tokens(v, found);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_output_tokens(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_output_tokens(entry: &Value) -> Option<u64> {
+    let mut found = Vec::new();
+    collect_output_tokens(entry, &mut found);
+    // Key priority is global across the whole entry, so a generic max_tokens cannot shadow a nested
+    // max_completion_tokens, and sentinel tiny values are ignored by the 256..=2_000_000 bound.
+    OUTPUT_KEYS.iter().find_map(|key| found.iter().find(|(k, _)| k == key).map(|(_, n)| *n))
+}
+
+/// The reply budget a model entry publishes (`max_output_tokens`, `max_completion_tokens` or `max_tokens`),
+/// searched anywhere in the entry and accepting numeric strings, like the context-window extractor.
+pub fn output_tokens_from_entry(entry: &Value) -> Option<u64> {
+    find_output_tokens(entry)
+}
+
 /// The window: the endpoint's word, else the table, else Hermes' 256K.
 pub fn resolve(model: &str, reported: Option<u64>) -> u64 {
     reported.or_else(|| from_table(model)).unwrap_or(FALLBACK)
@@ -237,6 +287,16 @@ mod tests {
         assert_eq!(from_table("solar-mini"), Some(32768));
         assert_eq!(from_table("alias-fast"), None);
         assert_eq!(resolve("alias-fast", None), FALLBACK);
+    }
+
+    #[test]
+    fn output_tokens_are_found_nested_and_as_strings() {
+        let entry = json!({"id": "x", "top_provider": {"max_completion_tokens": "8192"}});
+        assert_eq!(output_tokens_from_entry(&entry), Some(8192));
+        assert_eq!(output_tokens_from_entry(&json!({"max_tokens": 0})), None);
+        assert_eq!(output_tokens_from_entry(&json!({"meta": {"max_output_tokens": 4096.0}})), Some(4096));
+        let entry = json!({"max_tokens": 8, "top_provider": {"max_completion_tokens": 8192}});
+        assert_eq!(output_tokens_from_entry(&entry), Some(8192), "key priority and sane range");
     }
 
     #[test]

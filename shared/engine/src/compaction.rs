@@ -259,8 +259,10 @@ pub fn transcript(messages: &[Message], each: usize) -> String {
 /// than it could read and refused it — taking the compaction, and the user's own request, down with it.
 pub fn transcript_within(messages: &[Message], budget: u64, ratio: f64) -> String {
     let fits = |text: &str| estimate_at(ratio, text.len() as u64) <= budget;
-    // First cut each message harder. That is enough when the size comes from a few enormous messages.
-    let mut each = 8_000;
+    // First cut each message harder, starting from an equal share of the budget rather than a fixed 8,000 so a
+    // large chunk actually uses the room it has.
+    let budget_chars = (budget as f64 * ratio.max(1.0)).max(250.0) as usize;
+    let mut each = (budget_chars / messages.len().max(1)).clamp(250, 80_000);
     while each > 250 {
         let text = transcript(messages, each);
         if fits(&text) {
@@ -280,7 +282,7 @@ pub fn transcript_within(messages: &[Message], budget: u64, ratio: f64) -> Strin
         from += ((messages.len() - from) / 4).max(1);
     }
     let last = transcript(&messages[messages.len().saturating_sub(1)..], each);
-    if messages.len() > 1 {
+    if from > 0 {
         format!("{EARLIER_LEFT_OUT}\n\n{last}")
     } else {
         last
@@ -292,6 +294,68 @@ pub const SUMMARY: &str = "Summary of the conversation so far (earlier messages 
 
 /// The note [transcript_within] puts in when it had to leave out the oldest messages.
 pub const EARLIER_LEFT_OUT: &str = "[earlier messages left out: too many to summarise at once]";
+
+/// A summary cut off at the output limit is kept only when this much of it survives after dropping the partial
+/// trailing section.
+const MIN_SALVAGEABLE_SUMMARY_CHARS: usize = 500;
+
+/// Margin added to a model's reply budget when deriving the reserve that compaction leaves for the next answer.
+pub const OUTPUT_RESERVE_SAFETY_TOKENS: u64 = 2_048;
+/// Ceiling on the derived reserve, as a share of the context window.
+pub const MAX_OUTPUT_RESERVE_WINDOW_RATIO: f64 = 0.25;
+/// Hard ceiling on any reserve, as a share of the window, so the compaction threshold stays reachable.
+pub const MAX_COMPACTION_RESERVE_WINDOW_RATIO: f64 = 0.5;
+/// Reserve used when the model publishes no reply budget.
+pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
+
+/// Drops the trailing partial section of a summary cut off at the output limit. `None` when too little survives
+/// to be worth keeping.
+pub fn salvage_truncated_summary(text: &str) -> Option<String> {
+    // Only split on a heading the summary template asks for, not a "## " inside the user's own text.
+    let headings = [
+        "Goal",
+        "User requirements and corrections",
+        "All user messages",
+        "Decisions",
+        "Work state",
+        "Files and code sections",
+        "Commands and test status",
+        "Errors and fixes",
+        "Next step",
+    ];
+    let last_section = headings.iter().filter_map(|h| text.rfind(&format!("\n## {h}"))).max();
+    let body = match last_section {
+        Some(at) if at > 0 => text[..at].trim_end(),
+        _ => text.trim_end(),
+    };
+    if body.chars().count() < MIN_SALVAGEABLE_SUMMARY_CHARS {
+        return None;
+    }
+    Some(format!("{body}\n\n[summary truncated: generation hit the token cap]"))
+}
+
+/// Room to leave for the next answer: the model's reply budget plus a safety margin, capped at a quarter of the
+/// window; the default when the model publishes no reply budget.
+pub fn derive_reserve_tokens(window: u64, output_budget: Option<u64>) -> u64 {
+    if window == 0 {
+        return 0;
+    }
+    let cap = ((window as f64 * MAX_OUTPUT_RESERVE_WINDOW_RATIO) as u64).max(1);
+    match output_budget {
+        Some(out) => out.saturating_add(OUTPUT_RESERVE_SAFETY_TOKENS).min(cap).max(1),
+        None => DEFAULT_RESERVE_TOKENS.min(cap).max(1),
+    }
+}
+
+/// The compaction threshold: never past the configured share of the window, and never leaving less than the
+/// reserve for the next reply. An explicitly asked budget is clamped to both.
+pub fn compaction_limit(window: u64, ratio: f64, asked: Option<u64>, output_budget: Option<u64>) -> u64 {
+    let ceiling = (window as f64 * ratio.clamp(0.1, 0.99)) as u64;
+    let hard_cap = ((window as f64 * MAX_COMPACTION_RESERVE_WINDOW_RATIO) as u64).max(1);
+    let reserve = derive_reserve_tokens(window, output_budget).min(hard_cap);
+    let limit = ceiling.min(window.saturating_sub(reserve));
+    asked.map_or(limit, |a| a.min(limit))
+}
 
 /// The longest task statement kept verbatim (a pasted log is not a task statement).
 const PINNED_ANCHOR_MAX_CHARS: usize = 8_000;
@@ -379,20 +443,112 @@ pub fn apply_pinned_anchors(summary: &str, messages: &[Message], previous_summar
     format_pinned_anchors(&anchors) + summary
 }
 
+/// Clips a running summary to `max_chars` keeping its start and end (the pinned block is at the start and the
+/// latest Work state/Next step at the end).
+fn clip_summary(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let head = (max_chars * 3) / 5;
+    let tail = max_chars.saturating_sub(head);
+    let head_end = text.char_indices().nth(head).map(|(i, _)| i).unwrap_or(text.len());
+    let tail_start = text.char_indices().nth(total - tail).map(|(i, _)| i).unwrap_or(text.len());
+    let omitted = text[head_end..tail_start].chars().count();
+    format!("{}\n\n[... {omitted} characters omitted ...]\n\n{}", &text[..head_end], &text[tail_start..])
+}
+
+/// Summarises an oversized history in chunks, carrying a running summary from one chunk to the next, instead of
+/// silently dropping the oldest messages when one summary request cannot hold them all.
+fn chunked_summary(provider: &dyn Provider, model: &str, ratio: f64, messages: &[Message], budget: u64) -> Result<String, String> {
+    // The running summary is sent with every later chunk, so it gets its own quarter of the budget and the
+    // transcript gets the rest; the summary is clipped to that share.
+    let summary_budget = (budget / 4).max(1);
+    let chunk_budget = (budget.saturating_sub(summary_budget) * 3 / 4).max(1);
+    let summary_chars = ((summary_budget as f64) * ratio.max(1.0)).max(1.0) as usize;
+    let target_chars = ((chunk_budget as f64) * ratio.max(1.0) * 0.8).max(1.0) as usize;
+    let mut chunks: Vec<&[Message]> = Vec::new();
+    let mut start = 0usize;
+    while start < messages.len() {
+        let mut end = start + 1;
+        let mut size = if messages[start].note { 0 } else { messages[start].size() + 32 };
+        // Grow while the actual transcript (framing included) still fits without leaving anything out.
+        while end < messages.len() {
+            let next = if messages[end].note { 0 } else { messages[end].size() + 32 };
+            if size + next > target_chars {
+                break;
+            }
+            if transcript_within(&messages[start..end + 1], chunk_budget, ratio).contains(EARLIER_LEFT_OUT) {
+                break;
+            }
+            size += next;
+            end += 1;
+        }
+        // If framing still pushes it over, shrink until the transcript fits; a single huge message is clipped.
+        while end > start + 1 && transcript_within(&messages[start..end], chunk_budget, ratio).contains(EARLIER_LEFT_OUT) {
+            end = start + (end - start) / 2;
+        }
+        chunks.push(&messages[start..end]);
+        start = end;
+    }
+    let mut summary = String::new();
+    for chunk in chunks {
+        let text = transcript_within(chunk, chunk_budget, ratio);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let prompt = if summary.is_empty() {
+            format!("<transcript>\n{text}\n</transcript>\n\nSummarise the transcript above under the headings you were given.")
+        } else {
+            let kept = clip_summary(&summary, summary_chars);
+            format!(
+                "<previous-summary>\n{kept}\n</previous-summary>\n\n<transcript>\n{text}\n</transcript>\n\n\
+                 This transcript continues the session summarised above. Update the summary under the same headings, \
+                 keeping every still-relevant fact."
+            )
+        };
+        match provider.complete_summary(model, SUMMARY_PROMPT, &prompt) {
+            Ok(part) if !part.trim().is_empty() => summary = part,
+            Ok(_) => {
+                if summary.is_empty() {
+                    return Err("The summary was empty.".into());
+                }
+                break;
+            }
+            Err(e) => {
+                // Keep the summary built from earlier chunks: dropping it loses everything summarised so far.
+                if summary.is_empty() {
+                    return Err(e);
+                }
+                break;
+            }
+        }
+    }
+    Ok(summary)
+}
+
 /// Summarises everything but the newest `keep` characters with `model`, and says how many messages went into the summary.
 pub fn compact(provider: &dyn Provider, model: &str, ratio: f64, messages: &mut Vec<Message>, keep: usize) -> Result<usize, String> {
     let Some(cut) = cut_point(messages, keep) else { return Err("The conversation is too short to compact.".into()) };
     // The summary has to be written by this model, so what is sent must fit this model: half the window,
     // leaving room for the summary itself to come back.
     let window = crate::context::resolve(model, provider.context_length(model));
-    let text = transcript_within(&messages[..cut], window / 2, ratio);
-    let text = format!("<transcript>\n{text}\n</transcript>\n\nSummarise the transcript above under the headings you were given.");
+    let budget = window / 2;
+    let transcript_text = transcript_within(&messages[..cut], budget, ratio);
+    let previous_summary = messages.iter().find(|m| m.role == "user" && m.content.starts_with(SUMMARY)).map(|m| m.content.clone());
     // When the model cannot write the summary, one is put together from the messages themselves: compaction
     // that fails outright leaves the conversation too big to send at all.
-    let previous_summary = messages.iter().find(|m| m.role == "user" && m.content.starts_with(SUMMARY)).map(|m| m.content.clone());
-    let summary = match provider.complete(model, SUMMARY_PROMPT, &text) {
-        Ok(s) if !s.trim().is_empty() => crate::anomaly::sanitize_text(&s),
-        _ => fallback_summary(&messages[..cut]),
+    let summary = if transcript_text.contains(EARLIER_LEFT_OUT) {
+        match chunked_summary(provider, model, ratio, &messages[..cut], budget) {
+            Ok(s) if !s.trim().is_empty() => crate::anomaly::sanitize_text(&s),
+            _ => fallback_summary(&messages[..cut]),
+        }
+    } else {
+        let text = format!("<transcript>\n{transcript_text}\n</transcript>\n\nSummarise the transcript above under the headings you were given.");
+        match provider.complete_summary(model, SUMMARY_PROMPT, &text) {
+            Ok(s) if !s.trim().is_empty() => crate::anomaly::sanitize_text(&s),
+            _ => fallback_summary(&messages[..cut]),
+        }
     };
     let summary = apply_pinned_anchors(&summary, &messages[..cut], previous_summary.as_deref());
     let mut next = vec![Message::user(format!(
@@ -433,6 +589,8 @@ pub fn fit(provider: &dyn Provider, model: &str, messages: &mut Vec<Message>, me
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::Reply;
+    use crate::llm::Request;
 
     #[test]
     fn tool_results_keep_their_start_and_end() {
@@ -465,6 +623,94 @@ mod tests {
     fn a_note_from_bla_is_not_the_task_statement() {
         let messages = vec![Message::note("GOAL: do a thing"), Message::user("the real task")];
         assert_eq!(extract_pinned_user_messages(&messages), vec!["the real task".to_string()]);
+    }
+
+    struct Fake {
+        reply: Message,
+        finish: &'static str,
+        context: Option<u64>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Provider for Fake {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn stream(&self, request: &Request, on: &mut dyn FnMut(crate::llm::Delta), _cancel: &std::sync::atomic::AtomicBool) -> Result<Reply, String> {
+            let last = request.messages.last().map(|m| m.content.clone()).unwrap_or_default();
+            self.calls.lock().unwrap().push(last);
+            on(crate::llm::Delta::Text(&self.reply.content));
+            Ok(Reply { message: self.reply.clone(), usage: None, finish: self.finish.into() })
+        }
+        fn models(&self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn context_length(&self, _model: &str) -> Option<u64> {
+            self.context
+        }
+    }
+
+    fn fake_messages() -> Vec<Message> {
+        vec![Message::user("fix the parser"), Message::assistant_text("reading"), Message::user("now the tests"), Message::assistant_text("done")]
+    }
+
+    #[test]
+    fn a_truncated_summary_is_salvaged_when_enough_survives() {
+        let long = format!("## Goal\n{}\n\n## Work state\npartial section", "x".repeat(600));
+        let salvaged = salvage_truncated_summary(&long).expect("a usable prefix survives");
+        assert!(salvaged.contains("## Goal"));
+        assert!(salvaged.ends_with("[summary truncated: generation hit the token cap]"));
+        assert!(!salvaged.contains("partial section"));
+        assert!(salvage_truncated_summary("## Goal\nshort").is_none());
+    }
+
+    #[test]
+    fn a_truncated_summary_reply_is_kept_by_compact() {
+        let long = format!("## Goal\n{}\n\n## Work state\npartial section", "x".repeat(600));
+        let fake = Fake { reply: Message::assistant_text(&long), finish: "length", context: None, calls: Default::default() };
+        let mut messages = fake_messages();
+        compact(&fake, "m", 4.0, &mut messages, 0).unwrap();
+        let summary = &messages[0].content;
+        assert!(summary.contains("summary truncated"), "{summary}");
+        assert!(summary.contains("fix the parser"), "pinned task stays");
+    }
+
+    #[test]
+    fn a_summary_that_tried_to_call_a_tool_falls_back() {
+        let mut reply = Message::assistant_text("## Goal\nfine");
+        reply.tool_calls = vec![Default::default()];
+        let fake = Fake { reply, finish: "tool_calls", context: None, calls: Default::default() };
+        let mut messages = fake_messages();
+        compact(&fake, "m", 4.0, &mut messages, 0).unwrap();
+        assert!(messages[0].content.contains("Written without the model"), "{}", messages[0].content);
+    }
+
+    #[test]
+    fn an_oversized_history_is_summarised_in_chunks_instead_of_dropped() {
+        let mut messages = vec![Message::user("task")];
+        for i in 0..16 {
+            messages.push(Message::assistant_text(&format!("assistant {i} {}", "y".repeat(2000))));
+            messages.push(Message::user(&format!("user {i} {}", "z".repeat(2000))));
+        }
+        let fake = Fake { reply: Message::assistant_text("## Goal\nkeep going"), finish: "stop", context: Some(2000), calls: Default::default() };
+        let mut copy = messages.clone();
+        compact(&fake, "m", 4.0, &mut copy, 0).unwrap();
+        let calls = fake.calls.lock().unwrap();
+        assert!(calls.len() > 1, "the history was split into several summary requests, got {}", calls.len());
+        assert!(calls.iter().all(|c| !c.contains("earlier messages left out")), "no chunk was silently dropped");
+        assert!(copy[0].content.contains("keep going"));
+    }
+
+    #[test]
+    fn the_threshold_leaves_room_for_the_next_reply() {
+        assert_eq!(derive_reserve_tokens(1_000_000, None), 16_384);
+        assert_eq!(derive_reserve_tokens(32_000, None), 8_000, "capped at a quarter of a small window");
+        assert_eq!(derive_reserve_tokens(1_000_000, Some(64_000)), 66_048);
+        // A 90% ratio would leave only 10% on a 200K model; a 32K reply budget raises the reserve above that.
+        assert_eq!(compaction_limit(200_000, 0.9, None, Some(32_000)), 165_952);
+        assert_eq!(compaction_limit(1_000_000, 0.75, None, None), 750_000);
+        assert_eq!(compaction_limit(1_000_000, 0.75, Some(500_000), None), 500_000);
+        assert_eq!(compaction_limit(100_000, 5.0, None, None), 83_616);
     }
 
     #[test]
