@@ -57,6 +57,12 @@ impl Message {
         Message { role: "user".into(), content: text.into(), note: true, harness: true, ..Default::default() }
     }
 
+    /// A harness reminder: sent as a mid-history `system` message where the server takes one, else wrapped in
+    /// `<system-reminder>` as a user message (see [crate::openai::system_reminder_fallback]).
+    pub fn reminder(text: impl Into<String>) -> Message {
+        Message { role: "system".into(), content: text.into(), note: true, harness: true, ..Default::default() }
+    }
+
     pub fn assistant_text(text: impl Into<String>) -> Message {
         Message { role: "assistant".into(), content: text.into(), ..Default::default() }
     }
