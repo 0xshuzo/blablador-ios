@@ -124,6 +124,9 @@ impl State {
             let value = args[arg].as_str().or_else(|| if arg == "activeForm" { args["active_form"].as_str() } else { None });
             if let Some(v) = value {
                 let v = v.trim().to_string();
+                if field == "subject" && v.is_empty() {
+                    return Err("A task subject cannot be blank.".into());
+                }
                 let slot = match field {
                     "subject" => &mut next.subject,
                     "description" => &mut next.description,
@@ -154,7 +157,10 @@ impl State {
             let mut out = Vec::new();
             let mut take = |v: &Value| -> Result<(), String> {
                 match v {
-                    Value::Number(n) => out.push(n.as_u64().ok_or_else(|| format!("Invalid task id {n}."))? as u32),
+                    Value::Number(n) => {
+                        let raw = n.as_u64().ok_or_else(|| format!("Invalid task id {n}."))?;
+                        out.push(u32::try_from(raw).map_err(|_| format!("Invalid task id {raw}: out of range."))?);
+                    }
                     Value::String(s) => {
                         for word in s.split([',', ' ']) {
                             let word = word.trim().trim_start_matches('#');
@@ -176,7 +182,8 @@ impl State {
                     }
                 }
                 Value::String(_) | Value::Number(_) => take(&args[key])?,
-                _ => {}
+                Value::Null => {}
+                other => return Err(format!("Invalid task ids for {key}: {other}.")),
             }
             Ok(out)
         };
@@ -262,6 +269,10 @@ impl State {
         if !task.blocks.is_empty() {
             out.push_str(&format!("blocks: {}\n", task.blocks.iter().map(|b| format!("#{b}")).collect::<Vec<_>>().join(", ")));
         }
+        if !task.metadata.is_empty() {
+            let meta = serde_json::Value::Object(task.metadata.clone());
+            out.push_str(&format!("metadata: {meta}\n"));
+        }
         if !task.blocked_by.is_empty() {
             let open: Vec<String> = task.blocked_by.iter().filter(|b| state.find(**b).is_some_and(|x| x.status != "completed")).map(|b| format!("#{b}")).collect();
             out.push_str(&format!("blockedBy: {} (open: {})\n", task.blocked_by.iter().map(|b| format!("#{b}")).collect::<Vec<_>>().join(", "), if open.is_empty() { "none".into() } else { open.join(", ") }));
@@ -271,11 +282,11 @@ impl State {
 }
 
 fn id_arg(args: &Value) -> Option<u32> {
-    args.get("taskId")
-        .or_else(|| args.get("task_id"))
-        .or_else(|| args.get("id"))
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().trim_start_matches('#').parse().ok())))
-        .map(|n| n as u32)
+    args.get("taskId").or_else(|| args.get("task_id")).or_else(|| args.get("id")).and_then(|v| match v {
+        Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
+        Value::String(s) => s.trim().trim_start_matches('#').parse::<u32>().ok(),
+        _ => None,
+    })
 }
 
 fn mentions_verification(tasks: &[Task]) -> bool {
@@ -458,7 +469,9 @@ impl Tasks {
     fn sync_tasks(&self, messages: &[Message]) {
         let results: std::collections::HashMap<&str, &str> =
             messages.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|id| (id, m.content.as_str()))).collect();
+        let compacted = messages.iter().any(|m| m.role == "user" && m.content.starts_with(blablador_engine::compaction::SUMMARY));
         let mut fresh = State::default();
+        let mut saw_task_call = false;
         for m in messages.iter() {
             for c in &m.tool_calls {
                 let tool = blablador_engine::calls::meant_tool(&c.name);
@@ -475,17 +488,26 @@ impl Tasks {
                     continue;
                 }
                 let Ok(args) = blablador_engine::calls::parse_arguments(&c.arguments) else { continue };
+                saw_task_call = true;
                 if tool == "task_create" {
                     let _ = fresh.create(&args);
                 } else if let Some(id) = id_arg(&args) {
                     let _ = fresh.update(id, &args);
+                    if result.contains("All tasks are completed, but none of them is a verification step") {
+                        fresh.nudged = true;
+                    }
                 }
             }
         }
         let mut state = self.state.lock().unwrap();
-        state.tasks = fresh.tasks;
-        state.hwm = fresh.hwm;
-        state.round = fresh.round;
+        // Compaction can summarise away the task calls and their results: an empty replay over a compacted
+        // history must not wipe the live task list.
+        if saw_task_call || !(compacted && !state.tasks.is_empty()) {
+            state.tasks = fresh.tasks;
+            state.hwm = fresh.hwm;
+            state.round = fresh.round;
+            state.nudged = fresh.nudged;
+        }
         state.replayed = true;
     }
 
