@@ -34,9 +34,11 @@ Only the newest release of each app receives fixes. Update through the app, the 
 Dependency and secret checks run in CI and can be run locally:
 
 - `python3 scripts/check-supply-chain.py` (also part of `make lint`) verifies that workflow actions are pinned to
-  full commit SHAs, every `cargo` command in a workflow passes `--locked`, every `Cargo.toml` has a committed
-  `Cargo.lock` and no wildcard or git dependencies, the Android Gradle lockfile exists, `Package.swift` has no
-  remote packages and the web asset licenses are present.
+  full commit SHAs, every `cargo` command in a workflow passes `--locked` (except the Xbox UWP build with `-Z build-std`, whose
+  standard-library crates are not in its lockfile), every `Cargo.toml` has a committed `Cargo.lock` and no wildcard
+  or git dependencies (including `[patch]`/`[replace]` tables), the Android Gradle lockfile exists, `Package.swift`
+  has no remote packages and the web asset licenses are present. The script needs Python 3.11+ for `tomllib`; on
+  older Python it falls back to a lighter wildcard/git scan.
 - `.github/workflows/security.yml` runs gitleaks (pinned release, checksum verified) over the full git history and
   the tracked tree; reviewed false positives live in `.gitleaks.toml`.
 - `.github/workflows/dependencies.yml` runs osv-scanner over every lockfile; reviewed unmaintained notices and
