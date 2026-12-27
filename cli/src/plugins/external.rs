@@ -155,6 +155,7 @@ impl Tool for ExternalTool {
                 is_error: r["is_error"].as_bool().unwrap_or(false),
                 images: Vec::new(),
                 shown: None,
+                timed_out: false,
             },
             Err(e) => ToolOutput::err(e),
         }

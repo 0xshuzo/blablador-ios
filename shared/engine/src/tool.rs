@@ -26,15 +26,17 @@ pub struct ToolOutput {
     /// A picture for the screen only, drawn under the call (one the tool made, such as generate_image's): the
     /// model is not sent it.
     pub shown: Option<String>,
+    /// The tool stopped the call at its timeout (structured signal, not guessed from output text).
+    pub timed_out: bool,
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> ToolOutput {
-        ToolOutput { content: content.into(), is_error: false, images: Vec::new(), shown: None }
+        ToolOutput { content: content.into(), is_error: false, images: Vec::new(), shown: None, timed_out: false }
     }
 
     pub fn err(content: impl Into<String>) -> ToolOutput {
-        ToolOutput { content: content.into(), is_error: true, images: Vec::new(), shown: None }
+        ToolOutput { content: content.into(), is_error: true, images: Vec::new(), shown: None, timed_out: false }
     }
 }
 

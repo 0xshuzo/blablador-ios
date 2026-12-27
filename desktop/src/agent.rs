@@ -166,7 +166,14 @@ impl Tool for AppTool {
 fn output(result: anyhow::Result<String>) -> ToolOutput {
     match result {
         Ok(text) => ToolOutput::ok(text),
-        Err(error) => ToolOutput::err(format!("{error:#}")),
+        Err(error) => {
+            let text = format!("{error:#}");
+            let mut out = ToolOutput::err(text.clone());
+            if text.contains("didn't finish within") {
+                out.timed_out = true;
+            }
+            out
+        }
     }
 }
 
@@ -847,7 +854,7 @@ pub fn app_tools(
             kind: Kind::Exec,
             subject: None,
             run: Box::new(move |a| match h.block_on(library.call(&t, a)) {
-                Ok((text, failed)) => ToolOutput { content: text, is_error: failed, images: Vec::new(), shown: None },
+                Ok((text, failed)) => ToolOutput { content: text, is_error: failed, images: Vec::new(), shown: None, timed_out: false },
                 Err(error) => ToolOutput::err(format!("{error:#}")),
             }),
         }));

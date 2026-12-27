@@ -99,7 +99,11 @@ impl Tool for Bash {
             Some(Some(0)) => ToolOutput::ok(if out.is_empty() { "(no output)".into() } else { out }),
             Some(Some(code)) => ToolOutput::err(format!("{out}\n[exit code {code}]").trim_start().to_string()),
             Some(None) => ToolOutput::err(format!("{out}\n[stopped]").trim_start().to_string()),
-            None if timed_out => ToolOutput::err(format!("{out}\n[stopped after {seconds} s]").trim_start().to_string()),
+            None if timed_out => {
+                let mut o = ToolOutput::err(format!("{out}\n[stopped after {seconds} s]").trim_start().to_string());
+                o.timed_out = true;
+                o
+            }
             None => ToolOutput::err(format!("{out}\n[stopped by the user]").trim_start().to_string()),
         }
     }

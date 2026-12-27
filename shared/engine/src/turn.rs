@@ -228,39 +228,102 @@ fn repeat_observe() -> bool {
     repeat_observe_on(std::env::var("BLA_REPEAT_GUARD_OBSERVE").ok().as_deref())
 }
 
-fn normalize_command(command: &str) -> String {
-    command.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Splits a shell command on unquoted whitespace, keeping quoted segments (with their quotes and spaces) inside
+/// one token.
+fn command_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in command.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            cur.push(c);
+            escaped = true;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' || c == '`' {
+                    quote = Some(c);
+                    cur.push(c);
+                } else if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
-fn is_option_token(token: &str) -> bool {
-    let mut chars = token.chars();
-    match (chars.next(), chars.next()) {
-        (Some('-'), Some(c)) if c.is_ascii_alphabetic() => chars.all(|c| c.is_ascii_alphanumeric() || c == '-'),
+fn has_quote(token: &str) -> bool {
+    token.chars().any(|c| c == '\'' || c == '"' || c == '`')
+}
+
+/// Options that take a value for a known command; only these fold the pure number after them. A flag such as
+/// `cat -n` or `grep -i` does not.
+fn value_taking_option(command: &str, option: &str) -> bool {
+    match command {
+        "head" | "tail" => matches!(option, "-n" | "-c" | "--lines" | "--bytes"),
+        "grep" | "egrep" | "fgrep" | "rg" => {
+            matches!(option, "-m" | "-A" | "-B" | "-C" | "--max-count" | "--context" | "--after-context" | "--before-context")
+        }
+        "sort" => matches!(option, "-k" | "-t"),
+        "cut" => matches!(option, "-f" | "-d" | "-b" | "-c"),
+        "find" => matches!(option, "-maxdepth" | "-mindepth" | "-mtime" | "-mmin"),
+        "kill" => matches!(option, "-s" | "-n"),
+        "timeout" => true,
         _ => false,
     }
 }
 
 /// Folds volatile digits in a command so parameterised repeats count as the same call: `/tmp/build116.go` ->
-/// `/tmp/build#.go`, `head -n 50` -> `head -n #`, `sleep 5` -> `sleep #`. Quoted tokens, redirections and plain
-/// positional numbers are left alone, so a different real argument is still a different call.
-pub fn templateize_command(norm_cmd: &str) -> String {
-    if norm_cmd.is_empty() {
+/// `/tmp/build#.go`, `head -n 50` -> `head -n #`, `sleep 5` -> `sleep #`. Quoted tokens (including their spaces),
+/// redirections, sed-style expressions and positional numbers are left alone, so distinct commands stay distinct.
+pub fn templateize_command(command: &str) -> String {
+    let tokens = command_tokens(command);
+    if tokens.is_empty() {
         return String::new();
     }
-    let tokens: Vec<&str> = norm_cmd.split(' ').collect();
+    let cmd = tokens[0].rsplit('/').next().unwrap_or(&tokens[0]).to_string();
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     for (i, token) in tokens.iter().enumerate() {
-        let token = *token;
-        let quoted = token.starts_with(['\'', '"', '`']);
-        let redirect = !token.is_empty() && token.chars().any(|c| "><&;|".contains(c)) && token.chars().all(|c| c.is_ascii_digit() || "><&;|".contains(c));
+        if has_quote(token) {
+            out.push(token.clone());
+            continue;
+        }
+        let redirect = token.chars().any(|c| "><&;|".contains(c)) && token.chars().all(|c| c.is_ascii_digit() || "><&;|".contains(c));
         let has_digit = token.chars().any(|c| c.is_ascii_digit());
-        if quoted || redirect || !has_digit {
-            out.push(token.to_string());
+        if redirect || !has_digit {
+            out.push(token.clone());
             continue;
         }
         if token.chars().all(|c| c.is_ascii_digit()) {
-            let prev = if i > 0 { tokens[i - 1] } else { "" };
-            out.push(if is_option_token(prev) || prev == "sleep" { "#".to_string() } else { token.to_string() });
+            let prev = if i > 0 { tokens[i - 1].as_str() } else { "" };
+            let fold = prev == "sleep" || (prev.starts_with('-') && value_taking_option(&cmd, prev));
+            out.push(if fold { "#".to_string() } else { token.clone() });
+            continue;
+        }
+        // A sed-style expression (s/1/2/) is not a path: leave tokens containing '/' alone unless they look like a path.
+        if token.contains('/') && !(token.starts_with('/') || token.starts_with("./") || token.starts_with("../")) {
+            out.push(token.clone());
             continue;
         }
         let mut folded = String::new();
@@ -307,7 +370,8 @@ fn call_key(call: &ToolCall) -> String {
             format!("readonly\u{0}{tool}\u{0}{}", parts.join("&"))
         }
         _ => {
-            let canonical = crate::calls::parse_arguments(&call.arguments).map(|v| v.to_string()).unwrap_or_else(|_| call.arguments.split_whitespace().collect::<String>());
+            let canonical =
+                crate::calls::parse_arguments(&call.arguments).map(|v| v.to_string()).unwrap_or_else(|_| call.arguments.split_whitespace().collect::<String>());
             format!("{}\u{0}{canonical}", call.name)
         }
     }
@@ -697,7 +761,25 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
             let blocked_count = repeats.keys.get(&key).filter(|state| state.count >= REPEAT_BLOCK_AT).map(|state| state.count);
             if let Some(count) = blocked_count {
                 if observe {
+                    // Simulate the block bookkeeping without blocking or injecting: the call still runs, but its
+                    // output is not counted as a new run, and reflection/fuse would-be events are logged.
                     eprintln!("[repeat-guard][observe] tag=block tool={} count={} args={}", call.name, count, crate::util::clip(&call.arguments, 120));
+                    let blocked_times = {
+                        let state = repeats.keys.get_mut(&key).expect("just checked");
+                        state.blocked += 1;
+                        state.blocked
+                    };
+                    if blocked_times >= 2 && !repeats.keys.get(&key).is_some_and(|s| s.reflected) && repeats.reflects < REPEAT_MAX_REFLECTS {
+                        if let Some(s) = repeats.keys.get_mut(&key) {
+                            s.reflected = true;
+                        }
+                        repeats.reflects += 1;
+                        eprintln!("[repeat-guard][observe] tag=reflection tool={} blocked_times={blocked_times}", call.name);
+                    }
+                    if blocked_times >= REPEAT_BLOCK_MAX {
+                        eprintln!("[repeat-guard][observe] tag=fuse tool={} blocked_times={blocked_times}", call.name);
+                    }
+                    blocked[index] = true;
                 } else {
                     let blocked_times = {
                         let state = repeats.keys.get_mut(&key).expect("just checked");
@@ -808,11 +890,12 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
     for (index, (call, output)) in calls.iter().zip(outputs).enumerate() {
         let images = output.as_ref().map(|o| o.images.clone()).unwrap_or_default();
         let failed = output.as_ref().is_some_and(|o| o.is_error);
+        let timed_out = output.as_ref().is_some_and(|o| o.timed_out);
         if !failed && matches!(crate::calls::meant_tool(&call.name).as_str(), "edit" | "write") {
             progress = true;
         }
         let mut content = match output {
-            Some(o) if o.is_error && !o.content.starts_with("Error") => format!("Error: {}", o.content),
+            Some(o) if o.is_error && !o.content.starts_with("Error") && !o.content.trim_start().starts_with('{') => format!("Error: {}", o.content),
             Some(o) => o.content,
             None => "Cancelled by the user.".into(),
         };
@@ -863,20 +946,21 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
                     content.push_str(&text);
                 }
             }
-            // A command that runs into its timeout twice is a stuck approach, not a slow one.
-            if crate::calls::meant_tool(&call.name) == "bash" && content.contains("[stopped after ") {
-                repeats.timeouts += 1;
-                if repeats.timeouts >= TIMEOUT_REPEAT_AT && !repeats.timeout_reminded && repeats.injects < REPEAT_MAX_INJECTS {
-                    repeats.timeout_reminded = true;
-                    repeats.injects += 1;
-                    if observe {
-                        eprintln!("[repeat-guard][observe] tag=timeout count={}", repeats.timeouts);
-                    } else {
-                        content.push_str(
-                            "\n\n[A command has timed out twice this turn. The command or the approach is probably wrong: do not \
-                             run it again unchanged — change the command, narrow the scope, or tell the user what is blocking it.]",
-                        );
-                    }
+        }
+        // A command that runs into its timeout twice is a stuck approach, not a slow one. Uses the tool's own
+        // timeout signal (not a substring of output) and applies to exempt commands too.
+        if timed_out && !guard_off {
+            repeats.timeouts += 1;
+            if repeats.timeouts >= TIMEOUT_REPEAT_AT && !repeats.timeout_reminded && repeats.injects < REPEAT_MAX_INJECTS {
+                repeats.timeout_reminded = true;
+                repeats.injects += 1;
+                if observe {
+                    eprintln!("[repeat-guard][observe] tag=timeout count={}", repeats.timeouts);
+                } else {
+                    content.push_str(
+                        "\n\n[A command has timed out twice this turn. The command or the approach is probably wrong: do not \
+                         run it again unchanged — change the command, narrow the scope, or tell the user what is blocking it.]",
+                    );
                 }
             }
         }
@@ -1116,9 +1200,15 @@ mod tests {
         assert_eq!(templateize_command("sleep 5"), "sleep #");
         assert_eq!(templateize_command("./migrate.sh 4"), "./migrate.sh 4");
         assert_eq!(templateize_command("sed -n '10,20p' x"), "sed -n '10,20p' x");
-        assert_eq!(templateize_command("sed -n '10,20p' x"), "sed -n '10,20p' x");
         assert_ne!(templateize_command("sed -n '10p' x"), templateize_command("sed -n '20p' x"));
         assert_eq!(templateize_command("echo 2>&1"), "echo 2>&1");
+        // Flags that take no value do not fold the following number, and sed expressions stay distinct.
+        assert_ne!(templateize_command("cat -n 1"), templateize_command("cat -n 2"));
+        assert_ne!(templateize_command("grep -i 1"), templateize_command("grep -i 2"));
+        assert_ne!(templateize_command("sed s/1/2/ x"), templateize_command("sed s/3/4/ x"));
+        // Quoted arguments keep their spaces and digits.
+        assert_ne!(templateize_command("grep \"foo 1\" f"), templateize_command("grep \"foo 2\" f"));
+        assert_ne!(templateize_command("echo \"a  b\""), templateize_command("echo \"a b\""));
         let a = ToolCall { id: "a".into(), name: "bash".into(), arguments: r#"{"command":"head -n 50 file1"}"#.into() };
         let b = ToolCall { id: "b".into(), name: "bash".into(), arguments: r#"{"command":"head   -n  60  file2"}"#.into() };
         assert_eq!(call_key(&a), call_key(&b));
@@ -1136,8 +1226,7 @@ mod tests {
         let blocked: Vec<&str> =
             host.messages.iter().filter(|m| m.role == "tool" && m.content.contains("DUPLICATE_CALL_BLOCKED")).map(|m| m.content.as_str()).collect();
         assert!(blocked.len() >= 2, "blocked calls carry a JSON reason: {:?}", blocked);
-        let raw = blocked[0].strip_prefix("Error: ").unwrap_or(blocked[0]);
-        let reason: Value = serde_json::from_str(raw).expect("block reason is JSON");
+        let reason: Value = serde_json::from_str(blocked[0]).expect("block reason is JSON without an Error prefix");
         assert_eq!(reason["error"], "DUPLICATE_CALL_BLOCKED");
         assert_eq!(reason["tool"], "echo");
         assert!(reason["blocked_times"].as_u64().unwrap() >= 1);
@@ -1206,7 +1295,9 @@ mod tests {
                 Kind::Exec
             }
             fn run(&self, args: &Value, _ctx: &ToolCtx) -> ToolOutput {
-                ToolOutput::err(format!("out\n[stopped after {} s]", args["n"].as_u64().unwrap_or(1)))
+                let mut out = ToolOutput::err(format!("out\n[stopped after {} s]", args["n"].as_u64().unwrap_or(1)));
+                out.timed_out = true;
+                out
             }
         }
         let provider = Script {
