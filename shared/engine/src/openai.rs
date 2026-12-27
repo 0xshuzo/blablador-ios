@@ -470,6 +470,10 @@ impl Provider for OpenAi {
         crate::context::from_entry(&self.entry(model)?)
     }
 
+    fn output_tokens(&self, model: &str) -> Option<u64> {
+        crate::context::output_tokens_from_entry(&self.entry(model)?)
+    }
+
     /// What `/models` says is behind this name: Blablador's aliases and long names have a `root`, the model itself
     /// (`alias-fast` is `openai/gpt-oss-120b`).
     fn model_root(&self, model: &str) -> Option<String> {

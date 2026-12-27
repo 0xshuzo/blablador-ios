@@ -162,6 +162,9 @@ impl Provider for OpenAi {
     fn context_length(&self, model: &str) -> Option<u64> {
         self.inner.context_length(model)
     }
+    fn output_tokens(&self, model: &str) -> Option<u64> {
+        self.inner.output_tokens(model)
+    }
     fn takes_reasoning(&self, model: &str) -> bool {
         self.inner.takes_reasoning(model)
     }

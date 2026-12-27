@@ -207,6 +207,11 @@ pub fn from_table(model: &str) -> Option<u64> {
 }
 
 /// The window: the endpoint's word, else the table, else Hermes' 256K.
+/// The reply budget a model entry publishes (`max_output_tokens`, `max_completion_tokens` or `max_tokens`).
+pub fn output_tokens_from_entry(entry: &Value) -> Option<u64> {
+    ["max_output_tokens", "max_completion_tokens", "max_tokens"].iter().find_map(|k| entry.get(*k).and_then(|v| v.as_u64()).filter(|n| *n > 0))
+}
+
 pub fn resolve(model: &str, reported: Option<u64>) -> u64 {
     reported.or_else(|| from_table(model)).unwrap_or(FALLBACK)
 }

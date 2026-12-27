@@ -290,10 +290,15 @@ impl Settings {
     }
 
     /// The budget actually applied: never more than this share of what the model itself can hold, so a
-    /// window set on a large model cannot survive a switch to a small one.
+    /// window set on a large model cannot survive a switch to a small one, and never leaving less than the
+    /// reserve the next reply needs (derived from the model's published output budget when it has one).
+    pub fn compact_limit_with_output(&self, model_window: u64, output_budget: Option<u64>) -> u64 {
+        blablador_engine::compaction::compaction_limit(model_window, self.auto_compact_ratio, self.compact_window(), output_budget)
+    }
+
+    /// As [Settings::compact_limit_with_output], with no reply budget known.
     pub fn compact_limit(&self, model_window: u64) -> u64 {
-        let ceiling = (model_window as f64 * self.auto_compact_ratio.clamp(0.1, 0.99)) as u64;
-        self.compact_window().map_or(ceiling, |asked| asked.min(ceiling))
+        self.compact_limit_with_output(model_window, None)
     }
 
     pub fn load(cwd: &Path) -> Result<Settings, String> {
@@ -499,7 +504,7 @@ mod tests {
     #[test]
     fn a_silly_ratio_cannot_switch_compaction_off_or_overflow_the_window() {
         let greedy: Settings = serde_json::from_value(json!({"autoCompactRatio": 5.0})).unwrap();
-        assert_eq!(greedy.compact_limit(100_000), 99_000, "never past what the model holds");
+        assert_eq!(greedy.compact_limit(100_000), 83_616, "never past the window minus room for the next reply");
         let tiny: Settings = serde_json::from_value(json!({"autoCompactRatio": 0.0})).unwrap();
         assert_eq!(tiny.compact_limit(100_000), 10_000, "still leaves a usable budget");
     }
