@@ -81,7 +81,10 @@ impl Guard {
 
 fn bad_chars_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\u{FFFD}|\x00|Ã[\u{0080}-\u{00BF}]|Â[\u{0080}-\u{00BF}]|â€|ð[\u{0080}-\u{00BF}]|ï¿½").expect("bad-char regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"\u{FFFD}|\x00|Ã[\u{0080}-\u{00BF}]|Â[\u{0080}-\u{00BF}]|â€[\u{0080}-\u{00BF}\u{2018}-\u{2026}\u{2122}]|ð[\u{0080}-\u{00BF}]|ï¿½")
+            .expect("bad-char regex")
+    })
 }
 
 fn newline_run_re() -> &'static Regex {
@@ -218,15 +221,18 @@ pub fn detect_unit_run(text: &str) -> bool {
                 break;
             }
             let pattern = &chars[start..start + unit];
+            // A whitespace run (indentation) or a divider of - = / is not spam: skip before scanning repeats.
+            let ignorable = |c: char| c.is_whitespace() || c == '-' || c == '=' || c == '/';
+            if pattern.iter().all(|c| ignorable(*c)) {
+                continue;
+            }
             let mut repeats = 1;
             let mut pos = start + unit;
             while pos + unit <= chars.len() && &chars[pos..pos + unit] == pattern {
                 repeats += 1;
                 pos += unit;
             }
-            // A whitespace run (indentation) or a divider of - = / is not spam.
-            let ignorable = |c: char| c.is_whitespace() || c == '-' || c == '=' || c == '/';
-            if repeats >= 50 && unit * repeats >= 100 && !pattern.iter().all(|c| ignorable(*c)) {
+            if repeats >= 50 && unit * repeats >= 100 {
                 return true;
             }
         }
@@ -281,10 +287,27 @@ fn json_commands_re() -> &'static Regex {
 /// Whether the reply looks like a tool call written as text: a `[Tool call: …]` marker, a `<tool_call>` tag, or a
 /// JSON plan of commands that starts the reply.
 pub fn detect_toolcall_like(text: &str, _thinking: &str) -> bool {
-    if toolcall_bracket_re().is_match(text) || toolcall_xml_re().is_match(text) {
+    let visible = without_fences(text);
+    if toolcall_bracket_re().is_match(&visible) || toolcall_xml_re().is_match(&visible) {
         return true;
     }
     json_commands_re().is_match(text) && (text.trim_start().starts_with('{') || text.trim_start().starts_with('['))
+}
+
+/// The text with fenced code blocks removed: syntax shown as an example is not a tool call.
+fn without_fences(text: &str) -> String {
+    let mut out = String::new();
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if !fenced {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 fn action_intent_re() -> &'static Regex {
@@ -310,7 +333,7 @@ pub fn detect_premature_stop(text: &str) -> bool {
     if text.is_empty() || !action_intent_re().is_match(text) {
         return false;
     }
-    text.ends_with(':') || text.ends_with('：') || text.ends_with("...") || text.ends_with('…') || intent_tail_re().is_match(text) || text.chars().count() < 240
+    text.ends_with(':') || text.ends_with('：') || text.ends_with("...") || text.ends_with('…') || intent_tail_re().is_match(text)
 }
 
 /// A short line for the screen when a reply is asked for again, by detector tag.

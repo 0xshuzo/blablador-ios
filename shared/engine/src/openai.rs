@@ -282,6 +282,7 @@ impl StreamState {
                 reasoning: self.reasoning,
                 images: Vec::new(),
                 note: false,
+                harness: false,
             },
             usage: self.usage,
             finish: self.finish,

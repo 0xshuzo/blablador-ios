@@ -74,25 +74,38 @@ pub fn parse_arguments(raw: &str) -> Result<Value, String> {
 pub fn calls_in_text(text: &str, known: impl Fn(&str) -> bool) -> Option<(Vec<crate::llm::ToolCall>, String)> {
     const OPEN: &str = "<tool_call>";
     const CLOSE: &str = "</tool_call>";
+    let fences = fenced_ranges(text);
+    let inside_fence = |at: usize| fences.iter().any(|(start, end)| at >= *start && at < *end);
     let mut calls = Vec::new();
     let mut rest = String::new();
-    let mut left = text;
-    while let Some(start) = left.find(OPEN) {
-        rest.push_str(&left[..start]);
-        let after = &left[start + OPEN.len()..];
+    let mut pos = 0usize;
+    loop {
+        let mut search = pos;
+        let open = loop {
+            match text[search..].find(OPEN).map(|i| search + i) {
+                None => break None,
+                Some(at) if inside_fence(at) => search = at + OPEN.len(),
+                Some(at) => break Some(at),
+            }
+        };
+        let Some(open) = open else {
+            rest.push_str(&text[pos..]);
+            break;
+        };
+        rest.push_str(&text[pos..open]);
+        let after = &text[open + OPEN.len()..];
         // The last block may lack its closing tag when the reply ends with it.
-        let (inside, next) = match after.find(CLOSE) {
-            Some(end) => (&after[..end], &after[end + CLOSE.len()..]),
-            None => (after, ""),
+        let (inside, next_start) = match after.find(CLOSE) {
+            Some(end) => (&after[..end], open + OPEN.len() + end + CLOSE.len()),
+            None => (after, text.len()),
         };
         let (name, arguments) = text_call(inside.trim())?;
         if !known(&name) {
             return None;
         }
         calls.push(crate::llm::ToolCall { id: format!("call_{}_{}", calls.len(), crate::util::random_hex(8)), name, arguments: arguments.to_string() });
-        left = next;
+        pos = next_start;
     }
-    rest.push_str(left);
     (!calls.is_empty()).then(|| (calls, rest.trim().to_string()))
 }
 

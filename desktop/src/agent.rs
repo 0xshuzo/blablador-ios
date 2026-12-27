@@ -273,6 +273,7 @@ pub struct Screen {
     reasoning_before: String,
     round_reasoning: String,
     round_done: bool,
+    streamed: bool,
     shown: Instant,
 }
 
@@ -282,7 +283,7 @@ impl Screen {
             let r = reply.lock().unwrap();
             (r.content.clone(), r.reasoning.clone())
         };
-        Screen { chat, events, reply, cancel, before, round: String::new(), reasoning_before, round_reasoning: String::new(), round_done: false, shown: Instant::now() - STREAM_INTERVAL }
+        Screen { chat, events, reply, cancel, before, streamed: false, round: String::new(), reasoning_before, round_reasoning: String::new(), round_done: false, shown: Instant::now() - STREAM_INTERVAL }
     }
 
     fn show(&mut self, force: bool) {
@@ -295,6 +296,17 @@ impl Screen {
     }
 
     /// A new model request's first words: what the last one wrote stays.
+    fn start_reply(&mut self) {
+        if let Ok(r) = self.reply.lock() {
+            self.before = r.content.clone();
+            self.reasoning_before = r.reasoning.clone();
+        }
+        self.round.clear();
+        self.round_reasoning.clear();
+        self.round_done = false;
+        self.streamed = false;
+    }
+
     fn start_round(&mut self) {
         if self.round_done {
             let r = self.reply.lock().unwrap();
@@ -318,6 +330,7 @@ impl Screen {
 
 impl EngineEvents for Screen {
     fn text(&mut self, text: &str) {
+        self.streamed = true;
         self.start_round();
         self.round.push_str(text);
         self.redraw();
@@ -325,6 +338,7 @@ impl EngineEvents for Screen {
     }
 
     fn thinking(&mut self, text: &str) {
+        self.streamed = true;
         self.start_round();
         self.round_reasoning.push_str(text);
         self.redraw();
@@ -337,6 +351,10 @@ impl EngineEvents for Screen {
     }
 
     fn discard_reply(&mut self) {
+        if !self.streamed {
+            return;
+        }
+        self.streamed = false;
         self.round.clear();
         self.round_reasoning.clear();
         self.round_done = false;

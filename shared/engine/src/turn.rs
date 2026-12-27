@@ -401,7 +401,7 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
                     length_think_retries += 1;
                     events.discard_reply();
                     events.notice("↻ The reply hit the output limit while thinking; asking for a visible answer.");
-                    host.push(Message::note(crate::anomaly::HINT_THINK_ONLY_LENGTH));
+                    host.push(Message::harness_note(crate::anomaly::HINT_THINK_ONLY_LENGTH));
                     guard = crate::anomaly::Guard::new();
                     continue;
                 }
@@ -410,7 +410,7 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
                     thinking_off_next = true;
                     events.discard_reply();
                     events.notice("↻ No visible answer yet; retrying once with reasoning off.");
-                    host.push(Message::note(crate::anomaly::HINT_THINKING_OFF));
+                    host.push(Message::harness_note(crate::anomaly::HINT_THINKING_OFF));
                     guard = crate::anomaly::Guard::new();
                     continue;
                 }
@@ -429,7 +429,7 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
             continuations += 1;
             events.notice("↻ The reply was cut off at the model's output limit; asking it to go on.");
             if calls.is_empty() {
-                host.push(Message::user(CUT_TEXT));
+                host.push(Message::harness_note(CUT_TEXT));
             }
             guard = crate::anomaly::Guard::new();
             length_think_retries = 0;
@@ -447,7 +447,7 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
             crate::anomaly::Check::Retry { hint, tag } if !last_step => {
                 events.discard_reply();
                 events.notice(&format!("↻ {}", crate::anomaly::notice_for(tag)));
-                host.push(Message::note(hint));
+                host.push(Message::harness_note(hint));
                 continue;
             }
             _ => {}
@@ -459,7 +459,7 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
             nudged = true;
             events.discard_reply();
             events.notice("↻ The model sent an empty reply; asking it again.");
-            host.push(Message::user(EMPTY_REPLY));
+            host.push(Message::harness_note(EMPTY_REPLY));
             continue;
         }
         if empty {

@@ -567,6 +567,9 @@ struct State {
     /// The items and answer length before the current model reply streamed, so a discarded reply takes back only
     /// what this reply added (not an earlier answer continued after a cut-off).
     reply_snapshot: Option<(usize, Option<usize>)>,
+    /// Whether the current reply streamed any text or thinking (a reply that streamed nothing must not erase the
+    /// previous answer when discarded).
+    reply_streamed: bool,
     question: Option<Question>,
     choice: Option<Choice>,
     /// First question line shown in the choice box when a long question needs scrolling.
@@ -673,6 +676,7 @@ impl State {
             queued: Vec::new(),
             steering: Vec::new(),
             reply_snapshot: None,
+            reply_streamed: false,
             question: None,
             choice: None,
             choice_scroll: 0,
@@ -1013,6 +1017,7 @@ impl Screen {
             queued: Vec::new(),
             steering: Vec::new(),
             reply_snapshot: None,
+            reply_streamed: false,
             question: None,
             choice: None,
             choice_scroll: 0,
@@ -1526,10 +1531,7 @@ impl Ui for Screen {
             v.feed(text);
         }
         self.with(|s| {
-            if s.reply_snapshot.is_none() {
-                let answer_len = s.items.last().filter(|i| i.kind == Kind::Answer).map(|i| i.text.len());
-                s.reply_snapshot = Some((s.items.len(), answer_len));
-            }
+            s.reply_streamed = true;
             if let Some(t) = s.last_mut(Kind::Thinking) {
                 t.done = true;
                 t.took = t.started.elapsed();
@@ -1548,12 +1550,7 @@ impl Ui for Screen {
     }
 
     fn thinking(&mut self, text: &str) {
-        self.with(|s| {
-            if s.reply_snapshot.is_none() {
-                let answer_len = s.items.last().filter(|i| i.kind == Kind::Answer).map(|i| i.text.len());
-                s.reply_snapshot = Some((s.items.len(), answer_len));
-            }
-        });
+        self.with(|s| s.reply_streamed = true);
         self.with(|s| match s.last_mut(Kind::Thinking) {
             Some(item) => item.text.push_str(text),
             None => {
@@ -1571,11 +1568,22 @@ impl Ui for Screen {
     }
 
     fn start_reply(&mut self) {
-        self.with(|s| s.reply_snapshot = None);
+        self.with(|s| {
+            // Capture the baseline before any delta: a reply that streams nothing must be a no-op when discarded.
+            let answer_len = s.items.last().filter(|i| i.kind == Kind::Answer).map(|i| i.text.len());
+            s.reply_snapshot = Some((s.items.len(), answer_len));
+            s.reply_streamed = false;
+        });
     }
 
     fn discard_reply(&mut self) {
         self.with(|s| {
+            let streamed = s.reply_streamed;
+            s.reply_streamed = false;
+            if !streamed {
+                s.reply_snapshot = None;
+                return;
+            }
             // The reply just streamed is being asked for again: take back only what this reply added (and
             // truncate an earlier answer it continued), leaving the conversation before it as it was.
             if let Some((len, answer_len)) = s.reply_snapshot.take() {
@@ -1587,10 +1595,6 @@ impl Ui for Screen {
                         item.text.truncate(n);
                         item.cache = None;
                     }
-                }
-            } else {
-                while matches!(s.items.last().map(|i| &i.kind), Some(Kind::Answer | Kind::Thinking)) {
-                    s.items.pop();
                 }
             }
             s.top = None;

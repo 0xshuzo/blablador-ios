@@ -229,8 +229,8 @@ pub fn serialize_tool_result(content: &str, head: usize, tail: usize) -> String 
 pub fn transcript(messages: &[Message], each: usize) -> String {
     let mut out = String::new();
     for m in messages {
-        // Notes from bla itself are not the user's words: the summary prompt says to leave them out.
-        if m.note {
+        // Only the harness's own hints are left out; mailbox reports from helpers are notes too and must stay.
+        if m.harness {
             continue;
         }
         match m.role.as_str() {
@@ -311,7 +311,7 @@ pub fn extract_pinned_user_messages(messages: &[Message]) -> Vec<String> {
         if !text.is_empty() && text.chars().count() <= PINNED_ANCHOR_MAX_CHARS {
             return vec![text.to_string()];
         }
-        return Vec::new();
+        // A blank or overlong first message (a pasted log) does not stop a later task statement being pinned.
     }
     Vec::new()
 }
@@ -368,7 +368,7 @@ pub fn format_pinned_anchors(anchors: &[String]) -> String {
 /// "All user messages" section instead.
 pub fn apply_pinned_anchors(summary: &str, messages: &[Message], previous_summary: Option<&str>) -> String {
     let mut anchors = parse_pinned_anchors(previous_summary);
-    if previous_summary.is_none() {
+    if anchors.is_empty() {
         for anchor in extract_pinned_user_messages(messages) {
             if !anchors.contains(&anchor) {
                 anchors.push(anchor);
@@ -469,10 +469,16 @@ mod tests {
 
     #[test]
     fn notes_are_left_out_of_the_transcript_and_head_tail_stay_in_budget() {
-        let messages = vec![Message::user("real task"), Message::note("internal hint"), Message::assistant_text("done")];
+        let messages = vec![
+            Message::user("real task"),
+            Message::harness_note("internal hint"),
+            Message::note("mail from helper: found the bug"),
+            Message::assistant_text("done"),
+        ];
         let text = transcript(&messages, 8000);
         assert!(text.contains("real task") && text.contains("done"));
-        assert!(!text.contains("internal hint"), "notes from bla are not user messages: {text}");
+        assert!(!text.contains("internal hint"), "harness hints are not user messages: {text}");
+        assert!(text.contains("mail from helper: found the bug"), "mailbox notes stay in the transcript: {text}");
         let long = "x".repeat(50_000);
         let text = transcript(&[Message::tool("c1", long)], 8000);
         assert!(text.len() <= 2_000 + 200, "head + tail fit the per-message budget: {}", text.len());
