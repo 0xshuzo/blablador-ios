@@ -15,6 +15,13 @@ data class WhatsNewItem(val icon: String, val title: String, val text: String, v
 
 object WhatsNew {
     val releases: List<Pair<String, List<WhatsNewItem>>> = listOf(
+        "4.2.3" to listOf(
+            WhatsNewItem("check", "Security hardening",
+                "Audit fixes across the apps and bla: fresh approval after outside content, sealed job logs, bounded " +
+                    "web, package and MCP parsing, stricter keychain and endpoint handling, and safer links."),
+            WhatsNewItem("key", "Private job logs",
+                "Background job logs are encrypted at rest, and old plaintext logs are sealed when bla starts."),
+        ),
         "4.2.2" to listOf(
             WhatsNewItem("check", "Audit security hardening",
                 "Audit extra files are read only when explicitly included, dotenv files are not swept in from folders, " +
