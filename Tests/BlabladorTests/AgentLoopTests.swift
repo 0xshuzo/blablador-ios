@@ -47,6 +47,16 @@ final class AgentLoopTests: XCTestCase {
         }
     }
 
+    /// Answers approval cards automatically for tests that intentionally repeat an outside-reading tool.
+    private func answerApprovals() -> Task<Void, Never> {
+        Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                if let approval = self?.store.commandApproval { self?.store.answerApproval(.once) }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+    }
+
     private func poll(_ condition: () -> Bool, timeout: TimeInterval = 10) async throws {
         let start = Date()
         while !condition() {
@@ -139,6 +149,8 @@ final class AgentLoopTests: XCTestCase {
     static let searchCall = #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"search_chats","arguments":"{\"query\":\"zebra\"}"}}]}}]}"#
 
     func testFinalRoundOfOnlyToolCallsIsAskedOnceMoreWithToolsRefused() async throws {
+        let approvals = answerApprovals()
+        defer { approvals.cancel() }
         let bodies = serve(Array(repeating: Self.sse([Self.searchCall]), count: 9)
             + [Self.sse([#"{"choices":[{"delta":{"content":"Found nothing."}}]}"#])])
         store.send("Find the zebra chat")
@@ -155,6 +167,8 @@ final class AgentLoopTests: XCTestCase {
     }
 
     func testOutOfToolRoundsWithoutAnAnswerEndsWithANoticeAndContinues() async throws {
+        let approvals = answerApprovals()
+        defer { approvals.cancel() }
         let bodies = serve([Self.sse([Self.searchCall])])
         store.send("Find the zebra chat")
         try await waitUntilIdle()

@@ -187,6 +187,8 @@ enum ChatsCommand {
                 return message
             }
             conversation.cliSession = chat.cliSession
+            // Imported or rewritten from bla: external text, so memory changes start refused.
+            conversation.memoryLocked = true
             if conversation.title.isEmpty { conversation.title = chat.title ?? "bla" }
             if let model = chat.model, !model.isEmpty { conversation.model = model }
             // The folder isn't taken from the caller: a chat's folder is where its agent may change files, and only
@@ -1430,20 +1432,20 @@ final class ChatStore: ObservableObject {
     /// A question from bla answering a chat (a proof): the same card, rules and "Allow for this chat" as a command
     /// in agent mode.
     func approveForBla(chat: UUID, name: String, summary: String, reason: String) async -> ApprovalChoice {
-        let allowed = await authorize("run_command", chat: chat, title: "bla wants to run \(name)", detail: [summary, reason].filter { !$0.isEmpty }.joined(separator: "\n\n"), icon: "terminal", confirm: "Run")
+        let allowed = await authorize("command", chat: chat, title: "bla wants to run \(name)", detail: [summary, reason].filter { !$0.isEmpty }.joined(separator: "\n\n"), icon: "terminal", confirm: "Run")
         return allowed ? .once : .deny
     }
 
     /// Whether a tool of this kind may run: by its rule in Settings → Permissions, the user's earlier "Allow for this
     /// chat", or by asking now.
-    private func authorize(_ kind: String, chat: UUID, title: String, detail: String, icon: String, confirm: String = "Allow") async -> Bool {
+    private func authorize(_ kind: String, chat: UUID, title: String, detail: String, icon: String, confirm: String = "Allow", force: Bool = false) async -> Bool {
         let permissions = ToolPermissions.shared
         switch permissions.rule(kind) {
         case .never: return false
-        case .allow: return true
+        case .allow: if !force { return true }
         case .ask: break
         }
-        if chatAllowed.contains("\(chat)|\(kind)") { return true }
+        if !force, chatAllowed.contains("\(chat)|\(kind)") { return true }
         if chat != currentID || !Self.appIsActive {
             Notifier.notify(title: "Blablador needs your OK", body: title, chat: chat)
         }
@@ -1461,12 +1463,21 @@ final class ChatStore: ObservableObject {
             Task { @MainActor in self.answer(id, .deny) }
         }
         guard !Task.isCancelled else { return false }
-        switch choice {
-        case .chat: chatAllowed.insert("\(chat)|\(kind)")
-        case .always: permissions.set(kind, .allow)
-        default: break
+        if !force {
+            switch choice {
+            case .chat: chatAllowed.insert("\(chat)|\(kind)")
+            case .always: permissions.set(kind, .allow)
+            default: break
+            }
         }
         return choice != .deny
+    }
+
+    /// Marks a chat as having read outside content immediately, so a cancelled turn cannot leave memory unlocked.
+    private func markOutside(_ chatID: UUID) {
+        guard let conversation = chat(chatID), !conversation.isEphemeral,
+              !library.memoryResumed.contains(chatID), conversation.memoryLocked != true else { return }
+        updateChat(chatID) { $0.memoryLocked = true }
     }
 
     /// The addresses this chat knows from somebody other than the model: what the user wrote (not the documents
@@ -1541,7 +1552,7 @@ final class ChatStore: ObservableObject {
     }
 
     /// Runs a tool of a connected MCP server after the user's OK, recording it as a step.
-    private func runMCPTool(_ tool: MCPTool, _ arguments: [String: Any], replyID: UUID, chatID: UUID) async -> (String, AgentStep.State) {
+    private func runMCPTool(_ tool: MCPTool, _ arguments: [String: Any], replyID: UUID, chatID: UUID, force: Bool) async -> (String, AgentStep.State) {
         let server = MCPLibrary.shared.server(tool.server)
         var step = AgentStep(tool: "mcp", title: "\(server?.name ?? "Server"): \(tool.name)")
         updateMessage(replyID) { $0.steps.append(step) }
@@ -1556,7 +1567,7 @@ final class ChatStore: ObservableObject {
             .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
         let permission = "mcp:\(tool.server):\(tool.name)"
         if ToolPermissions.shared.rule(permission) != .allow { updateMessage(replyID) { $0.status = "Waiting for approval…" } }
-        guard await authorize(permission, chat: chatID, title: "Let \(server?.name ?? "this server") use \(tool.name)?", detail: shown, icon: "puzzlepiece.extension") else {
+        guard await authorize(permission, chat: chatID, title: "Let \(server?.name ?? "this server") use \(tool.name)?", detail: shown, icon: "puzzlepiece.extension", force: force) else {
             finish(.denied, "Not run.")
             return ("The user declined this tool call. Ask what to do instead or continue without it.", .denied)
         }
@@ -1575,7 +1586,7 @@ final class ChatStore: ObservableObject {
     private var givenInstructions: [UUID: Set<String>] = [:]
 
     /// Runs one agent tool, recording it as a step, and returns the output for the model.
-    private func runAgentTool(_ name: String, _ arguments: [String: Any], in folder: URL, replyID: UUID, chatID: UUID) async -> (String, AgentStep.State) {
+    private func runAgentTool(_ name: String, _ arguments: [String: Any], in folder: URL, replyID: UUID, chatID: UUID, outsideContent: Bool) async -> (String, AgentStep.State) {
         var step = AgentStep(tool: name, title: AgentTools.title(for: name, arguments))
         updateMessage(replyID) { $0.steps.append(step) }
         func finish(_ state: AgentStep.State, _ detail: String) {
@@ -1613,7 +1624,9 @@ final class ChatStore: ObservableObject {
             }
             if name == "write_file" || name == "edit_file" {
                 let path = arguments["path"] as? String ?? ""
-                guard await authorize("files", chat: chatID, title: "\(name == "write_file" ? "Write" : "Edit") \(path)?", detail: String((arguments["content"] as? String ?? arguments["new_text"] as? String ?? "").prefix(2_000)), icon: "doc.badge.gearshape") else {
+                let detail = name == "write_file" ? (arguments["content"] as? String ?? "")
+                    : (arguments["old_text"] as? String ?? "") + "\n\n→\n\n" + (arguments["new_text"] as? String ?? "")
+                guard await authorize("files", chat: chatID, title: "\(name == "write_file" ? "Write" : "Edit") \(path)?", detail: detail, icon: "doc.badge.gearshape", force: outsideContent) else {
                     finish(.denied, "Not changed.")
                     return ("The user declined this change. Ask what to do instead or continue without it.", .denied)
                 }
@@ -2530,7 +2543,7 @@ final class ChatStore: ObservableObject {
                 if workspace == nil, call.name == WorkOnFolder.name, let path = chat(chatID)?.workspace {
                     let folder = URL(fileURLWithPath: path, isDirectory: true)
                     workspace = folder
-                    outsideContent = true
+                    outsideContent = true; markOutside(chatID)
                     tools.removeAll { ($0["function"] as? [String: Any])?["name"] as? String == WorkOnFolder.name }
                     tools += ToolPermissions.shared.filter(AgentTools.definitions)
                     if messages.first?["role"] as? String == "system" {
@@ -2606,9 +2619,7 @@ final class ChatStore: ObservableObject {
             let mcp = await MCPLibrary.shared.availableTools()
             var outside = true
             let started = Date()
-            // The user asked for this call again, address and all.
             var known = knownAddresses(conversation.id)
-            known.user(call.arguments.replacingOccurrences(of: "\\/", with: "/"))
             let (output, state) = await execute(call.tool, arguments, replyID: messageID, chatID: conversation.id, workspace: workspace, mcp: mcp, outsideContent: &outside, known: known)
             call.result = String(output.prefix(4_000))
             call.seconds = Date().timeIntervalSince(started)
@@ -2652,7 +2663,7 @@ final class ChatStore: ObservableObject {
             if let action = SystemActions.approval(name, arguments) { (title, detail) = action }
             if name == "drive_save" {
                 title = "Save “\(arguments["path"] as? String ?? "file")” to your Google Drive?"
-                detail = String((arguments["content"] as? String ?? "").prefix(1_500))
+                detail = arguments["content"] as? String ?? ""
             }
             if name == "schedule_task", let task = TaskScheduler.task(from: arguments) {
                 title = "Schedule “\(task.title)”?"
@@ -2662,7 +2673,10 @@ final class ChatStore: ObservableObject {
             if name.hasPrefix("create_") || name == "schedule_task" || ToolPermissions.shared.rule(kind) != .allow {
                 updateMessage(replyID) { $0.status = "Waiting for approval…" }
             }
-            guard await authorize(kind, chat: chatID, title: title, detail: detail, icon: icon) else {
+            let sensitive = ["run_python", "write_file", "edit_file", "search_chats", "calendar_list", "calendar_events",
+                             "find_free_time", "list_reminders", "find_contacts", "current_location", "set_timer", "list_timers",
+                             "cancel_timer", "set_alarm", "drive_search", "drive_read", "drive_save"].contains(name)
+            guard await authorize(kind, chat: chatID, title: title, detail: detail, icon: icon, force: outsideContent && sensitive) else {
                 return ("The user didn't allow \(name) (it can be changed in Settings → Permissions). Continue without it or ask what to do instead.", .denied)
             }
         }
@@ -2706,8 +2720,9 @@ final class ChatStore: ObservableObject {
             setWorkspace(folder, chat: chatID)
             return (WorkOnFolder.accepted(folder), .done)
         } else if let workspace, AgentTools.names.contains(name) {
-            outsideContent = true
-            return await runAgentTool(name, arguments, in: workspace, replyID: replyID, chatID: chatID)
+            let forceFiles = outsideContent
+            outsideContent = true; markOutside(chatID)
+            return await runAgentTool(name, arguments, in: workspace, replyID: replyID, chatID: chatID, outsideContent: forceFiles)
         } else if name == "use_skill", let skillName = arguments["name"] as? String {
             guard let skill = SkillLibrary.shared.skill(named: skillName) else { return ("There is no skill called \"\(skillName)\".", .failed) }
             updateMessage(replyID) { if !$0.skillsUsed.contains(skill.name) { $0.skillsUsed.append(skill.name) } }
@@ -2718,7 +2733,7 @@ final class ChatStore: ObservableObject {
             updateMessage(replyID) { $0.suggestedSkills.append(skill) }
             return ("The suggestion is shown to the user with a Save button; it is not saved until they press it. Don't repeat the instructions; mention it in one sentence.", .done)
         } else if name == "search_chats", !query.isEmpty {
-            outsideContent = true
+            outsideContent = true; markOutside(chatID)
             updateMessage(replyID) { $0.status = "Searching earlier chats…" }
             return (await ChatSearch.find(query, in: library.conversations, excluding: chatID, api: api), .done)
         } else if name == "remember", let fact = arguments["fact"] as? String, MemoryStore.shared.enabled {
@@ -2739,7 +2754,7 @@ final class ChatStore: ObservableObject {
             return ("Scheduled “\(task.title)”: \(task.scheduleText).\(next) The user can change it in Settings → Scheduled tasks.", .done)
         } else if ["drive_search", "drive_read", "drive_save"].contains(name) {
 #if os(macOS)
-            if name != "drive_save" { outsideContent = true }
+            if name != "drive_save" { outsideContent = true; markOutside(chatID) }
             updateMessage(replyID) { $0.status = name == "drive_save" ? "Saving to Google Drive…" : "Looking in Google Drive…" }
             do {
                 return (try await GoogleDrive.run(name, arguments), .done)
@@ -2754,7 +2769,7 @@ final class ChatStore: ObservableObject {
                 return ("The user turned off timers, alarms, Shortcuts and AppleScript in Settings, so \(name) was not run.", .denied)
             }
             // What a shortcut or script returns can be anything on the Mac (mail, messages, web pages).
-            if name == "run_shortcut" || name == "run_applescript" || name == "identify_song" { outsideContent = true }
+            if name == "run_shortcut" || name == "run_applescript" || name == "identify_song" { outsideContent = true; markOutside(chatID) }
             updateMessage(replyID) {
                 $0.status = name == "run_shortcut" ? "Running “\(arguments["name"] as? String ?? "")”…"
                     : name == "run_applescript" ? "Running AppleScript…"
@@ -2767,7 +2782,7 @@ final class ChatStore: ObservableObject {
                 return (error.localizedDescription, .failed)
             }
         } else if DeviceTools.names.contains(name) {
-            if !DeviceTools.writes.contains(name) { outsideContent = true }
+            if !DeviceTools.writes.contains(name) { outsideContent = true; markOutside(chatID) }
             updateMessage(replyID) { $0.status = name == "current_location" ? "Finding your location…" : name == "find_contacts" ? "Looking up contacts…" : DeviceTools.writes.contains(name) ? "Updating your calendar…" : "Checking your calendar…" }
             do {
                 return (try await DeviceTools.run(name, arguments), .done)
@@ -2775,7 +2790,7 @@ final class ChatStore: ObservableObject {
                 return (error.localizedDescription, .failed)
             }
         } else if name == "image_search", !query.isEmpty {
-            outsideContent = true
+            outsideContent = true; markOutside(chatID)
             updateMessage(replyID) { $0.status = "Searching pictures of “\(query)”" }
             do {
                 let images = try await WebSearch.searchImages(query)
@@ -2799,11 +2814,12 @@ final class ChatStore: ObservableObject {
                 return ("The file was not made: \(error.message)", .failed)
             }
         } else if name == "run_python", let code = arguments["code"] as? String, !code.isEmpty {
-            outsideContent = true
+            outsideContent = true; markOutside(chatID)
             return await runPython(code, replyID: replyID, chatID: chatID)
         } else if let tool = mcp.first(where: { $0.qualifiedName == name }) {
-            outsideContent = true
-            return await runMCPTool(tool, arguments, replyID: replyID, chatID: chatID)
+            let force = outsideContent
+            outsideContent = true; markOutside(chatID)
+            return await runMCPTool(tool, arguments, replyID: replyID, chatID: chatID, force: force)
         } else if name == "read_page", let address = arguments["url"] as? String {
             if outsideContent || known.read, !known.knows(address) {
                 updateMessage(replyID) { $0.status = "Waiting for approval…" }
@@ -2812,7 +2828,7 @@ final class ChatStore: ObservableObject {
                     return ("The user declined to open this page. Go on without it.", .denied)
                 }
             }
-            outsideContent = true
+            outsideContent = true; markOutside(chatID)
             updateMessage(replyID) { $0.status = "Reading \(URL(string: address)?.host() ?? address)…" }
             do {
                 let page = try await WebPage.read(address)
@@ -2830,7 +2846,7 @@ final class ChatStore: ObservableObject {
                 return ("Could not read the page: \(error.localizedDescription)", .failed)
             }
         } else if name == "web_search", !query.isEmpty {
-            outsideContent = true
+            outsideContent = true; markOutside(chatID)
             updateMessage(replyID) { $0.status = "Searching “\(query)”" }
             do {
                 let results = try await WebSearch.search(query, category: arguments["category"] as? String, timeRange: arguments["time_range"] as? String)
