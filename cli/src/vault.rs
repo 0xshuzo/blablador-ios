@@ -54,6 +54,12 @@ fn cipher() -> Option<&'static Aes256Gcm> {
     CIPHER.get()
 }
 
+/// Whether a line can be sealed now. Asked once for a batch of lines: without a key every line would
+/// otherwise ask the keyring again.
+pub fn can_seal() -> bool {
+    cipher().is_some()
+}
+
 /// A line for a log, sealed. Without a key the line goes in as it is rather than not at all.
 pub fn seal_line(line: &str) -> String {
     cipher().and_then(|cipher| seal_line_with(cipher, line)).unwrap_or_else(|| line.to_string())

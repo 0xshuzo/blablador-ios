@@ -104,25 +104,45 @@ pub fn clear_old_logs() {
     let keep = live_detached_logs();
     let dir = log_dir();
     let _ = clear_logs_keeping(&dir, LOG_MAX_AGE, &keep);
+    // Without a key, sealing would only wrap every line again on every start: leave the logs untouched.
+    if !crate::vault::can_seal() {
+        return;
+    }
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
-            seal_existing_log(&entry.path());
+            if entry.path().is_file() {
+                seal_existing_log(&entry.path(), true);
+            }
         }
     }
 }
 
 /// Seals one existing plaintext job log losslessly: each raw line becomes a sealed base64 line. Leaves sealed
-/// logs alone and is a no-op if there is no vault key.
-fn seal_existing_log(path: &Path) {
-    if crate::vault::file_is_sealed(path) {
+/// logs alone, and does nothing when `can_seal` is false (no vault key).
+fn seal_existing_log(path: &Path, can_seal: bool) {
+    if !can_seal || crate::vault::file_is_sealed(path) {
         return;
     }
     let Ok(raw) = std::fs::read(path) else { return };
     if raw.is_empty() {
         return;
     }
-    let mut out = Vec::with_capacity(raw.len() + 128);
+    // Lines written without a key (or migrated before) are already `B1:` records: unwrap them to the original
+    // bytes first, so a wrapper is never nested inside another and a file does not grow on every start.
+    let mut plain = Vec::with_capacity(raw.len());
     for chunk in raw.split_inclusive(|b| *b == b'\n') {
+        let line = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+        if line.starts_with(b"B1:") {
+            plain.extend_from_slice(&unwrap_b1(chunk.to_vec()));
+        } else {
+            plain.extend_from_slice(chunk);
+        }
+    }
+    if plain.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(plain.len() + 128);
+    for chunk in plain.split_inclusive(|b| *b == b'\n') {
         let sealed = sealed_log_line(chunk);
         out.extend_from_slice(sealed.as_bytes());
         out.push(b'\n');
@@ -138,6 +158,16 @@ fn seal_existing_log(path: &Path) {
 fn sealed_log_line(bytes: &[u8]) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     crate::vault::seal_line(&format!("B1:{encoded}"))
+}
+
+/// Undoes any number of nested `B1:` wrappers, returning the original bytes.
+fn unwrap_b1(mut bytes: Vec<u8>) -> Vec<u8> {
+    loop {
+        let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let Some(encoded) = trimmed.strip_prefix(b"B1:") else { return bytes };
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else { return bytes };
+        bytes = decoded;
+    }
 }
 
 /// Reads a job log: sealed B1 lines are decoded, old plaintext lines are passed through unchanged.
@@ -156,14 +186,14 @@ fn read_log_bytes(path: &Path) -> Vec<u8> {
         } else {
             line.into_owned()
         };
-        if let Some(encoded) = plain.strip_prefix("B1:") {
+        if sealed_line {
+            out.extend_from_slice(&unwrap_b1(plain.into_bytes()));
+        } else if let Some(encoded) = plain.strip_prefix("B1:") {
             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
-                out.extend_from_slice(&bytes);
+                out.extend_from_slice(&unwrap_b1(bytes));
                 continue;
             }
-        }
-        if sealed_line {
-            out.extend_from_slice(plain.as_bytes());
+            out.extend_from_slice(chunk);
         } else {
             out.extend_from_slice(chunk);
         }
@@ -1261,6 +1291,36 @@ mod tests {
         let path = std::env::temp_dir().join(format!("bla-old-log-{}.log", crate::util::random_hex(8)));
         std::fs::write(&path, b"old plain line\n").unwrap();
         assert_eq!(read_log_bytes(&path), b"old plain line\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nested_b1_job_logs_are_read_and_sealed_losslessly() {
+        let wrap = |bytes: &[u8]| format!("B1:{}\n", base64::engine::general_purpose::STANDARD.encode(bytes));
+        let raw = b"hello\nworld\n";
+        // A log wrapped twice (the no-key migration did this on every start).
+        let once: String = raw.split_inclusive(|b| *b == b'\n').map(|line| wrap(line)).collect();
+        let twice: String = once.as_bytes().split_inclusive(|b| *b == b'\n').map(|line| wrap(line)).collect();
+        let path = std::env::temp_dir().join(format!("bla-nested-log-{}.log", crate::util::random_hex(8)));
+        std::fs::write(&path, twice.as_bytes()).unwrap();
+        assert_eq!(read_log_bytes(&path), raw);
+        // Sealing once with a key leaves a sealed file that reads back as the original bytes, and a second pass
+        // leaves it untouched.
+        seal_existing_log(&path, true);
+        assert!(std::fs::read(&path).unwrap().starts_with(b"BLA1"));
+        assert_eq!(read_log_bytes(&path), raw);
+        let sealed = std::fs::read(&path).unwrap();
+        seal_existing_log(&path, true);
+        assert_eq!(std::fs::read(&path).unwrap(), sealed);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_log_is_left_alone_without_a_key() {
+        let path = std::env::temp_dir().join(format!("bla-nokey-log-{}.log", crate::util::random_hex(8)));
+        std::fs::write(&path, b"B1:aGVsbG8K\n").unwrap();
+        seal_existing_log(&path, false);
+        assert_eq!(std::fs::read(&path).unwrap(), b"B1:aGVsbG8K\n");
         let _ = std::fs::remove_file(&path);
     }
 
