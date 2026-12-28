@@ -1251,6 +1251,9 @@ final class ChatStore: ObservableObject {
         }
         let query = arguments["query"] as? String ?? ""
         if name == "web_search", !query.isEmpty {
+            guard await authorize("web", chat: chatID, title: "Search the web?", detail: query, icon: "globe", confirm: "Search") else {
+                return ("The user declined web access. Answer with what you know.", .denied)
+            }
             updateAside(aside) { $0.status = "Searching “\(query)”" }
             do {
                 let results = try await WebSearch.search(query, category: arguments["category"] as? String, timeRange: arguments["time_range"] as? String)
@@ -1262,6 +1265,9 @@ final class ChatStore: ObservableObject {
             }
         }
         if name == "read_page", let address = arguments["url"] as? String {
+            guard await authorize("web", chat: chatID, title: "Read this page?", detail: address, icon: "globe", confirm: "Read") else {
+                return ("The user declined web access. Answer with what you know.", .denied)
+            }
             if !known.knows(address) {
                 guard await authorize("newAddress", chat: chatID, title: "Open this page? Its address didn't come from you or a search in this chat.",
                                       detail: address, icon: "link.badge.plus", confirm: "Open") else {
