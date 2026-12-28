@@ -59,6 +59,17 @@ pub fn seal_line(line: &str) -> String {
     cipher().and_then(|cipher| seal_line_with(cipher, line)).unwrap_or_else(|| line.to_string())
 }
 
+/// Opens one sealed line, for callers that also keep plaintext or binary records in the same file.
+pub fn unseal_line(line: &str) -> Option<String> {
+    let body = line.strip_prefix(MAGIC_STR)?;
+    cipher().and_then(|cipher| unseal_line_with(cipher, body))
+}
+
+/// Whether a file starts with the sealed-file marker.
+pub fn file_is_sealed(path: &Path) -> bool {
+    blablador_vault::is_sealed(path)
+}
+
 /// The lines of a file, opened where they are sealed. A line that cannot be read — torn by a crash, or sealed
 /// under a key this computer does not have — is left out, as a torn JSON line always was. When none of the
 /// sealed lines could be opened, the file is not this computer's to read, and `problem` says so, so that a

@@ -15,7 +15,8 @@
 //! This is core rather than a plugin for the same reason [`crate::registry`] and [`crate::events`] are: more
 //! than one plugin needs the same table, and a table per plugin would mean a job the other one cannot see.
 
-use std::io::Write;
+use base64::Engine;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,10 +98,98 @@ fn live_detached_logs() -> std::collections::HashSet<PathBuf> {
     keep
 }
 
-/// Sweeps old job logs at startup (called from main), skipping logs of live detached jobs.
+/// Sweeps old job logs at startup (called from main), skipping logs of live detached jobs, and seals any plaintext
+/// logs left by older versions.
 pub fn clear_old_logs() {
     let keep = live_detached_logs();
-    let _ = clear_logs_keeping(&log_dir(), LOG_MAX_AGE, &keep);
+    let dir = log_dir();
+    let _ = clear_logs_keeping(&dir, LOG_MAX_AGE, &keep);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            seal_existing_log(&entry.path());
+        }
+    }
+}
+
+/// Seals one existing plaintext job log losslessly: each raw line becomes a sealed base64 line. Leaves sealed
+/// logs alone and is a no-op if there is no vault key.
+fn seal_existing_log(path: &Path) {
+    if crate::vault::file_is_sealed(path) {
+        return;
+    }
+    let Ok(raw) = std::fs::read(path) else { return };
+    if raw.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(raw.len() + 128);
+    for chunk in raw.split_inclusive(|b| *b == b'\n') {
+        let sealed = sealed_log_line(chunk);
+        out.extend_from_slice(sealed.as_bytes());
+        out.push(b'\n');
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}-{}.tmp", util::random_hex(8)));
+    if util::write_private(&tmp, &out).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// One log line as a sealed, base64-wrapped record; arbitrary bytes (UTF-16, code pages, binary) survive.
+fn sealed_log_line(bytes: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    crate::vault::seal_line(&format!("B1:{encoded}"))
+}
+
+/// Reads a job log: sealed B1 lines are decoded, old plaintext lines are passed through unchanged.
+fn read_log_bytes(path: &Path) -> Vec<u8> {
+    let Ok(raw) = std::fs::read(path) else { return Vec::new() };
+    let mut out = Vec::new();
+    for chunk in raw.split_inclusive(|b| *b == b'\n') {
+        let line_bytes = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+        let line = String::from_utf8_lossy(line_bytes);
+        let sealed_line = line.starts_with("BLA1");
+        let plain = if sealed_line {
+            match crate::vault::unseal_line(&line) {
+                Some(plain) => plain,
+                None => continue,
+            }
+        } else {
+            line.into_owned()
+        };
+        if let Some(encoded) = plain.strip_prefix("B1:") {
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                out.extend_from_slice(&bytes);
+                continue;
+            }
+        }
+        if sealed_line {
+            out.extend_from_slice(plain.as_bytes());
+        } else {
+            out.extend_from_slice(chunk);
+        }
+    }
+    out
+}
+
+/// Reads a child's output pipe and appends each received chunk as a sealed record; bytes are kept losslessly,
+/// including partial UTF-16 code units and binary output, and the reader concatenates them in order.
+fn pump_log<R: Read + Send + 'static>(mut reader: R, log: Arc<Mutex<std::fs::File>>) {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let line = sealed_log_line(&chunk[..n]);
+                    if let Ok(mut file) = log.lock() {
+                        let _ = file.write_all(line.as_bytes());
+                        let _ = file.write_all(b"\n");
+                        let _ = file.flush();
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[derive(Default)]
@@ -681,8 +770,9 @@ impl Jobs {
             options.mode(0o600);
         }
         let mut writing = options.open(&log).map_err(|e| format!("could not open the job's output: {e}"))?;
-        let _ = writeln!(writing, "$ {shown}");
-        let errors = writing.try_clone().map_err(|e| format!("could not open the job's output: {e}"))?;
+        let header = sealed_log_line(format!("$ {shown}\n").as_bytes());
+        let _ = writeln!(writing, "{header}");
+        let writing = Arc::new(Mutex::new(writing));
 
         let (shell, flag) = util::shell();
         let mut cmd = Command::new(shell);
@@ -690,7 +780,7 @@ impl Jobs {
         cmd.arg(flag).arg(command).current_dir(cwd).stdin(Stdio::null());
         #[cfg(not(windows))]
         cmd.arg("-s").current_dir(cwd).stdin(Stdio::piped());
-        cmd.stdout(Stdio::from(writing)).stderr(Stdio::from(errors));
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         // The key, and this process's identity: a `bla` started from a job must not adopt this conversation
         // and append to its transcript.
         util::strip_identity(&mut cmd);
@@ -703,6 +793,12 @@ impl Jobs {
             cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|e| format!("could not start the shell: {e}"))?;
+        if let Some(stdout) = child.stdout.take() {
+            pump_log(stdout, writing.clone());
+        }
+        if let Some(stderr) = child.stderr.take() {
+            pump_log(stderr, writing.clone());
+        }
         #[cfg(not(windows))]
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(command.as_bytes());
@@ -735,7 +831,7 @@ impl Jobs {
             return crate::team::status_text(dir);
         }
         match &job.log {
-            Some(path) => std::fs::read(path).map(|b| output_text(&b, Some(&format!("$ {}\n", job.what)), growing)).unwrap_or_default(),
+            Some(path) => output_text(&read_log_bytes(path), Some(&format!("$ {}\n", job.what)), growing),
             None => output_text(&job.output.lock().unwrap().data, None, growing),
         }
     }
@@ -1136,6 +1232,36 @@ mod tests {
         assert_eq!(complete(b"S\xfc\xdf ok \xe2\x82\xac"), b"S\xfc\xdf ok \xe2\x82\xac");
         // A lead byte at the end may still be finished by the next write, so it waits too.
         assert_eq!(complete(b"S\xfc\xdf"), b"S\xfc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_job_log_is_sealed_and_read_back_losslessly() {
+        let jobs = Jobs::default();
+        let dir = std::env::temp_dir();
+        let id = jobs.start_shell("printf 'sealed-marker\\n'", Some("sealed-test"), &dir).unwrap();
+        let mut text = String::new();
+        for _ in 0..100 {
+            text = jobs.output(id, true).unwrap_or_default();
+            if text.contains("sealed-marker") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(text.contains("sealed-marker"), "{text}");
+        let log = jobs.list.lock().unwrap().iter().find(|j| j.id == id).unwrap().log.clone().unwrap();
+        let raw = std::fs::read(&log).unwrap();
+        assert!(raw.starts_with(b"BLA1"), "the log must be sealed at rest");
+        assert!(!String::from_utf8_lossy(&raw).contains("sealed-marker"), "plaintext leaked into the log");
+        jobs.kill_all();
+    }
+
+    #[test]
+    fn old_plaintext_job_logs_are_still_read() {
+        let path = std::env::temp_dir().join(format!("bla-old-log-{}.log", crate::util::random_hex(8)));
+        std::fs::write(&path, b"old plain line\n").unwrap();
+        assert_eq!(read_log_bytes(&path), b"old plain line\n");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[cfg(unix)]
