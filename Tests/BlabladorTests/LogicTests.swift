@@ -242,6 +242,19 @@ final class VersionTests: XCTestCase {
         XCTAssertEqual(DataFiles.safeName("🎓.docx"), "file.docx")
     }
 
+    func testCSVFormulaCellsAreNeutralised() {
+        func sanitize(_ text: String, _ delimiter: Character = ",") -> String {
+            String(decoding: PythonRunner.sanitizeTable(Data(text.utf8), delimiter: delimiter), as: UTF8.self)
+        }
+        XCTAssertEqual(sanitize("=1+1,plain\n"), "'=1+1,plain\n")
+        XCTAssertEqual(sanitize("a,+2,-3,@x\n"), "a,'+2,'-3,'@x\n")
+        XCTAssertEqual(sanitize("\"=SUM(A1:A2)\",\"safe\"\r\n"), "\"'=SUM(A1:A2)\",\"safe\"\r\n")
+        XCTAssertEqual(sanitize("\"a\"\"=b\",\"=x\"\n"), "\"a\"\"=b\",\"'=x\"\n")
+        XCTAssertEqual(sanitize("a\t=b\tplain\n", "\t"), "a\t'=b\tplain\n")
+        XCTAssertEqual(sanitize("\"line1\n=2\",x\n"), "\"line1\n=2\",x\n")
+        XCTAssertEqual(sanitize("year,nodes\n2025,10\n"), "year,nodes\n2025,10\n")
+    }
+
     func testSaveDocumentMakesOfficeFiles() throws {
         let deck = try DocumentTools.make(format: "pptx", name: "📊 Parabolic equations", markdown: "# Heat equation\n- ∂u/∂t = α ∂²u/∂x²\n# Summary\n- Diffusion smooths").get()
         XCTAssertEqual(deck.name, "Parabolic equations.pptx")
