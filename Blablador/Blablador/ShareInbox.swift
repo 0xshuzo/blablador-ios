@@ -36,9 +36,28 @@ enum ShareInbox {
         try info.write(to: item.appendingPathComponent("item.json"), options: [.atomic, .completeFileProtection])
     }
 
-    /// Takes everything waiting (app side): the files are moved to a temporary folder and the inbox emptied.
-    static func take() -> [(text: String, files: [URL])] {
-        guard let folder, let items = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey]) else { return [] }
+    /// A private temp folder matching EncryptedStorage.privateTemporary; the extension target does not link
+    /// EncryptedStorage, so the path and owner-only permissions are repeated here.
+    private static var privateTemporary: URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("private-de.fz-juelich.blablador", isDirectory: true)
+        try? privateDirectory(url)
+        return url
+    }
+
+    private static func privateDirectory(_ url: URL) throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
+    private static func restrict(_ url: URL) {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// Takes everything waiting (app side): the files are moved to a private temporary folder and the inbox emptied.
+    static func take(from source: URL? = nil) -> [(text: String, files: [URL])] {
+        guard let folder = source ?? Self.folder,
+              let items = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey]) else { return [] }
         var result: [(String, [URL])] = []
         let sorted = items.sorted {
             let a = (try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
@@ -49,12 +68,20 @@ enum ShareInbox {
             defer { try? FileManager.default.removeItem(at: item) }
             guard let data = try? Data(contentsOf: item.appendingPathComponent("item.json")),
                   let info = try? JSONDecoder().decode(Item.self, from: data) else { continue }
-            let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("Shared-" + item.lastPathComponent, isDirectory: true)
-            try? FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+            let shared = privateTemporary.appendingPathComponent("Shared", isDirectory: true)
+            let temporary = shared.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            do {
+                try privateDirectory(shared)
+                try privateDirectory(temporary)
+            } catch { continue }
             let files = info.files.compactMap { name -> URL? in
-                let target = temporary.appendingPathComponent(name)
+                let safe = name.replacingOccurrences(of: "/", with: "_")
+                guard safe != ".", safe != "..", !safe.isEmpty else { return nil }
+                let target = temporary.appendingPathComponent(safe)
                 try? FileManager.default.removeItem(at: target)
-                return (try? FileManager.default.moveItem(at: item.appendingPathComponent(name), to: target)) != nil ? target : nil
+                guard (try? FileManager.default.moveItem(at: item.appendingPathComponent(name), to: target)) != nil else { return nil }
+                restrict(target)
+                return target
             }
             result.append((info.text, files))
         }

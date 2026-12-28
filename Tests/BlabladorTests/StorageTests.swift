@@ -302,6 +302,33 @@ final class KeychainFallbackTests: XCTestCase {
     }
 }
 
+final class ShareInboxTests: XCTestCase {
+    func testTakeMovesFilesToOwnerOnlyPrivateFolderAndCleanupRemovesThem() throws {
+        let previous = KeychainHelper.service
+        KeychainHelper.service = "de.fz-juelich.blablador"
+        defer { KeychainHelper.service = previous }
+        let inbox = FileManager.default.temporaryDirectory.appendingPathComponent("inbox-\(UUID().uuidString)", isDirectory: true)
+        let item = inbox.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: inbox) }
+        try Data("shared".utf8).write(to: item.appendingPathComponent("note.txt"))
+        try JSONEncoder().encode(ShareInbox.Item(text: "hello", files: ["note.txt"])).write(to: item.appendingPathComponent("item.json"))
+
+        let taken = ShareInbox.take(from: inbox)
+        XCTAssertEqual(taken.count, 1)
+        XCTAssertEqual(taken.first?.text, "hello")
+        let file = try XCTUnwrap(taken.first?.files.first)
+        XCTAssertTrue(file.path.contains("/private-de.fz-juelich.blablador/Shared/"))
+        let folderPermissions = (try FileManager.default.attributesOfItem(atPath: file.deletingLastPathComponent().path)[.posixPermissions] as? NSNumber)?.intValue
+        let filePermissions = (try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(folderPermissions, 0o700)
+        XCTAssertEqual(filePermissions, 0o600)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        EncryptedStorage.removeDecryptedCopies()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+}
+
 final class EndpointStorageTests: XCTestCase {
     private var previousService: String!
 
