@@ -66,6 +66,9 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
         // One run at a time: the page has one Python and one set of variables, and a run of another chat finishes
         // first rather than being killed by the switch.
         while inFlight { try await Task.sleep(for: .milliseconds(200)) }
+        // Own the page before the first suspension: another chat's run must wait while this one loads or switches.
+        inFlight = true
+        defer { inFlight = false }
         if let session, session != self.session {
             if webView != nil { AppLog.python.info("new chat: starting a fresh Python") }
             kill()
@@ -75,8 +78,6 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
         let encoded = files.mapValues { $0.base64EncodedString() }
         runID += 1
         let id = runID
-        inFlight = true
-        defer { inFlight = false }
         let started = Date()
         AppLog.python.info("run \(id) started: \(code.count) characters, \(files.count) input files, Pyodide process \(self.processIdentifier ?? 0)")
         AppLog.python.debug("run \(id) code: \(code.prefix(8000), privacy: .private)")
@@ -91,7 +92,8 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
                 let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
                 switch outcome {
                 case let .success(result):
-                    AppLog.python.info("run \(id) finished in \(seconds, privacy: .public) s: \(result.output.count) characters out, \(result.images.count) figures, files \(result.files.map(\.name).joined(separator: ", "), privacy: .public)")
+                    let names = result.files.map { DataFiles.safeName($0.name) }.joined(separator: ", ")
+                    AppLog.python.info("run \(id) finished in \(seconds, privacy: .public) s: \(result.output.count) characters out, \(result.images.count) figures, files \(names, privacy: .public)")
                     if let error = result.error { AppLog.python.error("run \(id) raised: \(error.suffix(800), privacy: .private)") }
                 case let .failure(error):
                     AppLog.python.error("run \(id) ended after \(seconds, privacy: .public) s: \(error.localizedDescription, privacy: .public)")
@@ -135,9 +137,81 @@ final class PythonRunner: NSObject, WKNavigationDelegate {
         result.error = object["error"] as? String
         result.images = (object["images"] as? [String] ?? []).compactMap { Data(base64Encoded: $0) }
         for file in object["files"] as? [[String: String]] ?? [] {
-            if let name = file["name"], let data = file["data"].flatMap({ Data(base64Encoded: $0) }) { result.files.append((name, data)) }
+            if let name = file["name"], var data = file["data"].flatMap({ Data(base64Encoded: $0) }) {
+                let ext = (name as NSString).pathExtension.lowercased()
+                if ext == "csv" { data = sanitizeTable(data, delimiter: ",") }
+                if ext == "tsv" { data = sanitizeTable(data, delimiter: "\t") }
+                result.files.append((name, data))
+            }
         }
         return .success(result)
+    }
+
+    /// Neutralises spreadsheet formula cells in Python-generated CSV/TSV files, preserving delimiters, line endings,
+    /// quotes and ordinary cells. Only the first character of a cell can start a formula.
+    nonisolated static func sanitizeTable(_ data: Data, delimiter: Character) -> Data {
+        guard let text = String(data: data, encoding: .utf8) else { return data }
+        func dangerous(_ ch: Character) -> Bool { ch == "=" || ch == "+" || ch == "-" || ch == "@" || ch == "\t" }
+        var out = String()
+        out.reserveCapacity(text.count + 16)
+        var i = text.startIndex
+        var atCellStart = true
+        var inQuotes = false
+        while i < text.endIndex {
+            let ch = text[i]
+            let next = text.index(after: i)
+            if atCellStart {
+                if ch == delimiter || ch == "\n" || ch == "\r" {
+                    out.append(ch)
+                    atCellStart = true
+                    i = next
+                    continue
+                }
+                if ch == "\"" {
+                    out.append(ch)
+                    inQuotes = true
+                    atCellStart = false
+                    i = next
+                    if i < text.endIndex {
+                        let first = text[i]
+                        if first == "\"" {
+                            // Empty quoted cell (""): consume the closing quote as well.
+                            out.append(first)
+                            inQuotes = false
+                            i = text.index(after: i)
+                        } else if dangerous(first) {
+                            out.append("'")
+                        }
+                    }
+                    continue
+                }
+                if dangerous(ch) {
+                    out.append("'")
+                    out.append(ch)
+                    atCellStart = false
+                    i = next
+                    continue
+                }
+                atCellStart = false
+            }
+            out.append(ch)
+            if inQuotes {
+                if ch == "\"" {
+                    if next < text.endIndex, text[next] == "\"" {
+                        out.append("\"")
+                        i = text.index(after: next)
+                        continue
+                    }
+                    inQuotes = false
+                }
+            } else if ch == "\"" {
+                inQuotes = true
+            } else if ch == delimiter || ch == "\n" || ch == "\r" {
+                atCellStart = true
+            }
+            i = next
+        }
+        return Data(out.utf8)
     }
 
     private var runID = 0
