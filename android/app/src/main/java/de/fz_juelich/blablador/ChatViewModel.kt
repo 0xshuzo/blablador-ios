@@ -621,7 +621,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
              mentions: List<Mention> = emptyList(), createImage: Boolean = false, createVideo: Boolean = false, speak: Boolean = false) {
         var trimmed = text.trim()
         var mentions = mentions
-        val goal = GoalTools.command(trimmed)
+        // Text from a share or link is data, not a command: never interpret /goal or /btw for it.
+        val externallyLocked = pendingMemoryLocked || isMemoryLocked
+        val goal = if (externallyLocked) null else GoalTools.command(trimmed)
         if (goal != null) {
             if (goal.isEmpty()) return
             trimmed = goal
@@ -629,7 +631,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         // /btw is answered beside the reply, not in place of it, so it may be asked while one is being written.
         // In a chat that doesn't exist yet there is nothing to ask beside: it starts the chat instead.
-        val aside = AsideTools.command(trimmed)
+        val aside = if (externallyLocked) null else AsideTools.command(trimmed)
         if (aside != null) {
             if (aside.isEmpty()) return
             if (currentId != null) {
@@ -2113,6 +2115,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val chat = conversations.firstOrNull { c -> c.messages.any { it.id == replyId } }
         viewModelScope.launch {
             runCatching { chatIndex.update(conversations.toList(), api) }
+            if (chat?.isMemoryLocked == true) return@launch
             if (!memory.enabled || !memory.learnsAutomatically) return@launch
             val facts = runCatching { memory.learn(question, if (userOnly) null else reply.content, api, model, chat) }.getOrDefault(emptyList())
             if (facts.isEmpty()) return@launch

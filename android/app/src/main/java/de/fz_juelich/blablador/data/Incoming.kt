@@ -31,7 +31,7 @@ sealed interface Incoming {
             return when (uri.host) {
                 // A link's text is shown in the composer and never sent: any page or app can open the scheme.
                 "ask" -> query["q"]?.takeIf { it.isNotBlank() }?.let { Share(it, locked = true) }
-                "new" -> Share(listOfNotNull(query["text"], query["url"]).filter { it.isNotBlank() }.joinToString("\n"))
+                "new" -> Share(listOfNotNull(query["text"], query["url"]).filter { it.isNotBlank() }.joinToString("\n"), locked = true)
                 "memory" -> AddMemory
                 "chat" -> query["id"]?.takeIf { it.isNotBlank() }?.let(::OpenChat)
                 "tasks" -> Tasks
