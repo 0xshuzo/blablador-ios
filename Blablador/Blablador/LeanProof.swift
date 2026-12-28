@@ -10,8 +10,9 @@ enum AcpLine: Equatable {
     case thought(String)
     case toolCall(title: String)
     case toolResult(content: String, failed: Bool)
-    /// `session/request_permission`: bla asks to run something and waits for our answer.
-    case permission(id: Int, title: String, reason: String)
+    /// `session/request_permission`: bla asks to run something and waits for our answer. `summary` is the full
+    /// command from `rawInput.summary` (the title is clipped for display); it falls back to the title.
+    case permission(id: Int, title: String, summary: String, reason: String)
     case other
 
     static func parse(_ line: String) -> AcpLine? {
@@ -40,7 +41,10 @@ enum AcpLine: Equatable {
                 let tool = params["toolCall"] as? [String: Any] ?? [:]
                 let first = (tool["content"] as? [[String: Any]])?.first
                 let reason = ((first?["content"] as? [String: Any])?["text"] as? String) ?? ""
-                return .permission(id: o["id"] as? Int ?? 0, title: tool["title"] as? String ?? "", reason: reason)
+                let title = tool["title"] as? String ?? ""
+                let raw = (tool["rawInput"] as? [String: Any])?["summary"] as? String
+                let summary = raw?.isEmpty == false ? raw! : title
+                return .permission(id: o["id"] as? Int ?? 0, title: title, summary: summary, reason: reason)
             default: return .other
             }
         }
@@ -157,7 +161,7 @@ final class LeanProof: ObservableObject {
             return
         }
         try? FileManager.default.createDirectory(at: Self.workDir, withIntermediateDirectories: true)
-        var arguments = ["acp", "--quiet", "--mode", "accept-edits"]
+        var arguments = Self.acpArguments(commandRule: ToolPermissions.shared.rule("command"))
         // The default model (DeepSeek at HZDR) on Blablador: fast for drafting, whatever bla's own settings say.
         if BlabladorAPI.endpoint == BlabladorAPI.defaultEndpoint { arguments += ["-m", BlabladorAPI.defaultModel] }
         let process = Process()
@@ -242,6 +246,12 @@ final class LeanProof: ObservableObject {
         }
     }
 
+    /// The ACP mode follows the user's Run commands rule: only an explicit Allow keeps accept-edits; Ask and Never
+    /// start in careful mode so every relevant request reaches the app's approval card.
+    nonisolated static func acpArguments(commandRule: ToolPermissions.Rule) -> [String] {
+        ["acp", "--quiet", "--mode", commandRule == .allow ? "accept-edits" : "careful"]
+    }
+
     nonisolated static func title(_ request: String) -> String {
         if request.hasPrefix("/paper") {
             let t = String(request.dropFirst(6)).trimmingCharacters(in: .whitespaces)
@@ -251,12 +261,27 @@ final class LeanProof: ObservableObject {
         return t.isEmpty ? "Proof" : "Proof: \(t.prefix(50))"
     }
 
-    private func receive(_ data: Data) {
+    /// One undelimited ACP line may not grow without bound; 8 MiB is far above any real protocol message.
+    nonisolated static let maxLineBytes = 8 * 1024 * 1024
+
+    func receive(_ data: Data) {
         buffer.append(data)
         while let newline = buffer.firstIndex(of: 0x0A) {
+            let length = buffer.distance(from: buffer.startIndex, to: newline)
+            if length > Self.maxLineBytes {
+                buffer = Data()
+                fail("bla sent an oversized message.")
+                process?.terminate()
+                return
+            }
             let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self)
             buffer.removeSubrange(buffer.startIndex...newline)
             handle(line)
+        }
+        if buffer.count > Self.maxLineBytes {
+            buffer = Data()
+            fail("bla sent an oversized message.")
+            process?.terminate()
         }
     }
 
@@ -307,11 +332,11 @@ final class LeanProof: ObservableObject {
             let first = content.split(separator: "\n").prefix(6).joined(separator: "\n")
             steps.append((failed ? "✗ " : "✓ ") + first)
             show(finished: false)
-        case let .permission(id, title, reason):
+        case let .permission(id, title, summary, reason):
             guard stage == .prompt else { return }
             steps.append("? **\(title)**")
-            let (name, summary) = splitToolTitle(title)
-            ask(id: id, name: name, summary: summary, reason: reason)
+            let (name, full) = splitToolTitle(summary)
+            ask(id: id, name: name, summary: full, reason: reason)
             show(finished: false)
         case .other:
             return
