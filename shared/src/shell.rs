@@ -367,19 +367,45 @@ pub(crate) fn program_name(word: &str) -> &str {
     base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).or_else(|| base.strip_suffix(".com")).unwrap_or(base)
 }
 
-/// The file a `>` redirection in one simple command writes to, when it is a single plain word and not `/dev/null`.
-fn overwrite_target(command: &str, dir: &Path) -> Option<PathBuf> {
+/// Targets written by `>`/`>>` redirections and `tee` operands. `None` means a dynamic target we cannot judge.
+fn write_targets(command: &str, dir: &Path) -> Vec<(Option<PathBuf>, bool)> {
     let masked = unquoted(command);
-    // The first `>` that is not part of `>>` (append loses nothing).
     let bytes = masked.as_bytes();
-    let at = (0..bytes.len()).find(|&i| bytes[i] == b'>' && bytes.get(i + 1) != Some(&b'>'))?;
-    // Skip `>`, `>|` and `>&` (handled below). An fd number such as `2>` stays in the command text before `at`.
-    let rest = command[at + 1..].trim_start_matches('|');
-    let target = rest.split_whitespace().next()?.trim_matches(['"', '\'']);
-    if target.is_empty() || target.starts_with('&') || target == "/dev/null" || target.contains(['$', '`', '*', '?']) {
-        return None;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'>' {
+            let append = bytes.get(i + 1) == Some(&b'>');
+            i += if append { 2 } else { 1 };
+            while i < bytes.len() && (bytes[i] == b'|' || bytes[i] == b'&') { i += 1; }
+            let rest = command[i..].trim_start();
+            let target = rest.split_whitespace().next().unwrap_or("").trim_matches(['"', '\'']);
+            if !target.is_empty() && !target.starts_with('&') && target != "/dev/null" {
+                if target.contains(['$', '`', '*', '?']) {
+                    out.push((None, append));
+                } else {
+                    out.push((Some(util::resolve(dir, target)), append));
+                }
+            }
+            continue;
+        }
+        i += 1;
     }
-    Some(util::resolve(dir, target))
+    for part in simple_commands(command) {
+        let words: Vec<String> = part.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).collect();
+        let Some(first) = words.first() else { continue };
+        if program_name(first) != "tee" { continue; }
+        let append = words[1..].iter().any(|w| w == "-a" || w == "--append");
+        for target in words[1..].iter().filter(|w| !w.starts_with('-')) {
+            if target == "/dev/null" { continue; }
+            if target.contains(['$', '`', '*', '?']) {
+                out.push((None, append));
+            } else {
+                out.push((Some(util::resolve(dir, target)), append));
+            }
+        }
+    }
+    out
 }
 
 fn part_dangerous(command: &str, dir: &Path, project: &Path) -> bool {
@@ -418,10 +444,13 @@ fn part_dangerous(command: &str, dir: &Path, project: &Path) -> bool {
     if program == "find" && words[1..].iter().any(|w| FIND_RISKY.contains(&w.as_str())) {
         return true;
     }
-    // Overwriting an existing file with a redirection (`echo x > notes.md`) can lose what was there. A new file, a
-    // scratch file or output into /dev/null is fine.
-    if overwrite_target(command, dir).is_some_and(|target| !scratch(&target) && target.exists()) {
-        return true;
+    // Redirections and tee: writing outside both the project and scratch is always dangerous; overwriting an existing
+    // file inside the project asks; a dynamic target cannot be judged and fails closed.
+    for (target, append) in write_targets(command, dir) {
+        let Some(target) = target else { return true };
+        if target == Path::new("/dev/null") || scratch(&target) { continue; }
+        if !util::inside(project, &target) { return true; }
+        if !append && target.exists() { return true; }
     }
     if program == "git" {
         return git_dangerous(&words[1..], dir);
@@ -907,6 +936,29 @@ mod tests {
         assert!(!looks_only("cargo build", &here, false));
         assert!(!dangerous("cargo build", &here));
         assert!(dangerous("rm -rf target", &here));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redirections_and_tee_outside_the_project_ask() {
+        let top = std::env::current_dir().unwrap().join(format!(".bla-redirect-test-{}", std::process::id()));
+        let root = top.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.md"), "old").unwrap();
+        let outside = PathBuf::from("/nonexistent-bla-test/outside.txt");
+        for bad in [
+            format!("echo x > {}", outside.display()),
+            format!("echo x >> {}", outside.display()),
+            format!("echo x | tee {}", outside.display()),
+            format!("echo x | tee -a {}", outside.display()),
+            "echo x > $TARGET".to_string(),
+            "echo x > notes.md".to_string(),
+        ] {
+            assert!(dangerous(&bad, &root), "{bad}");
+        }
+        assert!(!dangerous("echo x > new.txt", &root));
+        assert!(!dangerous("echo x > /dev/null", &root));
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     #[test]

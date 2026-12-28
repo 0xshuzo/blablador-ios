@@ -673,13 +673,24 @@ impl Jobs {
         // Named so two jobs started in the same second cannot share a file and report each other's output.
         let log = log_dir().join(format!("{root}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{sec:02}-{}.log", crate::util::random_hex(4)));
         std::fs::create_dir_all(log_dir()).map_err(|e| format!("could not make a place for the job's output: {e}"))?;
-        let mut writing = std::fs::OpenOptions::new().create(true).append(true).open(&log).map_err(|e| format!("could not open the job's output: {e}"))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut writing = options.open(&log).map_err(|e| format!("could not open the job's output: {e}"))?;
         let _ = writeln!(writing, "$ {shown}");
         let errors = writing.try_clone().map_err(|e| format!("could not open the job's output: {e}"))?;
 
         let (shell, flag) = util::shell();
         let mut cmd = Command::new(shell);
-        cmd.arg(flag).arg(command).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::from(writing)).stderr(Stdio::from(errors));
+        #[cfg(windows)]
+        cmd.arg(flag).arg(command).current_dir(cwd).stdin(Stdio::null());
+        #[cfg(not(windows))]
+        cmd.arg("-s").current_dir(cwd).stdin(Stdio::piped());
+        cmd.stdout(Stdio::from(writing)).stderr(Stdio::from(errors));
         // The key, and this process's identity: a `bla` started from a job must not adopt this conversation
         // and append to its transcript.
         util::strip_identity(&mut cmd);
@@ -691,7 +702,11 @@ impl Jobs {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let child = cmd.spawn().map_err(|e| format!("could not start the shell: {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| format!("could not start the shell: {e}"))?;
+        #[cfg(not(windows))]
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(command.as_bytes());
+        }
         let id = self.add(name, shown, sort, Body::Child(child), Arc::new(Mutex::new(Buffer::default())), None);
         if let Some(job) = self.list.lock().unwrap().iter_mut().find(|j| j.id == id) {
             job.log = Some(log);
