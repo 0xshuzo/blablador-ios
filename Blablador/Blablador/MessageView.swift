@@ -2,6 +2,8 @@ import UniformTypeIdentifiers
 import SwiftUI
 #if os(iOS)
 import UIKit
+#else
+import AppKit
 #endif
 
 /// Lets images in the chat start an edit in the composer.
@@ -805,21 +807,44 @@ private struct WebImagesView: View {
                     if let page = URL(string: image.url), SafeLinks.allows(page),
                        let source = URL(string: image.thumbnail ?? image.image) {
                         Link(destination: page) {
-                            AsyncImage(url: source) { phase in
-                                if let picture = phase.image {
-                                    picture.resizable().scaledToFill()
-                                } else {
-                                    Theme.surface
-                                }
-                            }
-                            .frame(width: 150, height: 150)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            GuardedWebImage(url: source)
                         }
                         .help(image.title)
                         .accessibilityLabel(image.title)
                     }
                 }
             }
+        }
+    }
+}
+
+/// Loads an image-search picture through the same pinned, public-address, per-redirect-checked downloader as
+/// read_page, instead of letting SwiftUI's AsyncImage fetch any URL the search result names.
+private struct GuardedWebImage: View {
+    let url: URL
+    @State private var picture: Image?
+
+    var body: some View {
+        Group {
+            if let picture {
+                picture.resizable().scaledToFill()
+            } else {
+                Theme.surface
+            }
+        }
+        .frame(width: 150, height: 150)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .task(id: url) {
+            picture = nil
+            var request = URLRequest(url: url, timeoutInterval: 20)
+            request.setValue("Mozilla/5.0 (compatible; Blablador)", forHTTPHeaderField: "User-Agent")
+            guard let (data, response) = try? await WebPage.pinnedData(for: request, limit: WebPage.maxBytes),
+                  let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !Task.isCancelled else { return }
+#if os(macOS)
+            if let image = NSImage(data: data) { picture = Image(nsImage: image) }
+#else
+            if let image = UIImage(data: data) { picture = Image(uiImage: image) }
+#endif
         }
     }
 }

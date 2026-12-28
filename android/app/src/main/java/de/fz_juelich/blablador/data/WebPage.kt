@@ -36,6 +36,9 @@ object WebPage {
             .build()
     }
 
+    /** Image-search downloads: same public-DNS pinning, no proxy and no automatic redirects. */
+    val imageClient: okhttp3.OkHttpClient get() = client
+
     /** GETs a public https address, checking every redirect before following it. */
     private suspend fun fetch(start: String): okhttp3.Response {
         var url = start.toHttpUrlOrNull() ?: throw PageException("Only public http(s) pages can be read.")
