@@ -991,7 +991,7 @@ final class ChatStore: ObservableObject {
     }
 
     /// A file's text for a diff or Undo, only when its size is within FileChange.maxSize (so a huge file isn't loaded).
-    private static func changeText(at url: URL) -> String? {
+    nonisolated private static func changeText(at url: URL) -> String? {
         guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize), size <= FileChange.maxSize * 4 else { return nil }
         return try? String(contentsOf: url, encoding: .utf8)
     }
@@ -1643,10 +1643,16 @@ final class ChatStore: ObservableObject {
                     output += "\n\n" + nested.text
                 }
             }
-            // A file that couldn't be read as text before, or a very big one, gets no diff or Undo.
-            if let target, let after = Self.changeText(at: target), !existed || before != nil,
-               after.count + (before?.count ?? 0) <= FileChange.maxSize {
-                step.change = FileChange(path: arguments["path"] as? String ?? target.lastPathComponent, before: before, after: after)
+            // A file that couldn't be read as text before, or a very big one, gets no diff or Undo. The diff itself is
+            // computed off the main actor so a large change cannot freeze the UI.
+            if let target {
+                let pathForChange = arguments["path"] as? String ?? target.lastPathComponent
+                let change = await Task.detached(priority: .userInitiated) {
+                    guard let after = Self.changeText(at: target), !existed || before != nil,
+                          after.count + (before?.count ?? 0) <= FileChange.maxSize else { return nil as FileChange? }
+                    return FileChange(path: pathForChange, before: before, after: after)
+                }.value
+                if let change { step.change = change }
             }
             finish(.done, output)
             return (output, .done)
