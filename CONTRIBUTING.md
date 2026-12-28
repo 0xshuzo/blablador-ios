@@ -118,6 +118,7 @@ path-scoped rules.
 | --- | --- |
 | A dependency or process boundary | [Architecture](docs/architecture/README.md) with its diagram and source links |
 | A convention specific to one client | The component's `AGENTS.md` |
+| Design, voice or copy for any client | [Style guide](docs/style-guide.md) |
 | A constraint that spans clients | A focused [rule](.agents/rules) with appropriate `paths` and a link from the root guide |
 | A repeated contributor task | One `.agents/skills/<name>/SKILL.md` with a single-line description |
 | A skill offered to users in the app | [Product skills](shared/skills) and their [packaging instructions](shared/AGENTS.md) |
