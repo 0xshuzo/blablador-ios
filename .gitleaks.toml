@@ -4,9 +4,14 @@
 useDefault = true
 
 [[allowlists]]
-description = 'Keychain access group (team id + bundle id), not a secret (KeychainHelper.swift)'
+description = 'Keychain access group identifiers (team id + bundle id), not secrets'
+rules = ["generic-api-key"]
+paths = [
+  '''(^|.*/)Blablador/Blablador/KeychainHelper\.swift$''',
+  '''(^|.*/)Tests/BlabladorTests/StorageTests\.swift$''',
+]
 regexTarget = "line"
-regexes = ['''accessGroup = "4Q84Z7RZ3Z\.de\.fz-juelich\.blablador"''']
+regexes = ['''4Q84Z7RZ3Z\.de\.fz-juelich\.blablador(\.keychain)?''']
 
 [[allowlists]]
 description = 'Generated decision examples: only the generic-api-key heuristic on option keys such as "key":"english" in these two files'
