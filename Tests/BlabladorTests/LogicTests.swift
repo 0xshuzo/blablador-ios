@@ -140,6 +140,13 @@ final class WebPageTests: XCTestCase {
         XCTAssertFalse(text.contains("Home | About"))
     }
 
+    func testChunkSizeOverflowIsRejected() {
+        let raw = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\n".utf8)
+        XCTAssertThrowsError(try WebPage.parseHTTP(raw, limit: 10))
+        let hugeHeaders = Data(("HTTP/1.1 200 OK\r\n" + String(repeating: "X-A: b\r\n", count: 101) + "\r\n").utf8)
+        XCTAssertThrowsError(try WebPage.parseHTTP(hugeHeaders, limit: 10))
+    }
+
     func testMalformedHtmlAndNestedArticleStayBounded() {
         let malformed = String(repeating: "<article><script>", count: 2_000) + "tail"
         XCTAssertFalse(WebPage.readableText(malformed).isEmpty)

@@ -285,9 +285,7 @@ struct BlabladorAPI {
         // OCR responses are short; stream them with a 4 MB cap instead of loading an unbounded reply.
         let (stream, response) = try await URLSession.shared.bytes(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            var text = ""
-            for try await line in stream.lines { text += line }
-            throw BlabladorAPIError.http(status: http.statusCode, body: text)
+            throw BlabladorAPIError.http(status: http.statusCode, body: try await Self.boundedErrorBody(stream))
         }
         var data = Data()
         for try await byte in stream {
@@ -296,6 +294,16 @@ struct BlabladorAPI {
         }
         try Self.validate(response, body: String(data: data.prefix(500), encoding: .utf8) ?? "")
         return try JSONDecoder().decode(Response.self, from: data).choices.first?.message.content ?? ""
+    }
+
+    /// Reads at most 8 KiB of an error body byte by byte, never an unbounded line or whole reply.
+    private static func boundedErrorBody(_ stream: URLSession.AsyncBytes, limit: Int = 8_192) async throws -> String {
+        var data = Data()
+        for try await byte in stream {
+            if data.count >= limit { break }
+            data.append(byte)
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// Sends a command (`step`, `finish`, `download`, `queue`) with JPEG photos to `alias-visual-geometry`; the reply is JSON.
@@ -490,8 +498,7 @@ struct BlabladorAPI {
                         request.httpBody = try JSONSerialization.data(withJSONObject: sent)
                         let (stream, response) = try await URLSession.shared.bytes(for: request)
                         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                            var text = ""
-                            for try await line in stream.lines { text += line }
+                            let text = try await Self.boundedErrorBody(stream)
                             // A way of setting the effort the model doesn't take: try the next.
                             if [400, 422].contains(http.statusCode), attempt + 1 < attempts.count { continue }
                             if [400, 422].contains(http.statusCode), text.localizedCaseInsensitiveContains("reasoning"), Self.hasReasoning(carried) {
