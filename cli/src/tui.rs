@@ -1745,6 +1745,12 @@ impl Ui for Screen {
     }
 }
 
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}')
+        || ('\u{202A}'..='\u{202E}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+}
+
 /// Text without terminal escape codes or control characters, tabs as spaces.
 pub fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -1781,7 +1787,7 @@ pub fn clean(text: &str) -> String {
                 }
             }
             '\n' => out.push('\n'),
-            c if c.is_control() => {}
+            c if c.is_control() || invisible(c) => {}
             c => out.push(c),
         }
     }
