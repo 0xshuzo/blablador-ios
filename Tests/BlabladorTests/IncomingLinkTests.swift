@@ -23,6 +23,25 @@ final class IncomingLinkTests: XCTestCase {
         XCTAssertEqual(share?.locked, true, "text from a link starts the chat memory-locked")
     }
 
+    func testSlashCommandFromLinkIsCommandLocked() {
+        let siri = SiriCommandCenter.shared
+        _ = siri.claimShare()
+        siri.open(URL(string: "blablador://ask?q=%2Fgoal%20do%20something")!)
+        let share = siri.claimShare()
+        XCTAssertEqual(share?.text, "/goal do something")
+        XCTAssertEqual(share?.locked, true)
+        XCTAssertEqual(share?.commandLocked, true, "a slash command from a link must be typed again")
+    }
+
+    func testOrdinaryLinkTextIsNotCommandLocked() {
+        let siri = SiriCommandCenter.shared
+        _ = siri.claimShare()
+        siri.open(URL(string: "blablador://new?text=Hello")!)
+        let share = siri.claimShare()
+        XCTAssertEqual(share?.locked, true)
+        XCTAssertEqual(share?.commandLocked, false)
+    }
+
     func testTalkLinkOpensVoiceModeWithoutQuestion() {
         let siri = SiriCommandCenter.shared
         VoiceConversation.firstQuestion = "keep me"

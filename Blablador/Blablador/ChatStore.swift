@@ -654,7 +654,9 @@ final class ChatStore: ObservableObject {
     func send(_ text: String, attachments: [Data] = [], documents: [DocumentAttachment] = [], mentions: [Mention] = [], createImage: Bool = false, createVideo: Bool = false, speak: Bool = false, request: String? = nil) {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var mentions = mentions
-        let goal = GoalTools.command(trimmed)
+        // Text from a share or link is data, not a command: never interpret /goal, /btw, /proof or /paper for it.
+        let externallyLocked = pendingMemoryLocked || current?.isMemoryLocked == true
+        let goal = externallyLocked ? nil : GoalTools.command(trimmed)
         if let goal {
             guard !goal.isEmpty else { return }
             trimmed = goal
@@ -662,7 +664,7 @@ final class ChatStore: ObservableObject {
         }
         // /btw is answered beside the reply, not in place of it, so it may be asked while one is being written.
         // In a chat that doesn't exist yet there is nothing to ask beside: it starts the chat instead.
-        if let aside = AsideTools.command(trimmed) {
+        if !externallyLocked, let aside = AsideTools.command(trimmed) {
             guard !aside.isEmpty else { return }
             if currentID != nil {
                 askAside(aside)
@@ -673,15 +675,15 @@ final class ChatStore: ObservableObject {
         guard !trimmed.isEmpty || !attachments.isEmpty || !documents.isEmpty, !isStreaming else { return }
 #if os(macOS)
         // A proof chat is answered by bla, which keeps the Lean session; /proof itself starts or continues one.
-        if let argument = ProofCommand.parse(trimmed) {
+        if !externallyLocked, let argument = ProofCommand.parse(trimmed) {
             LeanProof.shared.begin(argument, store: self)
             return
         }
-        if let topic = PaperCommand.parse(trimmed) {
+        if !externallyLocked, let topic = PaperCommand.parse(trimmed) {
             LeanProof.shared.beginPaper(topic, store: self)
             return
         }
-        if current?.blaSession != nil {
+        if !externallyLocked, current?.blaSession != nil {
             LeanProof.shared.send(trimmed, store: self)
             return
         }
@@ -1425,6 +1427,11 @@ final class ChatStore: ObservableObject {
     private func answer(_ id: UUID, _ choice: ApprovalChoice) {
         approvals.removeAll { $0.id == id }
         approvalContinuations.removeValue(forKey: id)?.resume(returning: choice)
+    }
+
+    /// Asks the user before a path typed after /folder or /audit becomes a workspace or an audit target.
+    func approvePathAccess(kind: String, title: String, detail: String, icon: String) async -> Bool {
+        await authorize(kind, chat: currentID ?? UUID(), title: title, detail: detail, icon: icon)
     }
 
     /// A question from bla answering a chat (a proof): the same card, rules and "Allow for this chat" as a command

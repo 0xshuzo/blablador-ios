@@ -18,6 +18,8 @@ final class SiriCommandCenter: ObservableObject {
         /// Came from outside the app (a link, a share): the new chat starts with memory changes refused, so
         /// text the user did not type cannot plant or wipe memories through the tools it asks for.
         var locked = false
+        /// Text from outside that starts like a slash command must be typed again by the user before it runs.
+        var commandLocked = false
     }
 
     private init() {}
@@ -32,7 +34,8 @@ final class SiriCommandCenter: ObservableObject {
 
     func share(text: String = "", files: [URL] = [], locked: Bool = false) {
         guard !text.isEmpty || !files.isEmpty else { return }
-        pendingShare = Share(text: text, files: files, locked: locked)
+        let command = !text.isEmpty && SlashCommand.parse(text) != nil
+        pendingShare = Share(text: text, files: files, locked: locked, commandLocked: command)
     }
 
     /// Takes the waiting share, so only one window gets it once.
