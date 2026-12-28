@@ -44,7 +44,7 @@ pub trait Ui {
 }
 
 /// Text safe to print on one line of the terminal: no escape codes, no control characters, no line breaks.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     crate::tui::clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
