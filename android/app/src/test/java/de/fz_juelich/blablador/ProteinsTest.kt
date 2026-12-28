@@ -500,6 +500,21 @@ class StructureCheckTest {
         assertEquals(StructureCheck.Verdict.IMPLAUSIBLE, check.verdict)
     }
 
+    @Test fun aGzipEntryThatInflatesOverTheCapIsSkipped() {
+        val zip = ByteArrayOutputStream()
+        ZipOutputStream(zip).use { out ->
+            out.putNextEntry(ZipEntry("bomb.pdb.gz"))
+            out.write(ByteArrayOutputStream().also { raw ->
+                GZIPOutputStream(raw).use { gz ->
+                    val chunk = ByteArray(64 * 1024) { 'A'.code.toByte() }
+                    repeat(48) { gz.write(chunk) }
+                }
+            }.toByteArray())
+            out.closeEntry()
+        }
+        assertTrue(Structure.files(zip.toByteArray()).isEmpty())
+    }
+
     @Test fun anArchiveWithoutAStructureSaysSo() {
         val zip = ByteArrayOutputStream()
         ZipOutputStream(zip).use { out ->
