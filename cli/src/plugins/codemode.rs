@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(args[0], "--permission");
         assert!(args.contains(&"--allow-fs-read=/tmp/sandbox".to_string()));
         assert!(args.contains(&"--allow-fs-write=/tmp/sandbox".to_string()));
-        assert_eq!(args.last().unwrap(), "/tmp/sandbox/main.mjs");
+        assert_eq!(args.last().unwrap(), &dir.join("main.mjs").to_string_lossy().to_string());
         assert_eq!(timeout_seconds(&json!({})), 10);
         assert_eq!(timeout_seconds(&json!({"timeout": 999})), 60);
         assert_eq!(timeout_seconds(&json!({"timeout": 0})), 1);

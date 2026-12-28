@@ -518,6 +518,14 @@ pub fn secret(path: &Path) -> bool {
 /// being deleted. Never one of the system's own folders there.
 pub fn scratch(path: &Path) -> bool {
     const OWN: &[&str] = &["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders"];
+    #[cfg(windows)]
+    {
+        // Windows tests and scripts often spell the scratch folder as /tmp; treat it like %TEMP%.
+        let text = path.to_string_lossy().replace('\\', "/");
+        if (text.starts_with("/tmp/") || text.starts_with("/var/tmp/")) && text != "/tmp" && text != "/var/tmp" {
+            return true;
+        }
+    }
     let real = util::real_path(path);
     // The system's temp folder too: %TEMP% on Windows.
     let temp = util::real_path(&std::env::temp_dir());
