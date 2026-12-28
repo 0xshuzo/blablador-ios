@@ -28,7 +28,7 @@
     .demo { border: 1px solid var(--line); border-radius: var(--r); padding: 20px; margin: 1rem 0; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
     .corners { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
     .corners span { width: 88px; height: 52px; border: 1px solid var(--strong); border-radius: var(--r-tail); display: inline-block; }
-    .corners span.fill { background: var(--step-0); }
+    .corners span.fill { background: var(--step-4); }
     .corners span.shadow { box-shadow: var(--shadow-hard); }
     .voice { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 1rem 0; }
     .voice > div { border-top: 3px solid var(--ok); padding-top: 10px; }
@@ -88,13 +88,12 @@
     </ul>
 
     <h2 id="colour">Colour</h2>
-    <p>One gradient, nine steps. The Horizon ramp runs from Pale to Violet, interpolated in OKLab so the steps
-      are evenly spaced to the eye. Use the full gradient sparingly (progress lines, a highlighted word); use
-      the steps as flat colours for charts, tags and card bars.</p>
-    <div class="ramp" role="img" aria-label="Horizon gradient from pale yellow through blue to violet"></div>
+    <p>One ramp, working colours. The Horizon ramp runs from Pale to Violet, interpolated in OKLab so the
+      steps are evenly spaced to the eye. Blablador uses the blue-to-violet steps (Haze to Violet) for UI,
+      charts, tags and card bars; the yellow end of the ramp is not used. Use the full gradient sparingly
+      (progress lines, a highlighted word).</p>
+    <div class="ramp" role="img" aria-label="Horizon gradient from blue to violet"></div>
     <div class="swatches">
-      <div class="sw"><i style="background:#FFEFBF"></i><b>0 Pale</b><code>#FFEFBF</code></div>
-      <div class="sw"><i style="background:#D1E0CD"></i><b>1 Dawn</b><code>#D1E0CD</code></div>
       <div class="sw"><i style="background:#A1D0D8"></i><b>2 Haze</b><code>#A1D0D8</code></div>
       <div class="sw"><i style="background:#6CBFE0"></i><b>3 Sky</b><code>#6CBFE0</code></div>
       <div class="sw"><i style="background:#11ADE7"></i><b>4 AI blue</b><code>#11ADE7</code></div>
@@ -119,7 +118,6 @@
       <table>
         <thead><tr><th scope="col">Pairing</th><th scope="col">Contrast</th><th scope="col">Use</th></tr></thead>
         <tbody>
-          <tr><td>Ink on Pale</td><td>16 : 1</td><td>Highlights, user messages, warm surfaces</td></tr>
           <tr><td>Ink on AI blue</td><td>7 : 1</td><td>Tags and chart labels</td></tr>
           <tr><td>White on Violet</td><td>4.5 : 1</td><td>Accent buttons and “new” tags (AA for text 14 px+ semibold)</td></tr>
           <tr><td>Slate on White</td><td>6.2 : 1</td><td>Secondary text and mono labels</td></tr>
@@ -221,13 +219,13 @@
       <a href="https://blablador-horizon.netlify.app/assets/horizon.css">horizon.css</a> and
       <a href="https://blablador-horizon.netlify.app/assets/tokens.json">tokens.json</a> from the guidelines site.</p>
     <pre><code>:root {
-  --step-0: #FFEFBF; --step-4: #11ADE7; --step-8: #7A5AF8;
+  --step-2: #A1D0D8; --step-4: #11ADE7; --step-8: #7A5AF8;
   --ink: #121212; --paper: #F4F6F8; --line: #D5DBE0;
   --accent: var(--step-8);
   --f-title: 'Space Grotesk'; --f-body: 'Inter'; --f-mono: 'IBM Plex Mono';
   --r-tail: 4px 4px 0 4px; --shadow-hard: 8px 8px 0 var(--ink);
 }
-@media (prefers-color-scheme: dark) { :root { --bg: #0E1013; --text: #F2F2F0; --btn-bg: var(--step-0); } }</code></pre>
+@media (prefers-color-scheme: dark) { :root { --bg: #0E1013; --text: #F2F2F0; --btn-bg: #FFFFFF; } }</code></pre>
 
     <h2 id="applying">Applying it here</h2>
     <ul>

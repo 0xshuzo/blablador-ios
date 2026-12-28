@@ -34,17 +34,17 @@ The wordmark is set in Space Grotesk Bold.
 
 ## Colour
 
-One gradient, nine steps. The Horizon ramp runs from Pale to Violet, interpolated in OKLab so the
-steps are evenly spaced to the eye. Use the full gradient sparingly (progress lines, a highlighted
-word); use the steps as flat colours for charts, tags and card bars.
+One ramp, working colours. The Horizon ramp runs from Pale to Violet, interpolated in OKLab so the
+steps are evenly spaced to the eye. Blablador uses the blue-to-violet steps (Haze to Violet) for UI,
+charts, tags and card bars; the yellow end of the ramp is not used. Use the full gradient sparingly
+(progress lines, a highlighted word).
 
 | Step | Name | Hex | Step | Name | Hex |
 | --- | --- | --- | --- | --- | --- |
-| 0 | Pale | `#FFEFBF` | 5 | Cornflower | `#479BEC` |
-| 1 | Dawn | `#D1E0CD` | 6 | Periwinkle | `#5F87F0` |
-| 2 | Haze | `#A1D0D8` | 7 | Iris | `#6F72F4` |
-| 3 | Sky | `#6CBFE0` | 8 | Violet | `#7A5AF8` |
-| 4 | AI blue | `#11ADE7` | | | |
+| 2 | Haze | `#A1D0D8` | 6 | Periwinkle | `#5F87F0` |
+| 3 | Sky | `#6CBFE0` | 7 | Iris | `#6F72F4` |
+| 4 | AI blue | `#11ADE7` | 8 | Violet | `#7A5AF8` |
+| 5 | Cornflower | `#479BEC` | | | |
 
 Neutrals: Ink `#121212`, Graphite `#2E3338`, Slate `#5B636B`, Fog `#9AA3AD`, Line `#D5DBE0`,
 Paper `#F4F6F8`, Night `#0E1013`. Helmholtz anchor: `#005A9E`.
@@ -55,7 +55,6 @@ gradient 3 %).
 
 | Pairing | Contrast | Use |
 | --- | --- | --- |
-| Ink on Pale | 16 : 1 | Highlights, user messages, warm surfaces |
 | Ink on AI blue | 7 : 1 | Tags and chart labels |
 | White on Violet | 4.5 : 1 | Accent buttons and "new" tags (AA for text 14 px+ semibold) |
 | Slate on White | 6.2 : 1 | Secondary text and mono labels |
@@ -159,13 +158,13 @@ app (egui). The CSS is the source; the other formats are generated from the same
 
 ```css
 :root {
-  --step-0: #FFEFBF; --step-4: #11ADE7; --step-8: #7A5AF8;
+  --step-2: #A1D0D8; --step-4: #11ADE7; --step-8: #7A5AF8;
   --ink: #121212; --paper: #F4F6F8; --line: #D5DBE0;
   --accent: var(--step-8);
   --f-title: 'Space Grotesk'; --f-body: 'Inter'; --f-mono: 'IBM Plex Mono';
   --r-tail: 4px 4px 0 4px; --shadow-hard: 8px 8px 0 var(--ink);
 }
-[data-theme="dark"] { --bg: #0E1013; --text: #F2F2F0; --btn-bg: var(--step-0); }
+@media (prefers-color-scheme: dark) { :root { --bg: #0E1013; --text: #F2F2F0; --btn-bg: #FFFFFF; } }
 ```
 
 Download [horizon.css](https://blablador-horizon.netlify.app/assets/horizon.css) and

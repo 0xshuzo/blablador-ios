@@ -36,7 +36,7 @@ li::marker { color: var(--accent-text); font-weight: 600; }
 .routes { margin-top: 1.6rem; grid-template-columns: repeat(3, 1fr); }
 .routes a, .examples article { position: relative; overflow: hidden; background: var(--bg); border: 1px solid var(--line); border-radius: var(--r); padding: 1.25rem; }
 .routes a::before, .examples article::before { content: ""; position: absolute; left: -1px; right: -1px; top: -1px; height: 6px; background: var(--bar, var(--step-4)); }
-.routes a:nth-child(1), .examples article:nth-child(1) { --bar: var(--step-0); }
+.routes a:nth-child(1), .examples article:nth-child(1) { --bar: var(--step-4); }
 .routes a:nth-child(2), .examples article:nth-child(2) { --bar: var(--step-3); }
 .routes a:nth-child(3), .examples article:nth-child(3) { --bar: var(--step-8); }
 .examples article:nth-child(4) { --bar: var(--step-6); }

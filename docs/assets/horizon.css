@@ -44,7 +44,7 @@
   --btn-bg: var(--ink); --btn-fg: #FFFFFF;
   --accent: var(--step-8); --accent-text: #6A4AE8; --accent-soft: #F1EEFE;
   --ok: #12B76A; --warn: #F79009; --err: #B42318;
-  --gradient: linear-gradient(90deg, var(--step-0), var(--step-2) 25%, var(--step-4) 50%, var(--step-6) 75%, var(--step-8));
+  --gradient: linear-gradient(90deg, var(--step-2), var(--step-4) 33%, var(--step-6) 66%, var(--step-8));
   --gradient-text: linear-gradient(90deg, var(--step-6), var(--step-8));
   /* Type */
   --f-title: 'Space Grotesk', system-ui, sans-serif;
@@ -58,7 +58,7 @@
   :root {
     --bg: var(--night); --paper: #15181C; --line: #2A2F36; --strong: var(--line-grey);
     --text: #F2F2F0; --body: #C9CDD2; --muted: var(--fog); --link: var(--step-3);
-    --btn-bg: var(--step-0); --btn-fg: var(--ink);
+    --btn-bg: #FFFFFF; --btn-fg: var(--ink);
     --accent-soft: #1E1A33; --accent-text: #A48BFF;
     --err: #FF8A80;
     --shadow-hard: 8px 8px 0 #000;
