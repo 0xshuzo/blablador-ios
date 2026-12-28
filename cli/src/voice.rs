@@ -18,6 +18,7 @@
 //! for the rest, so its speaker doesn't change either.
 
 pub use blablador_models::voice::{after_echo, echo_rest, is_echo, is_stop, language_of, settle_language, words, ECHO_AFTER, END_TOOL, END_TOOL_DESCRIPTION};
+use crate::tui::UserInput;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -208,7 +209,7 @@ impl Voice {
         language: Option<String>,
         engine: Engine,
         voice: Option<String>,
-        sink: Sender<Option<String>>,
+        sink: Sender<Option<UserInput>>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Voice, String> {
         if key.is_empty() {
@@ -520,7 +521,7 @@ impl Cutter {
 
 // ── the microphone ───────────────────────────────────────────────────────────
 
-fn listen(shared: Arc<Mutex<Shared>>, api: Api, sink: Sender<Option<String>>, cancel: Arc<AtomicBool>) {
+fn listen(shared: Arc<Mutex<Shared>>, api: Api, sink: Sender<Option<UserInput>>, cancel: Arc<AtomicBool>) {
     let heard: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
     let stream = match input_stream(heard.clone()) {
         Ok(s) => s,
@@ -739,7 +740,7 @@ fn chime(kind: Chime) {
 }
 
 /// One turn: Whisper, then the guards, then the chat.
-fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, sink: &Sender<Option<String>>, cancel: &AtomicBool, turn: Vec<f32>, over_speech: bool, busy_then: bool) {
+fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, sink: &Sender<Option<UserInput>>, cancel: &AtomicBool, turn: Vec<f32>, over_speech: bool, busy_then: bool) {
     let (busy, overlapped, ours, detail) = {
         let s = shared.lock().unwrap_or_else(|e| e.into_inner());
         let quiet = Instant::now() < s.quiet_until;
@@ -857,7 +858,7 @@ fn turn_heard(shared: &Arc<Mutex<Shared>>, api: &Api, sink: &Sender<Option<Strin
     log(&format!("-> sent again={again} text={text:?}"));
     shared.lock().unwrap_or_else(|e| e.into_inner()).question_language = language_of(&text).map(str::to_string);
     // No sound: the question appears in the chat at once, and a chime on every turn was heard as constant beeping.
-    let _ = sink.send(Some(text));
+    let _ = sink.send(Some(UserInput::voice(text)));
 }
 
 /// The default microphone, downmixed to mono and resampled to what Whisper wants.

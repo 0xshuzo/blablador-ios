@@ -949,12 +949,36 @@ fn path_matches_in(word: &str, cwd: &std::path::Path) -> Vec<PathChoice> {
         .collect()
 }
 
+/// Where a line came from: typing (including commands and steering) or the microphone's transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputOrigin {
+    Keyboard,
+    Voice,
+}
+
+/// A line handed to the chat loop, with its origin so voice transcripts cannot run local commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserInput {
+    pub text: String,
+    pub origin: InputOrigin,
+}
+
+impl UserInput {
+    pub fn keyboard(text: impl Into<String>) -> UserInput {
+        UserInput { text: text.into(), origin: InputOrigin::Keyboard }
+    }
+
+    pub fn voice(text: impl Into<String>) -> UserInput {
+        UserInput { text: text.into(), origin: InputOrigin::Voice }
+    }
+}
+
 /// The main thread's side of the screen.
 pub struct Screen {
     state: Arc<Mutex<State>>,
-    lines: Receiver<Option<String>>,
+    lines: Receiver<Option<UserInput>>,
     /// The keyboard thread's end of the same channel, for voice mode to speak into.
-    send: Sender<Option<String>>,
+    send: Sender<Option<UserInput>>,
     /// Set while the user is talking instead of typing.
     voice: Option<crate::voice::Voice>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1372,7 +1396,7 @@ impl Screen {
     }
 
     /// Waits for the next line the user sends; None when they quit.
-    pub fn read_line(&mut self) -> Option<String> {
+    pub fn read_line(&mut self) -> Option<UserInput> {
         // A quit asked for during the turn that just ended: no queued message is sent after it.
         if QUIT.load(Ordering::Relaxed) {
             QUIT_SEEN.store(true, Ordering::Relaxed);
@@ -1386,12 +1410,12 @@ impl Screen {
             }
             (!s.steering.is_empty()).then(|| s.steering.remove(0))
         });
-        let line = match late {
-            Some(line) => line,
+        let input = match late {
+            Some(line) => UserInput::keyboard(line),
             None => loop {
-                let line = self.lines.recv().ok().flatten()?;
+                let input = self.lines.recv().ok().flatten()?;
                 // A queued message taken back to edit, or already sent with Ctrl-X Ctrl-S, is not sent again.
-                let taken = self.with(|s| match s.withdrawn.iter().position(|w| *w == line) {
+                let taken = self.with(|s| match s.withdrawn.iter().position(|w| *w == input.text) {
                     Some(i) => {
                         s.withdrawn.remove(i);
                         true
@@ -1399,10 +1423,11 @@ impl Screen {
                     None => false,
                 });
                 if !taken {
-                    break line;
+                    break input;
                 }
             },
         };
+        let line = input.text.clone();
         self.with(|s| {
             if let Some(i) = s.queued.iter().position(|q| *q == line) {
                 s.queued.remove(i);
@@ -1441,7 +1466,7 @@ impl Screen {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = crate::vault::write(&self.history_file, text.as_bytes());
-        Some(line)
+        Some(input)
     }
 
     /// Gives the terminal back for a moment, for something that talks to the user in the ordinary way (`/login`
@@ -3573,7 +3598,7 @@ fn chose(s: &mut State, which: Option<usize>) {
     }
 }
 
-fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &AtomicBool) {
+fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<UserInput>>, cancel: &AtomicBool) {
     if let Some((picker, send)) = &mut s.sessions {
         match picker.key(k) {
             crate::picker::Action::Stay => {}
@@ -3676,7 +3701,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 if let Some(line) = p.choose(p.selected) {
                     s.picker = None;
                     s.top = None;
-                    let _ = lines.send(Some(line));
+                    let _ = lines.send(Some(UserInput::keyboard(line)));
                 }
             }
             _ => {}
@@ -3741,7 +3766,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 s.toast("Sent now: the model reads it before its next step.");
             }
             Some(text) => {
-                let _ = lines.send(Some(text));
+                let _ = lines.send(Some(UserInput::keyboard(text)));
             }
             None => s.toast("Nothing to send."),
         }
@@ -3851,7 +3876,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             // on that job's own page, not on the list, because you already said which one you meant.
             if agent.job.is_some() {
                 // By its id, so the page lands on exactly that job with the cursor on it.
-                let _ = lines.send(Some(format!("/jobs {}", agent.id)));
+                let _ = lines.send(Some(UserInput::keyboard(format!("/jobs {}", agent.id))));
                 return;
             }
             s.viewing = Some(Viewed {
@@ -3911,7 +3936,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 if run_now(s, &format!("/{name}")) {
                     return;
                 }
-                let _ = lines.send(Some(format!("/{name}")));
+                let _ = lines.send(Some(UserInput::keyboard(format!("/{name}"))));
                 if s.busy {
                     s.queued.push(format!("/{name}"));
                 }
@@ -3955,7 +3980,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 if !text.trim_start().starts_with('/') {
                     // Every agent has a mailbox, a team's included: what you type goes there, and for a team's agent
                     // a private copy goes on the team's board, so its record shows what it was told.
-                    let _ = lines.send(Some(format!("/send {} {}", seen.id, text.trim())));
+                    let _ = lines.send(Some(UserInput::keyboard(format!("/send {} {}", seen.id, text.trim()))));
                     s.top = None;
                     return;
                 }
@@ -3970,7 +3995,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                     s.top = None;
                 } else {
                     s.top = None;
-                    let _ = lines.send(Some(steer));
+                    let _ = lines.send(Some(UserInput::keyboard(steer)));
                 }
                 return;
             }
@@ -3995,7 +4020,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 s.queued.push(text.clone());
             }
             s.top = None;
-            let _ = lines.send(Some(text));
+            let _ = lines.send(Some(UserInput::keyboard(text)));
         }
         // Ctrl-B: let the command in hand carry on without waiting for it. The turn goes on, the job keeps its
         // id, and /jobs has it. Esc still stops it outright — stopping and letting go are different wishes and
@@ -4277,7 +4302,7 @@ fn pr_click(s: &State, x: u16, y: u16) -> Option<(String, u64)> {
     Some((pr.url.clone(), pr.number))
 }
 
-fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
+fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<UserInput>>) {
     let (x, y) = (m.column, m.row);
     // An open page covers the whole screen: the mouse is its own, for scrolling and for selecting.
     if let Some((picker, send)) = &mut s.sessions {
@@ -4308,7 +4333,7 @@ fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
                     if let Some(line) = p.choose(n) {
                         s.picker = None;
                         s.top = None;
-                        let _ = lines.send(Some(line));
+                        let _ = lines.send(Some(UserInput::keyboard(line)));
                     }
                 }
             }
@@ -4332,7 +4357,7 @@ fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
                 if s.busy || s.question.is_some() {
                     s.toast("Open /jobs when this turn finishes.");
                 } else {
-                    let _ = lines.send(Some(format!("/jobs job:{id}")));
+                    let _ = lines.send(Some(UserInput::keyboard(format!("/jobs job:{id}"))));
                 }
                 return;
             }
@@ -4459,7 +4484,7 @@ const REPAINT_EVERY: Duration = Duration::from_secs(20);
 const PR_REFRESH: Duration = Duration::from_secs(15);
 
 /// The screen's thread: draws and handles keys and the mouse until the main thread closes it.
-fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<AtomicBool>) {
+fn run(state: Arc<Mutex<State>>, lines: Sender<Option<UserInput>>, cancel: Arc<AtomicBool>) {
     let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
     let Ok(mut terminal) = ratatui::Terminal::new(backend) else {
         restore();
@@ -4512,7 +4537,7 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
             // waits here until then rather than being dropped.
             if !s.delivering.is_empty() && !s.busy && s.question.is_none() && s.choice.is_none() && s.sessions.is_none() {
                 for message in std::mem::take(&mut s.delivering) {
-                    let _ = lines.send(Some(message));
+                    let _ = lines.send(Some(UserInput::keyboard(message)));
                 }
                 // Written down only now: it has been handed over, so it will not be handed over again.
                 if let Some(me) = crate::registry::self_id() {
@@ -4650,7 +4675,7 @@ const QUIT_GRACE: Duration = Duration::from_secs(10);
 /// a turn was queued like a message, so bla waited for the whole turn first. Now the turn is stopped (its foreground
 /// command with it: tools stop on the same flag Esc sets), and once it has returned the chat loop ends the ordinary way.
 /// A tool that ignores the stop does not get to hold bla open: after `QUIT_GRACE` everything is stopped and bla exits.
-fn request_quit(s: &mut State, cancel: &AtomicBool, lines: &Sender<Option<String>>) {
+fn request_quit(s: &mut State, cancel: &AtomicBool, lines: &Sender<Option<UserInput>>) {
     if QUIT.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -5307,7 +5332,7 @@ mod tests {
         s.hits.jobs.push((Rect::new(2, 30, 120, 1), 7));
         let click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 8, row: 30, modifiers: KeyModifiers::NONE };
         mouse(&mut s, click, &tx);
-        assert_eq!(rx.try_recv().unwrap().as_deref(), Some("/jobs job:7"));
+        assert_eq!(rx.try_recv().unwrap().map(|i| i.text).as_deref(), Some("/jobs job:7"));
         assert_eq!(s.input.iter().collect::<String>(), "draft");
         s.busy = true;
         mouse(&mut s, click, &tx);
@@ -5489,13 +5514,13 @@ mod tests {
 
         s.set_input("/jobs");
         press(&mut s, KeyCode::Enter);
-        assert_eq!(rx.try_recv().ok().flatten().as_deref(), Some("/jobs"), "a command still works from here");
+        assert_eq!(rx.try_recv().ok().flatten().map(|i| i.text).as_deref(), Some("/jobs"), "a command still works from here");
 
         // The same view of one that is not retired sends, as before.
         s.viewing.as_mut().unwrap().retired = false;
         s.set_input("are you there?");
         press(&mut s, KeyCode::Enter);
-        assert_eq!(rx.try_recv().ok().flatten().as_deref(), Some("/send gone are you there?"));
+        assert_eq!(rx.try_recv().ok().flatten().map(|i| i.text).as_deref(), Some("/send gone are you there?"));
     }
 
     /// A conversation opened from /jobs' Work tab is only read there: nothing typed is sent to it (it would start it in the
