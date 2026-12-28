@@ -136,6 +136,34 @@ final class StorageKeyTests: XCTestCase {
         XCTAssertEqual(get("appStorageKey"), key, "the old key was not adopted")
     }
 
+    /// A second creator must not overwrite the key the first one installed; it re-reads the existing key.
+    func testConcurrentFirstWritesShareOneStorageKey() {
+        let raceService = "de.fz-juelich.blablador.tests.race"
+        let previous = EncryptedStorage.keychainService
+        defer {
+            EncryptedStorage.keychainService = previous
+            Keychain.delete([kSecClass as String: kSecClassGenericPassword,
+                             kSecAttrService as String: raceService] as [String: Any])
+        }
+        EncryptedStorage.keychainService = raceService
+        Keychain.delete([kSecClass as String: kSecClassGenericPassword,
+                         kSecAttrService as String: raceService] as [String: Any])
+        let files = (0..<8).map { folder.appendingPathComponent("race-\($0).json") }
+        DispatchQueue.concurrentPerform(iterations: files.count) { index in
+            EncryptedStorage.write(Data("secret \(index)".utf8), to: files[index])
+        }
+        for (index, file) in files.enumerated() {
+            XCTAssertEqual(EncryptedStorage.read(file), Data("secret \(index)".utf8),
+                           "a concurrent key creator made an earlier file unreadable")
+        }
+        let stored = Keychain.copy([kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: raceService,
+                                    kSecAttrAccount as String: "appStorageKey",
+                                    kSecReturnData as String: true] as [String: Any],
+                                   accessible: kSecAttrAccessibleAfterFirstUnlock).data
+        XCTAssertEqual(stored?.count, 32)
+    }
+
     /// The desktop app's base64 key belongs to the desktop app and is not mistaken for ours.
     func testTheDesktopAppsKeyIsNotTakenOver() throws {
         put(Data("EX0XALFaU6XgBL00lwy0KBd07KUoNLO9mHQNSEu22Tk=".utf8), account: "storageKey")
@@ -197,6 +225,7 @@ final class KeychainFallbackTests: XCTestCase {
                           kSecAttrService as String: service,
                           kSecAttrAccount as String: "appStorageKey",
                           kSecValueData as String: Data("a key".utf8)] as [String: Any]
+        Keychain.delete(attributes)
         XCTAssertEqual(Keychain.add(attributes), errSecSuccess, "saving has to work without the keychain")
 
         let read = Keychain.copy([kSecClass as String: kSecClassGenericPassword,
@@ -270,6 +299,43 @@ final class KeychainFallbackTests: XCTestCase {
         XCTAssertEqual(Keychain.update(missing), errSecItemNotFound)
         XCTAssertEqual(Keychain.copy(missing, accessible: kSecAttrAccessibleAfterFirstUnlock).data, nil)
         Keychain.delete(query)
+    }
+}
+
+final class KeychainAccessGroupTests: XCTestCase {
+    private var root: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    }
+
+    func testAppUsesDedicatedKeychainGroup() {
+        XCTAssertEqual(Keychain.accessGroup, "4Q84Z7RZ3Z.de.fz-juelich.blablador.keychain")
+        XCTAssertNotEqual(Keychain.accessGroup, Keychain.legacyAccessGroup)
+        let app = try? String(contentsOf: root.appendingPathComponent("Blablador/Blablador/Blablador-macOS.entitlements"), encoding: .utf8)
+        XCTAssertTrue(app?.contains("com.apple.security.keychain-access-groups") == true)
+        XCTAssertTrue(app?.contains(Keychain.accessGroup) == true)
+    }
+
+    func testShareExtensionHasNoKeychainAccessGroup() throws {
+        let share = try String(contentsOf: root.appendingPathComponent("Blablador/BlabladorShare/BlabladorShare-macOS.entitlements"), encoding: .utf8)
+        XCTAssertFalse(share.contains("keychain-access-groups"))
+        XCTAssertFalse(share.contains(Keychain.accessGroup))
+    }
+
+    func testDuplicateAddDoesNotOverwriteAnExistingKey() {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: "de.fz-juelich.blablador.tests.duplicate",
+                                    kSecAttrAccount as String: "appStorageKey"]
+        defer { Keychain.delete(query) }
+        var first = query
+        first[kSecValueData as String] = Data("first".utf8)
+        var second = query
+        second[kSecValueData as String] = Data("second".utf8)
+        XCTAssertEqual(Keychain.add(first), errSecSuccess)
+        XCTAssertEqual(Keychain.add(second), errSecDuplicateItem)
+        var read = query
+        read[kSecReturnData as String] = true
+        XCTAssertEqual(Keychain.copy(read, accessible: kSecAttrAccessibleAfterFirstUnlock).data, Data("first".utf8))
     }
 }
 
