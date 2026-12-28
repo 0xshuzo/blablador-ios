@@ -35,13 +35,13 @@ final class ChatFindTests: XCTestCase {
     // earlier test, or a run against a local proxy, left in the test runner's defaults.
     override func setUp() {
         EncryptedStorage.keychainService = "de.fz-juelich.blablador.tests"
-        savedEndpoint = UserDefaults.standard.string(forKey: "apiEndpoint")
+        savedEndpoint = KeychainHelper.read("apiEndpoint")
         BlabladorAPI.endpoint = BlabladorAPI.defaultEndpoint
     }
 
     override func tearDown() {
         MockServer.stop()
-        if let savedEndpoint { BlabladorAPI.endpoint = savedEndpoint } else { UserDefaults.standard.removeObject(forKey: "apiEndpoint") }
+        if let savedEndpoint { BlabladorAPI.endpoint = savedEndpoint } else { KeychainHelper.save("", for: "apiEndpoint") }
     }
 
     func testFindsByMeaningAndReranks() async throws {
