@@ -139,6 +139,18 @@ final class WebPageTests: XCTestCase {
         XCTAssertFalse(text.contains("Imprint"))
         XCTAssertFalse(text.contains("Home | About"))
     }
+
+    func testMalformedHtmlAndNestedArticleStayBounded() {
+        let malformed = String(repeating: "<article><script>", count: 2_000) + "tail"
+        XCTAssertFalse(WebPage.readableText(malformed).isEmpty)
+        let nested = "<article><article>inner</article>outer</article>"
+        let nestedText = WebPage.readableText(nested)
+        XCTAssertTrue(nestedText.contains("inner"))
+        XCTAssertTrue(nestedText.contains("outer"))
+        XCTAssertEqual(WebPage.title(of: "<html><head><title>Case</title>"), "Case")
+        let late = String(repeating: "x", count: 100 * 1024) + "<title>Late</title>"
+        XCTAssertNil(WebPage.title(of: late), "title discovery is bounded to the first 100 KiB")
+    }
 }
 
 final class RenderingTests: XCTestCase {

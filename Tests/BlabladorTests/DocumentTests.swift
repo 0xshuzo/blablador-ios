@@ -11,6 +11,9 @@ final class DocumentTests: XCTestCase {
         XCTAssertTrue(GoogleDocs.exports(sheet!)[0].url.absoluteString.hasSuffix("export?format=csv&gid=42"))
         XCTAssertEqual(GoogleDocs.link(URL(string: "https://docs.google.com/presentation/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/edit")!)?.kind, .presentation)
         XCTAssertNil(GoogleDocs.link(URL(string: "https://example.org/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")!))
+        let badGid = GoogleDocs.link(URL(string: "https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/edit#gid=42abc")!)
+        XCTAssertNil(badGid?.gid, "a non-numeric gid is ignored")
+        XCTAssertFalse(GoogleDocs.exports(badGid!).isEmpty)
     }
 
     private let sample = """

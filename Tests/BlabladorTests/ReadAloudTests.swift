@@ -16,4 +16,12 @@ final class ReadAloudTests: XCTestCase {
         XCTAssertEqual(SpeechSynthesizer.chunks("Hello. Hi."), ["Hello. Hi."])
         XCTAssertEqual(SpeechSynthesizer.chunks("   "), [])
     }
+
+    @MainActor
+    func testSpeakableTextHandlesUnmatchedBracketsAndHeadings() {
+        let long = String(repeating: "[", count: 20_000) + "x"
+        XCTAssertFalse(SpeechSynthesizer.speakableText(long).isEmpty)
+        XCTAssertEqual(SpeechSynthesizer.speakableText("[label](https://example.org)"), "label")
+        XCTAssertEqual(SpeechSynthesizer.speakableText("# Heading\n- item"), "Heading\nitem")
+    }
 }
