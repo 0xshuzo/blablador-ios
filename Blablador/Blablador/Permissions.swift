@@ -37,7 +37,8 @@ final class ToolPermissions: ObservableObject {
         Kind(id: "calendarWrite", name: "Change calendars and reminders", icon: "calendar.badge.plus", detail: "Create, change, move and delete events; add reminders", defaultRule: .ask),
         Kind(id: "contacts", name: "Look up contacts", icon: "person.crop.circle", detail: "Names, phone numbers, emails", defaultRule: .allow),
         Kind(id: "location", name: "Current location", icon: "location", detail: "Where this device is, roughly", defaultRule: .ask),
-        Kind(id: "timers", name: "Timers and alarms", icon: "timer", detail: "Set, list and cancel timers and alarms", defaultRule: .allow),
+        Kind(id: "timers", name: "Timers and alarms", icon: "timer", detail: "Set and list timers", defaultRule: .allow),
+        Kind(id: "timersWrite", name: "Change timers and alarms", icon: "timer", detail: "Cancel timers and set alarms", defaultRule: .ask),
         Kind(id: "song", name: "Recognise songs", icon: "shazam.logo", detail: "Listen with the microphone and ask Shazam", defaultRule: .ask),
         Kind(id: "shortcuts", name: "Run Shortcuts (Mac)", icon: "square.stack.3d.up", detail: "Run your Shortcuts: Focus, Home, music, messages…", defaultRule: .ask),
         Kind(id: "applescript", name: "Run AppleScript (Mac)", icon: "applescript", detail: "Control apps and settings on this Mac", defaultRule: .ask),
@@ -108,7 +109,8 @@ final class ToolPermissions: ObservableObject {
         case "create_event", "update_event", "delete_event", "create_reminder": "calendarWrite"
         case "find_contacts": "contacts"
         case "current_location": "location"
-        case "set_timer", "set_alarm", "list_timers", "cancel_timer": "timers"
+        case "set_timer", "list_timers": "timers"
+        case "set_alarm", "cancel_timer": "timersWrite"
         case "identify_song": "song"
         case "list_shortcuts", "run_shortcut": "shortcuts"
         case "run_applescript": "applescript"
