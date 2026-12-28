@@ -57,7 +57,12 @@ enum WebSearch {
             URLQueryItem(name: "format", value: "json"),
             URLQueryItem(name: "categories", value: "images")
         ]
-        let (data, response) = try await URLSession.shared.data(from: components.url!)
+        let (stream, response) = try await URLSession.shared.bytes(from: components.url!)
+        var data = Data()
+        for try await byte in stream {
+            if data.count >= 2 * 1024 * 1024 { throw BlabladorAPIError.http(status: 413, body: "Image search response too large.") }
+            data.append(byte)
+        }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw BlabladorAPIError.http(status: http.statusCode, body: "Image search failed.")
         }
@@ -243,7 +248,11 @@ enum WebPage {
             let connection = NWConnection(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: port) ?? 443, using: params)
             do {
                 try await waitReady(connection)
-                let raw = try await sendAndReceive(connection, request: request, url: url, host: host, limit: limit)
+                let raw = try await withTaskCancellationHandler {
+                    try await sendAndReceive(connection, request: request, url: url, host: host, limit: limit)
+                } onCancel: {
+                    connection.cancel()
+                }
                 connection.cancel()
                 let parsed = try parseHTTP(raw, limit: limit)
                 return PinnedResponse(status: parsed.status, headers: parsed.headers, body: parsed.body)
@@ -280,14 +289,21 @@ enum WebPage {
         }
     }
 
+    private static func safeHeader(_ value: String) -> String {
+        value.unicodeScalars.map { scalar in scalar.value < 0x20 || scalar.value == 0x7F ? " " : String(scalar) }.joined()
+    }
+
     private static func sendAndReceive(_ connection: NWConnection, request: URLRequest, url: URL, host: String, limit: Int) async throws -> Data {
         let method = request.httpMethod ?? "GET"
-        let path = (url.path.isEmpty ? "/" : url.path) + (url.query.map { "?\($0)" } ?? "")
+        let encodedPath = url.path(percentEncoded: true)
+        let encodedQuery = url.query(percentEncoded: true)
+        let path = (encodedPath.isEmpty ? "/" : encodedPath) + (encodedQuery.map { "?\($0)" } ?? "")
+        if path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) { throw URLError(.badURL) }
         let port = url.port ?? 443
         let hostHeader = port == 443 ? host : "\(host):\(port)"
         var head = "\(method) \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
         for (key, value) in request.allHTTPHeaderFields ?? [:] where !["Host", "Connection", "Accept-Encoding"].contains(key) {
-            head += "\(key): \(value)\r\n"
+            head += "\(safeHeader(key)): \(safeHeader(value))\r\n"
         }
         head += "\r\n"
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -297,28 +313,46 @@ enum WebPage {
         }
         var raw = Data()
         while true {
-            let (chunk, complete) = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data?, Bool), Error>) in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, isComplete, error in
-                    if let error { continuation.resume(throwing: error) } else { continuation.resume(returning: (data, isComplete)) }
-                }
-            }
+            let (chunk, complete) = try await receiveChunk(connection)
             if let chunk, !chunk.isEmpty {
                 raw.append(chunk)
                 if raw.count > limit + 512 * 1024 { throw PageError.tooLarge }
             }
             if complete { break }
-            if let parsed = try? parseHTTP(raw, limit: limit), parsed.isComplete { break }
+            let parsed = try parseHTTP(raw, limit: limit)
+            if parsed.isComplete { break }
         }
         return raw
+    }
+
+    private static func receiveChunk(_ connection: NWConnection) async throws -> (Data?, Bool) {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data?, Bool), Error>) in
+            let lock = NSLock()
+            var done = false
+            func finish(_ result: Result<(Data?, Bool), Error>) {
+                lock.lock()
+                if done { lock.unlock(); return }
+                done = true
+                lock.unlock()
+                continuation.resume(with: result)
+            }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, isComplete, error in
+                if let error { finish(.failure(error)) } else { finish(.success((data, isComplete))) }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 30) { finish(.failure(URLError(.timedOut))) }
+        }
     }
 
     /// Parses an HTTP/1.1 response; `isComplete` is false while a Content-Length body or chunked body is still short.
     static func parseHTTP(_ raw: Data, limit: Int) throws -> (status: Int, headers: [String: String], body: Data, isComplete: Bool) {
         guard let headerEnd = raw.range(of: Data("\r\n\r\n".utf8)) else {
+            if raw.count > 64 * 1024 { throw URLError(.badServerResponse) }
             return (0, [:], Data(), false)
         }
+        guard headerEnd.lowerBound <= 64 * 1024 else { throw URLError(.badServerResponse) }
         let head = String(decoding: raw[..<headerEnd.lowerBound], as: UTF8.self)
         let lines = head.components(separatedBy: "\r\n")
+        guard lines.count <= 101 else { throw URLError(.badServerResponse) }
         guard let statusLine = lines.first else { throw URLError(.badServerResponse) }
         let parts = statusLine.split(separator: " ")
         guard parts.count >= 2, let status = Int(parts[1]) else { throw URLError(.badServerResponse) }
@@ -353,9 +387,10 @@ enum WebPage {
             let line = String(decoding: rest[..<lineEnd.lowerBound], as: UTF8.self).split(separator: ";").first ?? ""
             guard let size = Int(line.trimmingCharacters(in: .whitespaces), radix: 16) else { throw URLError(.badServerResponse) }
             rest = rest[lineEnd.upperBound...]
+            if size < 0 { throw URLError(.badServerResponse) }
             if size == 0 { return (out, true) }
-            if out.count + size > limit { throw PageError.tooLarge }
-            guard rest.count >= size + 2 else { return (out, false) }
+            if out.count > limit || size > limit - out.count { throw PageError.tooLarge }
+            guard rest.count >= 2, size <= rest.count - 2 else { return (out, false) }
             out.append(rest.prefix(size))
             rest = rest.dropFirst(size + 2)
         }
