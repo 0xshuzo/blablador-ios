@@ -603,10 +603,8 @@ fn main() {
     } else if chat {
         // A chat is where a newer bla may install itself: not in a pipe, not in JSON, and hidden by --quiet. The check
         // is remembered, so opening chats all day asks GitHub once.
-        if !args.quiet {
-            update::auto(&style);
-        }
-        run_chat(&mut agent, &settings, &busy, args.thinking, decide_first);
+        let update_available = if !args.quiet { update::auto(&style) } else { None };
+        run_chat(&mut agent, &settings, &busy, args.thinking, decide_first, update_available);
     } else {
         let mut ui: Box<dyn Ui> = if args.json { Box::new(ui::Json) } else { Box::new(ui::Terminal::new(false, args.thinking)) };
         busy.store(true, Ordering::Relaxed);
@@ -1190,7 +1188,7 @@ const CHAT_HELP: &str = "/help         this list
 !command      run a shell command and show the model its output
 @path         attach a file to your message";
 
-fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking: bool, decide_first: bool) {
+fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking: bool, decide_first: bool, update_available: Option<String>) {
     let _ = thinking;
     let mut screen = match tui::Screen::open(agent.cancel.clone(), util::bla_home().join("history")) {
         Ok(s) => s,
@@ -1238,7 +1236,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         let safe: Vec<String> = left.iter().map(|one| tui::clean(one)).collect();
         lines.push(format!("Left running by an earlier session: {}.", safe.join(", ")));
     }
-    screen.welcome(lines);
+    screen.welcome(lines, update_available);
     replay(&mut screen, &agent);
     tui::set_preview(settings.preview_lines);
     screen.set_info(&agent.model, agent.effort.as_deref(), &cwd);

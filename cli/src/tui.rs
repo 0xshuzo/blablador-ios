@@ -182,6 +182,8 @@ struct Item {
     page: Option<std::sync::Arc<crate::picker::Panel>>,
     /// Tool: a picture it read, drawn under it.
     picture: Option<Picture>,
+    /// Welcome: a newer release's version, shown next to bla's own version.
+    update: Option<String>,
 }
 
 /// A picture in the transcript: the image, and what the terminal is sent for it at one width.
@@ -227,6 +229,7 @@ impl Item {
             cache: None,
             page: None,
             picture: None,
+            update: None,
         }
     }
 
@@ -1108,8 +1111,10 @@ impl Screen {
     }
 
     /// The header: the logo, the version, the model and the folder, and lines under it.
-    pub fn welcome(&self, lines: Vec<String>) {
-        self.with(|s| s.push(Item::new(Kind::Welcome, lines.join("\n"))));
+    pub fn welcome(&self, lines: Vec<String>, update: Option<String>) {
+        let mut item = Item::new(Kind::Welcome, lines.join("\n"));
+        item.update = update;
+        self.with(|s| s.push(item));
     }
 
     /// Shows the folder's open pull request on the status line, if it has one, and keeps it up to date:
@@ -2086,10 +2091,14 @@ fn elapsed(d: Duration) -> String {
     }
 }
 
-fn welcome(text: &str, width: usize) -> Vec<Row> {
+fn welcome(text: &str, width: usize, update: Option<&str>) -> Vec<Row> {
     let dim = Style::default().fg(Color::DarkGray);
+    let mut version = format!("bla {}", env!("CARGO_PKG_VERSION"));
+    if let Some(latest) = update {
+        version.push_str(&format!(" · {latest} is out"));
+    }
     let mut info: Vec<(String, Style)> = vec![
-        (format!("bla {}", env!("CARGO_PKG_VERSION")), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        (version, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
         ("BLABLADOR on the command line".into(), Style::default()),
         (String::new(), Style::default()),
     ];
@@ -2167,7 +2176,7 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
     let dim = Style::default().fg(Color::DarkGray);
     let mut rows = vec![blank()];
     match item.kind {
-        Kind::Welcome => return welcome(&item.text, width),
+        Kind::Welcome => return welcome(&item.text, width, item.update.as_deref()),
         Kind::User => rows.extend(wrapped(
             &item.text,
             width,
@@ -5024,8 +5033,10 @@ mod tests {
     #[test]
     fn header_and_logo() {
         // The header is text now; the logo is pinned in the corner of the transcript.
-        let rows = welcome("model\nfolder", 80);
+        let rows = welcome("model\nfolder", 80, None);
         assert!(rows.iter().any(|r| r.plain.contains("bla ")));
+        let rows = welcome("model\nfolder", 80, Some("4.2.3"));
+        assert!(rows.iter().any(|r| r.plain.contains("bla ") && r.plain.contains("4.2.3 is out")));
         assert!(rows.iter().any(|r| r.plain.contains("BLABLADOR on the command line")));
         assert!(!rows.iter().any(|r| r.plain.contains('█')), "the logo should not scroll with the chat");
         assert_eq!(SMALL_LOGO.len(), 6);
