@@ -12,6 +12,11 @@ struct WhatsNewItem: Identifiable, Hashable {
 
 enum WhatsNew {
     static let releases: [(version: String, items: [WhatsNewItem])] = [
+        ("4.2.5", [
+            WhatsNewItem(icon: "key", title: "Keychain restored",
+                         text: "bla and the desktop app read the vault and API keys from the system keychain again; "
+                         + "sessions and job logs are sealed again and the API key is no longer left in a file."),
+        ]),
         ("4.2.4", [
             WhatsNewItem(icon: "bolt", title: "Faster startup",
                          text: "bla no longer re-wraps old background job logs on every start when the vault key is "
