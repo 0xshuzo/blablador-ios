@@ -14,6 +14,9 @@ struct ChatView: View {
 #endif
 
     @State private var draft = ""
+    /// A share or link whose text began with a slash command: it must be typed again before it can run.
+    @State private var commandLocked = false
+    @State private var lockedDraft = ""
     @State private var attachments: [Data] = []
     @State private var documents: [DocumentAttachment] = []
     @State private var mentions: [Mention] = []
@@ -310,7 +313,7 @@ struct ChatView: View {
                     .frame(maxWidth: .infinity)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            ComposerView(draft: $draft, attachments: $attachments, documents: $documents, mentions: $mentions, imageMode: $imageMode, videoMode: $videoMode, speechMode: $speechMode, droppedFiles: $droppedFiles, speech: speech, focused: $inputFocused, onSend: send)
+            ComposerView(draft: $draft, commandLocked: $commandLocked, lockedDraft: lockedDraft, attachments: $attachments, documents: $documents, mentions: $mentions, imageMode: $imageMode, videoMode: $videoMode, speechMode: $speechMode, droppedFiles: $droppedFiles, speech: speech, focused: $inputFocused, onSend: send)
         }
         // Drop images and PDFs from Finder or Files onto the chat to attach them.
         .dropDestination(for: URL.self) { urls, _ in
@@ -659,6 +662,8 @@ struct ChatView: View {
         shareArrived = Date()
         store.newChat()
         if share.locked { store.lockNewChat() }
+        lockedDraft = share.text
+        commandLocked = share.commandLocked
         draft = share.text
         droppedFiles += share.files
         inputFocused = true
@@ -932,6 +937,8 @@ private struct WelcomeView: View {
 
 private struct ComposerView: View {
     @Binding var draft: String
+    @Binding var commandLocked: Bool
+    let lockedDraft: String
     @Binding var attachments: [Data]
     @Binding var documents: [DocumentAttachment]
     @Binding var mentions: [Mention]
@@ -1191,7 +1198,10 @@ private struct ComposerView: View {
         .animation(.spring(duration: 0.25), value: canSend)
         .animation(.spring(duration: 0.25), value: attachments.count)
         .animation(.spring(duration: 0.25), value: documents.count)
-        .onChange(of: draft) { _, text in if text.isEmpty { editingID = nil } }
+        .onChange(of: draft) { _, text in
+            if commandLocked && text != lockedDraft { commandLocked = false }
+            if text.isEmpty { editingID = nil }
+        }
         .onChange(of: store.current?.id) { _, _ in editingID = nil }
         .onChange(of: imageMode) { _, on in if on { speechMode = false; videoMode = false } }
         .onChange(of: speechMode) { _, on in if on { imageMode = false; videoMode = false } }
@@ -1516,6 +1526,10 @@ private struct ComposerView: View {
     }
 
     private func runSlashCommand() -> Bool {
+        if commandLocked {
+            showNotice("Type the command yourself to run it")
+            return true
+        }
         guard let (_, argument) = SlashCommand.parse(draft), let action = SlashCommand.action(for: draft) else { return false }
 #if os(macOS)
         // Typed /proof goes to bla as it is, bare too (it then says what is installed and how to start).
@@ -1583,7 +1597,16 @@ private struct ComposerView: View {
 #endif
         case let .securityAudit(path):
 #if os(macOS)
-            if let message = SecurityAudit.shared.begin(typed: (path as NSString).expandingTildeInPath, store: store) {
+            let typed = (path as NSString).expandingTildeInPath
+            var isDir: ObjCBool = false
+            if !typed.isEmpty, FileManager.default.fileExists(atPath: typed, isDirectory: &isDir), isDir.boolValue {
+                Task { @MainActor in
+                    guard await store.approvePathAccess(kind: "command", title: "Audit \(URL(fileURLWithPath: typed).lastPathComponent)?", detail: typed, icon: "checkmark.shield") else { return }
+                    if let message = SecurityAudit.shared.begin(typed: typed, store: store) {
+                        showNotice(message)
+                    }
+                }
+            } else if let message = SecurityAudit.shared.begin(typed: typed, store: store) {
                 showNotice(message)
             }
 #endif
@@ -1605,7 +1628,10 @@ private struct ComposerView: View {
             let typed = (path as NSString).expandingTildeInPath
             var isFolder: ObjCBool = false
             if !typed.isEmpty, FileManager.default.fileExists(atPath: typed, isDirectory: &isFolder), isFolder.boolValue {
-                store.workspace = URL(fileURLWithPath: typed, isDirectory: true)
+                Task { @MainActor in
+                    guard await store.approvePathAccess(kind: "outsideRead", title: "Work in \(URL(fileURLWithPath: typed).lastPathComponent)?", detail: typed, icon: "folder") else { return }
+                    store.workspace = URL(fileURLWithPath: typed, isDirectory: true)
+                }
             } else if let url = chooseWorkspace() {
                 store.workspace = url
             }

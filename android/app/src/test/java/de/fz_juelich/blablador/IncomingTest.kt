@@ -12,8 +12,8 @@ class IncomingTest {
             Incoming.parse("blablador://ask?q=What%20is%20JUPITER%3F"))
     }
 
-    @Test fun newLinkFillsTheComposer() {
-        assertEquals(Incoming.Share("Summarise this\nhttps://example.org/a?b=1"),
+    @Test fun newLinkFillsTheComposerAndLocksMemory() {
+        assertEquals(Incoming.Share("Summarise this\nhttps://example.org/a?b=1", locked = true),
             Incoming.parse("blablador://new?text=Summarise+this&url=https%3A%2F%2Fexample.org%2Fa%3Fb%3D1"))
     }
 

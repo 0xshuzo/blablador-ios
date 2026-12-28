@@ -1281,9 +1281,11 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         screen.accept_empty(wizard.is_some());
         // What was typed on the command line (`bla audit PATH`) comes first, as if typed here.
         let first = FIRST_INPUT.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(line) = first.or_else(|| screen.read_line()) else {
+        let Some(entry) = first.map(tui::UserInput::keyboard).or_else(|| screen.read_line()) else {
             break;
         };
+        let origin = entry.origin;
+        let line = entry.text;
         // A title that came while the user typed is kept now: they may be about to leave.
         keep_title(agent, &screen, &mut pending_title, std::time::Duration::ZERO);
         if let Some(w) = wizard.as_mut() {
@@ -1319,6 +1321,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         }
         busy.store(true, Ordering::Relaxed);
 
+        if origin == tui::InputOrigin::Keyboard {
         if let Some(command) = input.strip_prefix('!') {
             let tool = agent.host.tool("bash").cloned();
             match tool {
@@ -1761,6 +1764,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 },
             }
             continue;
+        }
         }
 
         // Named by what the user typed. A command's briefing goes to the model but never names the chat.

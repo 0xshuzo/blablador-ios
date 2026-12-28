@@ -91,7 +91,11 @@ object DocumentExport {
         if (span.code) html = "<code>$html</code>"
         if (span.italic) html = "<em>$html</em>"
         if (span.bold) html = "<strong>$html</strong>"
-        span.link?.let { html = "<a href=\"${escape(it)}\">$html</a>" }
+        span.link?.let { link ->
+            if (link.startsWith("http://", ignoreCase = true) || link.startsWith("https://", ignoreCase = true)) {
+                html = "<a href=\"${escape(link)}\" rel=\"noopener noreferrer\">$html</a>"
+            }
+        }
         html
     }
 

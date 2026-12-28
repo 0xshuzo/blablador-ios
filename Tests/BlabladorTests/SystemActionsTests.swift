@@ -14,8 +14,33 @@ final class SystemActionsTests: XCTestCase {
         XCTAssertNotNil(SystemActions.alarmTime("2026-12-11T06:30")?.date)
     }
 
+    func testTimerSecondsConversionIsChecked() {
+        XCTAssertEqual(SystemActions.timerSeconds(600), 600)
+        XCTAssertEqual(SystemActions.timerSeconds(600.0), 600)
+        XCTAssertEqual(SystemActions.timerSeconds(" 600 "), 600)
+        XCTAssertNil(SystemActions.timerSeconds(Double.nan))
+        XCTAssertNil(SystemActions.timerSeconds(Double.infinity))
+        XCTAssertNil(SystemActions.timerSeconds(1.5))
+        XCTAssertNil(SystemActions.timerSeconds(Double(Int.max)))
+        XCTAssertNil(SystemActions.timerSeconds("1.5"))
+        XCTAssertNil(SystemActions.timerSeconds(nil))
+    }
+
+    func testAlarmRepeatIsValidated() {
+        for value in ["none", "daily", "weekdays", "weekends"] {
+            XCTAssertEqual(SystemActions.alarmRepeat(value), value)
+        }
+        XCTAssertEqual(SystemActions.alarmRepeat(nil), "none")
+        XCTAssertNil(SystemActions.alarmRepeat("hourly"))
+        XCTAssertNil(SystemActions.alarmRepeat(42))
+    }
+
     func testToolsArePermissioned() {
         XCTAssertEqual(ToolPermissions.kind(of: "set_timer"), "timers")
+        XCTAssertEqual(ToolPermissions.kind(of: "list_timers"), "timers")
+        XCTAssertEqual(ToolPermissions.kind(of: "set_alarm"), "timersWrite")
+        XCTAssertEqual(ToolPermissions.kind(of: "cancel_timer"), "timersWrite")
+        XCTAssertEqual(ToolPermissions.kinds.first { $0.id == "timersWrite" }?.defaultRule, .ask)
         XCTAssertEqual(ToolPermissions.kind(of: "run_applescript"), "applescript")
         XCTAssertEqual(ToolPermissions.kind(of: "run_shortcut"), "shortcuts")
         XCTAssertEqual(ToolPermissions.kind(of: "list_shortcuts"), "shortcuts", "listing Shortcuts follows the same rule as running one")

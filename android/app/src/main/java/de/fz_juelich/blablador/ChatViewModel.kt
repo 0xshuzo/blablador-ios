@@ -48,6 +48,7 @@ import de.fz_juelich.blablador.data.DataFiles
 import de.fz_juelich.blablador.data.complete
 import de.fz_juelich.blablador.data.McpLibrary
 import de.fz_juelich.blablador.data.McpTool
+import de.fz_juelich.blablador.data.OutsideText
 import de.fz_juelich.blablador.data.MemoryStore
 import de.fz_juelich.blablador.data.MolecularJob
 import de.fz_juelich.blablador.data.MolecularStore
@@ -93,6 +94,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -438,35 +441,91 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     @Suppress("DEPRECATION")
                     intent.getParcelableArrayListExtra<Uri>(android.content.Intent.EXTRA_STREAM)?.let(::addAll)
                 }.distinct()
-                viewModelScope.launch { incoming = Incoming.Share(text, copyShared(app, uris)) }
+                queueShare(text, app, uris)
             }
             android.content.Intent.ACTION_VIEW -> {
                 val data = intent.data ?: return
                 if (data.scheme == "blablador") incoming = Incoming.parse(data.toString())
-                else viewModelScope.launch { incoming = Incoming.Share("", copyShared(app, listOf(data))) }
+                else queueShare("", app, listOf(data))
             }
             ACTION_NEW_CHAT -> incoming = Incoming.Share("")
             ACTION_ADD_MEMORY -> incoming = Incoming.AddMemory
         }
     }
 
+    private val sharedCopyMutex = Mutex()
+    private var sharedCopyJob: Job? = null
+    @Volatile private var sharedCopyDir: java.io.File? = null
+    private val maxSharedUris = 20
+
+    /// Cancels and cleans the previous pending import, then copies this batch under one aggregate byte budget.
+    private fun queueShare(text: String, app: Application, uris: List<Uri>) {
+        sharedCopyJob?.cancel()
+        sharedCopyDir?.deleteRecursively()
+        sharedCopyDir = null
+        if (uris.size > maxSharedUris) {
+            incoming = Incoming.Share(text, emptyList())
+            return
+        }
+        sharedCopyJob = viewModelScope.launch {
+            sharedCopyMutex.withLock {
+                if (!isActive) return@withLock
+                val files = try {
+                    copyShared(app, uris)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    emptyList()
+                }
+                if (isActive) incoming = Incoming.Share(text, files)
+            }
+        }
+    }
+
     private suspend fun copyShared(app: Application, uris: List<Uri>): List<java.io.File> = withContext(Dispatchers.IO) {
+        if (uris.size > maxSharedUris) return@withContext emptyList()
         val folder = java.io.File(app.cacheDir, "shared/" + java.util.UUID.randomUUID()).apply { mkdirs() }
-        uris.mapIndexedNotNull { index, uri ->
-            // Only content:// from another app through this app's provider path: a file:// or a direct Uri
-            // naming a file inside the app's own data folder is not shared content and is refused.
-            if (uri.scheme != "content") return@mapIndexedNotNull null
-            runCatching {
-                val name = app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                    if (it.moveToFirst()) it.getString(0) else null
-                } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Shared ${index + 1}"
-                val type = app.contentResolver.getType(uri).orEmpty()
-                // Photos often come without an extension; the attachment code goes by name.
-                val named = if ('.' !in name && type.startsWith("image/")) "$name.${type.substringAfter('/')}" else name
-                val file = java.io.File(folder, named.replace('/', '_'))
-                app.contentResolver.openInputStream(uri)?.use { input -> file.outputStream().use { copyLimited(input, it) } } ?: return@runCatching null
-                file
-            }.getOrNull()
+        sharedCopyDir = folder
+        var complete = false
+        try {
+            var remaining = maxAttachmentBytes.toLong()
+            val files = mutableListOf<java.io.File>()
+            for ((index, uri) in uris.withIndex()) {
+                if (!isActive) throw CancellationException()
+                // Only content:// from another app through this app's provider path: a file:// or a direct Uri
+                // naming a file inside the app's own data folder is not shared content and is refused.
+                if (uri.scheme != "content") continue
+                var file: java.io.File? = null
+                try {
+                    val name = app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Shared ${index + 1}"
+                    val type = app.contentResolver.getType(uri).orEmpty()
+                    // Photos often come without an extension; the attachment code goes by name.
+                    val named = if ('.' !in name && type.startsWith("image/")) "$name.${type.substringAfter('/')}" else name
+                    val safe = named.replace('/', '_').replace('\\', '_')
+                    if (safe == "." || safe == ".." || safe.isEmpty()) continue
+                    file = java.io.File(folder, safe)
+                    val limit = minOf(maxAttachmentBytes.toLong(), remaining)
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        file!!.outputStream().use { output -> copyLimited(input, output, limit.toInt()) }
+                    } ?: continue
+                    val size = file.length()
+                    remaining -= size
+                    files += file
+                } catch (e: CancellationException) {
+                    file?.delete()
+                    throw e
+                } catch (e: Exception) {
+                    file?.delete()
+                    if (remaining <= 0) break
+                }
+            }
+            complete = true
+            files
+        } finally {
+            if (!complete) folder.deleteRecursively()
+            if (sharedCopyDir === folder) sharedCopyDir = null
         }
     }
 
@@ -621,7 +680,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
              mentions: List<Mention> = emptyList(), createImage: Boolean = false, createVideo: Boolean = false, speak: Boolean = false) {
         var trimmed = text.trim()
         var mentions = mentions
-        val goal = GoalTools.command(trimmed)
+        // Text from a share or link is data, not a command: never interpret /goal or /btw for it.
+        val externallyLocked = pendingMemoryLocked || isMemoryLocked
+        val goal = if (externallyLocked) null else GoalTools.command(trimmed)
         if (goal != null) {
             if (goal.isEmpty()) return
             trimmed = goal
@@ -629,7 +690,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         // /btw is answered beside the reply, not in place of it, so it may be asked while one is being written.
         // In a chat that doesn't exist yet there is nothing to ask beside: it starts the chat instead.
-        val aside = AsideTools.command(trimmed)
+        val aside = if (externallyLocked) null else AsideTools.command(trimmed)
         if (aside != null) {
             if (aside.isEmpty()) return
             if (currentId != null) {
@@ -722,6 +783,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val model = selectedModel
         // Looking things up is allowed if the user allows the web tools at all; nothing that changes anything is.
         val web = permissions.filter(listOfNotNull(Tools.readPage, Tools.webSearch.takeIf { webSearchEnabled }))
+        val offered = web.mapNotNull { (it["function"] as? JsonObject)?.get("name")?.let(::jsonString) }.toSet()
         var context: List<JsonObject> = if (conversation == null) emptyList() else {
             val covered = minOf(conversation.summaryCount ?: 0, conversation.messages.size)
             var earlier = conversation.messages.drop(covered).filter { !it.isError }
@@ -766,10 +828,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     for (call in calls) {
                         val arguments = runCatching { Json.parseToJsonElement(call.arguments.ifBlank { "{}" }) as JsonObject }.getOrNull() ?: JsonObject(emptyMap())
-                        val (output, state) = runAsideTool(call.name, arguments, asideID, chatID, known)
+                        val (output, state) = runAsideTool(call.name, arguments, asideID, chatID, known, offered)
                         known.result(call.name, call.arguments, output)
                         trace = trace.copy(calls = trace.calls + TraceCall(tool = call.name, arguments = call.arguments, result = output.take(4_000), state = state))
-                        messages += buildJsonObject { put("role", "tool"); put("tool_call_id", call.id); put("content", output) }
+                        val content = if (state == StepState.done && KnownAddresses.readsOutside(call.name)) OutsideText.frame(call.name, output) else output
+                        messages += buildJsonObject { put("role", "tool"); put("tool_call_id", call.id); put("content", content) }
                     }
                     answer = ""
                 }
@@ -829,10 +892,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Runs one tool call for an aside: only looking things up, nothing that changes anything. */
-    private suspend fun runAsideTool(name: String, arguments: JsonObject, aside: String, chat: String, known: KnownAddresses): Pair<String, StepState> {
+    private suspend fun runAsideTool(name: String, arguments: JsonObject, aside: String, chat: String, known: KnownAddresses, offered: Set<String>): Pair<String, StepState> {
         updateAside(aside) { it.copy(status = null) }
+        if (name !in offered) return "The tool $name is not available for a side question. Answer with what you know." to StepState.denied
         val query = jsonString(arguments["query"]).orEmpty()
         if (name == "web_search" && query.isNotEmpty()) {
+            if (!authorize("web", chat, "Search the web?", query)) return "The user declined web access. Answer with what you know." to StepState.denied
             updateAside(aside) { it.copy(status = "Searching “$query”") }
             return try {
                 val results = WebSearch.search(query, jsonString(arguments["category"]), jsonString(arguments["time_range"]))
@@ -847,6 +912,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val address = jsonString(arguments["url"])
         if (name == "read_page" && !address.isNullOrBlank()) {
+            if (!authorize("web", chat, "Read this page?", address)) return "The user declined web access. Answer with what you know." to StepState.denied
             if (!known.knows(address) && !authorize("newAddress", chat, "Open this page? Its address didn't come from you or a search in this chat.", address)) {
                 return "The user declined to open this page. Answer with what you know." to StepState.denied
             }
@@ -1360,7 +1426,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun runTask(task: ScheduledTask): String {
         val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date())
         val message = ChatMessage(role = ChatRole.user, content = task.prompt,
-            mentions = if (task.webSearch) listOf(Mention(Mention.Kind.tool, "web", "Web search")) else emptyList())
+            mentions = taskMentions(task, webSearchEnabled))
         val conversation = Conversation(title = "${task.title} · $date", model = selectedModel, messages = listOf(message))
         conversations.add(0, conversation)
         persist()
@@ -1609,6 +1675,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     "The tool ${call.name} is not available in this chat, so it was not run." to StepState.denied
                 }
+                val toolContent = if (state == StepState.done && KnownAddresses.readsOutside(call.name)) OutsideText.frame(call.name, output) else output
                 // Groups the model just turned on are sent from the next request of this turn on.
                 if (call.name == ToolChoice.NAME && state == StepState.done) {
                     val sent = tools.mapNotNull { (it["function"] as? JsonObject)?.get("name")?.let(::jsonString) }.toSet()
@@ -1618,7 +1685,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 known.result(call.name, call.arguments, output)
                 traced = traced.copy(result = output.take(4_000), seconds = (System.currentTimeMillis() - started) / 1000.0, state = state)
                 updateMessage(replyId) { m -> m.copy(trace = m.trace?.let { t -> t.copy(calls = t.calls.map { if (it.id == traced.id) traced else it }) }) }
-                messages += buildJsonObject { put("role", "tool"); put("tool_call_id", call.id); put("content", output) }
+                messages += buildJsonObject { put("role", "tool"); put("tool_call_id", call.id); put("content", toolContent) }
             }
             updateMessage(replyId) { it.copy(status = if (checking) "Checking the result…" else de.fz_juelich.blablador.data.PotatoVerbs.random()) }
         }
@@ -2020,7 +2087,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if ("$chat|$kind" in chatAllowed) return true
         if (chat != currentId || !appVisible) Notifier.notify(getApplication(), "Blablador needs your OK", title, chat)
         val deferred = kotlinx.coroutines.CompletableDeferred<ApprovalChoice>()
-        val approval = ToolApproval(chat, kind, title, detail.take(2_000), deferred)
+        val approval = ToolApproval(chat, kind, title, detail, deferred)
         approvals += approval
         val choice = try { deferred.await() } finally { approvals.remove(approval) }
         when (choice) {
@@ -2113,6 +2180,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val chat = conversations.firstOrNull { c -> c.messages.any { it.id == replyId } }
         viewModelScope.launch {
             runCatching { chatIndex.update(conversations.toList(), api) }
+            if (chat?.isMemoryLocked == true) return@launch
             if (!memory.enabled || !memory.learnsAutomatically) return@launch
             val facts = runCatching { memory.learn(question, if (userOnly) null else reply.content, api, model, chat) }.getOrDefault(emptyList())
             if (facts.isEmpty()) return@launch
@@ -2140,6 +2208,10 @@ fun markingInterrupted(conversation: Conversation): Conversation = conversation.
         m.copy(content = "The reply was interrupted. Tap Regenerate to try again.", isError = true)
     else m
 })
+
+/// A scheduled run gets the web mention only when both the task and the current global setting allow web search.
+internal fun taskMentions(task: ScheduledTask, webEnabled: Boolean): List<Mention> =
+    if (task.webSearch && webEnabled) listOf(Mention(Mention.Kind.tool, "web", "Web search")) else emptyList()
 
 /** A helper model's refusal instead of a title, e.g. "I'm sorry, but I can't help with that". */
 fun isRefusal(text: String): Boolean {

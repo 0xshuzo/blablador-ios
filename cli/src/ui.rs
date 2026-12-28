@@ -44,7 +44,7 @@ pub trait Ui {
 }
 
 /// Text safe to print on one line of the terminal: no escape codes, no control characters, no line breaks.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     crate::tui::clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -99,7 +99,8 @@ impl Terminal {
 
 /// The first lines of a tool's output, dimmed, for the chat view.
 fn preview(text: &str, lines: usize) -> String {
-    let all: Vec<&str> = text.lines().collect();
+    let clean = crate::tui::clean(text);
+    let all: Vec<&str> = clean.lines().collect();
     let mut shown: Vec<String> = all.iter().take(lines).map(|l| crate::util::clip(l, 160).to_string()).collect();
     if all.len() > lines {
         shown.push(format!("… {} more lines", all.len() - lines));
@@ -112,20 +113,22 @@ impl Ui for Terminal {
         if self.in_thinking {
             self.close_line();
         }
+        let clean = crate::tui::clean(text);
         if self.out.on {
-            print!("{}", crate::colours::strong_text(text));
+            print!("{}", crate::colours::strong_text(&clean));
         } else {
-            print!("{text}");
+            print!("{clean}");
         }
         let _ = std::io::stdout().flush();
-        self.line_open = !text.ends_with('\n');
+        self.line_open = !clean.ends_with('\n');
     }
 
     fn thinking(&mut self, text: &str) {
         if !self.show_thinking {
             return;
         }
-        let styled = self.side_style().dim(text);
+        let clean = crate::tui::clean(text);
+        let styled = self.side_style().dim(&clean);
         if self.chat {
             print!("{styled}");
             let _ = std::io::stdout().flush();
@@ -133,7 +136,7 @@ impl Ui for Terminal {
             eprint!("{styled}");
         }
         self.in_thinking = true;
-        self.line_open = !text.ends_with('\n');
+        self.line_open = !clean.ends_with('\n');
     }
 
     fn end_reply(&mut self) {
@@ -142,7 +145,8 @@ impl Ui for Terminal {
 
     fn tool_start(&mut self, name: &str, summary: &str) {
         let s = self.side_style();
-        let line = format!("{} {} {}", s.cyan("●"), s.bold(name), crate::util::clip(summary, 200));
+        let summary = one_line(summary);
+        let line = format!("{} {} {}", s.cyan("●"), s.bold(name), crate::util::clip(&summary, 200));
         self.side(&line);
     }
 
@@ -166,6 +170,8 @@ impl Ui for Terminal {
         if !reason.is_empty() {
             eprintln!("  {}", s.dim(&reason));
         }
+        // Reset styling and erase the line before the genuine input prompt, so model output cannot leave one behind.
+        eprint!("\x1b[0m\r\x1b[K");
         eprint!("  Allow? [y]es  [a]lways here  [n]o › ");
         let _ = std::io::stderr().flush();
         let answer = read_answer();
@@ -187,6 +193,7 @@ impl Ui for Terminal {
         for (i, option) in options.iter().enumerate() {
             eprintln!("  {}. {}", i + 1, one_line(option));
         }
+        eprint!("\x1b[0m\r\x1b[K");
         eprint!("  Which? [1-{}] › ", options.len());
         let _ = std::io::stderr().flush();
         let answer = read_answer();
@@ -205,13 +212,15 @@ impl Ui for Terminal {
     }
 
     fn notice(&mut self, text: &str) {
-        let line = self.side_style().dim(text);
+        let clean = crate::tui::clean(text);
+        let line = self.side_style().dim(&clean);
         self.side(&line);
     }
 
     fn error(&mut self, text: &str) {
         self.close_line();
-        eprintln!("{}", Style::stderr().red(text));
+        let clean = crate::tui::clean(text);
+        eprintln!("{}", Style::stderr().red(&clean));
     }
 
     fn usage(&mut self, usage: &Usage) {
@@ -306,6 +315,14 @@ pub fn json_answer(line: &str) -> Approval {
 
 #[cfg(test)]
 mod json_approval_tests {
+    #[test]
+    fn terminal_text_strips_escapes_and_bidi() {
+        let line = one_line("ok \u{1b}[2J\u{1b}]0;title\u{7}\u{202E}evil\nnext");
+        assert_eq!(line, "ok evil next");
+        let preview = preview("a\u{1b}[31mb\u{202E}c", 1);
+        assert_eq!(preview, "  abc");
+    }
+
     use super::*;
 
     #[test]

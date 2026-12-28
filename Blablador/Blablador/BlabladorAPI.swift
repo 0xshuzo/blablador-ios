@@ -22,10 +22,21 @@ enum BlabladorAPIError: LocalizedError {
 
 struct BlabladorAPI {
     static let defaultEndpoint = "https://api.blablador.fz-juelich.de/v1"
-    /// The OpenAI-compatible endpoint, Blablador unless changed in Settings.
+    /// The OpenAI-compatible endpoint, Blablador unless changed in Settings. It lives in the Keychain, not
+    /// UserDefaults, so another same-user process cannot redirect the stored bearer credential to its own host.
     static var endpoint: String {
-        get { UserDefaults.standard.string(forKey: "apiEndpoint") ?? defaultEndpoint }
-        set { UserDefaults.standard.set(newValue, forKey: "apiEndpoint") }
+        get {
+            if let stored = KeychainHelper.read("apiEndpoint") { return stored }
+            // First access after upgrading: adopt the old UserDefaults value once, then remove it.
+            let legacy = UserDefaults.standard.string(forKey: "apiEndpoint") ?? defaultEndpoint
+            KeychainHelper.save(legacy, for: "apiEndpoint")
+            UserDefaults.standard.removeObject(forKey: "apiEndpoint")
+            return legacy
+        }
+        set {
+            KeychainHelper.save(newValue, for: "apiEndpoint")
+            UserDefaults.standard.removeObject(forKey: "apiEndpoint")
+        }
     }
     static var baseURL: URL {
         URL(string: endpoint.trimmingCharacters(in: .whitespacesAndNewlines)) ?? URL(string: defaultEndpoint)!

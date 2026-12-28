@@ -193,8 +193,6 @@ pub fn run_with(
         command.env(key, value);
     }
     command
-        .arg("--")
-        .arg(spec.prompt)
         .current_dir(spec.cwd)
         // Its own id, so whatever it starts records it as the parent instead of inheriting ours.
         .env(crate::registry::ENV_ID, watching.lock().unwrap().id())
@@ -204,7 +202,7 @@ pub fn run_with(
         // A child that upgraded bla would pull the binary out from under this very session: own_exe() then
         // points at a deleted path and every later agent fails to start.
         .env("BLA_NO_UPDATE_CHECK", "1")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Its own process group, so stopping an agent stops everything it started. Without this, killing the
@@ -217,6 +215,10 @@ pub fn run_with(
         command.process_group(0);
     }
     let mut child = command.spawn().map_err(|e| format!("could not start: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(spec.prompt.as_bytes());
+    }
 
     let shared = Arc::new(Mutex::new((Outcome::default(), String::new(), None::<String>)));
     let collected = shared.clone();
