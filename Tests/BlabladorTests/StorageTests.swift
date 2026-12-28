@@ -225,6 +225,7 @@ final class KeychainFallbackTests: XCTestCase {
                           kSecAttrService as String: service,
                           kSecAttrAccount as String: "appStorageKey",
                           kSecValueData as String: Data("a key".utf8)] as [String: Any]
+        Keychain.delete(attributes)
         XCTAssertEqual(Keychain.add(attributes), errSecSuccess, "saving has to work without the keychain")
 
         let read = Keychain.copy([kSecClass as String: kSecClassGenericPassword,
