@@ -15,6 +15,11 @@ data class WhatsNewItem(val icon: String, val title: String, val text: String, v
 
 object WhatsNew {
     val releases: List<Pair<String, List<WhatsNewItem>>> = listOf(
+        "4.2.4" to listOf(
+            WhatsNewItem("bolt", "Faster startup",
+                "bla no longer re-wraps old background job logs on every start when the vault key is unavailable, " +
+                    "which could make startup take 25–50 seconds and grow ~/.bla/jobs to gigabytes. Old job output reads correctly again."),
+        ),
         "4.2.3" to listOf(
             WhatsNewItem("check", "Security hardening",
                 "Audit fixes across the apps and bla: fresh approval after outside content, sealed job logs, bounded " +
