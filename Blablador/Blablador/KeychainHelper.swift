@@ -463,6 +463,7 @@ enum EncryptedStorage {
     static func removeDecryptedCopies() {
         try? FileManager.default.removeItem(at: decryptedDirectory)
         try? FileManager.default.removeItem(at: privateTemporary.appendingPathComponent("Exports"))
+        try? FileManager.default.removeItem(at: privateTemporary.appendingPathComponent("AgentOutput"))
     }
 
     static var decryptedDirectory: URL {
