@@ -509,7 +509,8 @@ enum DataFiles {
         if let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
            !["xlsx", "xls", "parquet", "npy", "npz"].contains(url.pathExtension.lowercased()) {
             let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
-            text += " \(lines.count) lines; the first \(min(lines.count, previewLines)):\n" + lines.prefix(previewLines).map { String($0.prefix(500)) }.joined(separator: "\n")
+            let preview = lines.prefix(previewLines).map { String($0.prefix(500)) }.joined(separator: "\n")
+            text += " \(lines.count) lines; the first \(min(lines.count, previewLines)):\n" + UntrustedText.framed("attached file \(name)", preview)
         } else {
             text += " Binary file; read it with Python (for Excel: pandas.read_excel)."
         }
