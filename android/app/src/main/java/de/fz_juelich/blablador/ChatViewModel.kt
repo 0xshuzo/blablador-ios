@@ -48,6 +48,7 @@ import de.fz_juelich.blablador.data.DataFiles
 import de.fz_juelich.blablador.data.complete
 import de.fz_juelich.blablador.data.McpLibrary
 import de.fz_juelich.blablador.data.McpTool
+import de.fz_juelich.blablador.data.OutsideText
 import de.fz_juelich.blablador.data.MemoryStore
 import de.fz_juelich.blablador.data.MolecularJob
 import de.fz_juelich.blablador.data.MolecularStore
@@ -782,6 +783,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val model = selectedModel
         // Looking things up is allowed if the user allows the web tools at all; nothing that changes anything is.
         val web = permissions.filter(listOfNotNull(Tools.readPage, Tools.webSearch.takeIf { webSearchEnabled }))
+        val offered = web.mapNotNull { (it["function"] as? JsonObject)?.get("name")?.let(::jsonString) }.toSet()
         var context: List<JsonObject> = if (conversation == null) emptyList() else {
             val covered = minOf(conversation.summaryCount ?: 0, conversation.messages.size)
             var earlier = conversation.messages.drop(covered).filter { !it.isError }
@@ -826,10 +828,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     for (call in calls) {
                         val arguments = runCatching { Json.parseToJsonElement(call.arguments.ifBlank { "{}" }) as JsonObject }.getOrNull() ?: JsonObject(emptyMap())
-                        val (output, state) = runAsideTool(call.name, arguments, asideID, chatID, known)
+                        val (output, state) = runAsideTool(call.name, arguments, asideID, chatID, known, offered)
                         known.result(call.name, call.arguments, output)
                         trace = trace.copy(calls = trace.calls + TraceCall(tool = call.name, arguments = call.arguments, result = output.take(4_000), state = state))
-                        messages += buildJsonObject { put("role", "tool"); put("tool_call_id", call.id); put("content", output) }
+                        val content = if (state == StepState.done && KnownAddresses.readsOutside(call.name)) OutsideText.frame(call.name, output) else output
+                        messages += buildJsonObject { put("role", "tool"); put("tool_call_id", call.id); put("content", content) }
                     }
                     answer = ""
                 }
@@ -889,10 +892,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Runs one tool call for an aside: only looking things up, nothing that changes anything. */
-    private suspend fun runAsideTool(name: String, arguments: JsonObject, aside: String, chat: String, known: KnownAddresses): Pair<String, StepState> {
+    private suspend fun runAsideTool(name: String, arguments: JsonObject, aside: String, chat: String, known: KnownAddresses, offered: Set<String>): Pair<String, StepState> {
         updateAside(aside) { it.copy(status = null) }
+        if (name !in offered) return "The tool $name is not available for a side question. Answer with what you know." to StepState.denied
         val query = jsonString(arguments["query"]).orEmpty()
         if (name == "web_search" && query.isNotEmpty()) {
+            if (!authorize("web", chat, "Search the web?", query)) return "The user declined web access. Answer with what you know." to StepState.denied
             updateAside(aside) { it.copy(status = "Searching “$query”") }
             return try {
                 val results = WebSearch.search(query, jsonString(arguments["category"]), jsonString(arguments["time_range"]))
@@ -907,6 +912,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val address = jsonString(arguments["url"])
         if (name == "read_page" && !address.isNullOrBlank()) {
+            if (!authorize("web", chat, "Read this page?", address)) return "The user declined web access. Answer with what you know." to StepState.denied
             if (!known.knows(address) && !authorize("newAddress", chat, "Open this page? Its address didn't come from you or a search in this chat.", address)) {
                 return "The user declined to open this page. Answer with what you know." to StepState.denied
             }
@@ -1669,6 +1675,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     "The tool ${call.name} is not available in this chat, so it was not run." to StepState.denied
                 }
+                val toolContent = if (state == StepState.done && KnownAddresses.readsOutside(call.name)) OutsideText.frame(call.name, output) else output
                 // Groups the model just turned on are sent from the next request of this turn on.
                 if (call.name == ToolChoice.NAME && state == StepState.done) {
                     val sent = tools.mapNotNull { (it["function"] as? JsonObject)?.get("name")?.let(::jsonString) }.toSet()
@@ -1678,7 +1685,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 known.result(call.name, call.arguments, output)
                 traced = traced.copy(result = output.take(4_000), seconds = (System.currentTimeMillis() - started) / 1000.0, state = state)
                 updateMessage(replyId) { m -> m.copy(trace = m.trace?.let { t -> t.copy(calls = t.calls.map { if (it.id == traced.id) traced else it }) }) }
-                messages += buildJsonObject { put("role", "tool"); put("tool_call_id", call.id); put("content", output) }
+                messages += buildJsonObject { put("role", "tool"); put("tool_call_id", call.id); put("content", toolContent) }
             }
             updateMessage(replyId) { it.copy(status = if (checking) "Checking the result…" else de.fz_juelich.blablador.data.PotatoVerbs.random()) }
         }
