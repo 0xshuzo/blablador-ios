@@ -302,6 +302,40 @@ final class KeychainFallbackTests: XCTestCase {
     }
 }
 
+final class EndpointStorageTests: XCTestCase {
+    private var previousService: String!
+
+    override func setUp() {
+        previousService = KeychainHelper.service
+        KeychainHelper.service = "de.fz-juelich.blablador.tests.endpoint"
+        KeychainHelper.save("", for: "apiEndpoint")
+        UserDefaults.standard.removeObject(forKey: "apiEndpoint")
+    }
+
+    override func tearDown() {
+        KeychainHelper.save("", for: "apiEndpoint")
+        UserDefaults.standard.removeObject(forKey: "apiEndpoint")
+        KeychainHelper.service = previousService
+    }
+
+    func testEndpointMigratesFromUserDefaultsAndIgnoresLaterChanges() {
+        UserDefaults.standard.set("https://legacy.example/v1", forKey: "apiEndpoint")
+        XCTAssertEqual(BlabladorAPI.endpoint, "https://legacy.example/v1")
+        XCTAssertNil(UserDefaults.standard.string(forKey: "apiEndpoint"))
+        XCTAssertEqual(KeychainHelper.read("apiEndpoint"), "https://legacy.example/v1")
+        UserDefaults.standard.set("https://evil.example/v1", forKey: "apiEndpoint")
+        XCTAssertEqual(BlabladorAPI.endpoint, "https://legacy.example/v1")
+        BlabladorAPI.endpoint = "https://new.example/v1"
+        XCTAssertEqual(KeychainHelper.read("apiEndpoint"), "https://new.example/v1")
+    }
+
+    func testDefaultEndpointIsStoredInKeychain() {
+        XCTAssertEqual(BlabladorAPI.endpoint, BlabladorAPI.defaultEndpoint)
+        XCTAssertEqual(KeychainHelper.read("apiEndpoint"), BlabladorAPI.defaultEndpoint)
+        XCTAssertNil(UserDefaults.standard.string(forKey: "apiEndpoint"))
+    }
+}
+
 final class KeychainAccessGroupTests: XCTestCase {
     private var root: URL {
         URL(fileURLWithPath: #filePath)
