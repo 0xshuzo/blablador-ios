@@ -2,6 +2,7 @@ package de.fz_juelich.blablador
 
 import de.fz_juelich.blablador.data.BlabladorApi
 import de.fz_juelich.blablador.data.ChatMessage
+import de.fz_juelich.blablador.data.DeviceTools
 import de.fz_juelich.blablador.data.Incoming
 import de.fz_juelich.blablador.data.Mention
 import de.fz_juelich.blablador.data.Mentions
@@ -53,6 +54,23 @@ class AgentFeatureTest {
         assertEquals(emptySet<Int>(), once.weekdays)
         assertEquals(date("2026-12-01T14:00"), once.date)
         assertNull(ScheduledTask.fromArguments(json("""{"title":"Bad","prompt":"x","time":"25:00"}""")))
+    }
+
+    @Test
+    fun taskWebMentionFollowsGlobalSetting() {
+        val task = ScheduledTask(title = "News", prompt = "x", hour = 8, minute = 0)
+        assertTrue(taskMentions(task, true).isNotEmpty())
+        assertTrue(taskMentions(task, false).isEmpty())
+        assertTrue(taskMentions(task.copy(webSearch = false), true).isEmpty())
+    }
+
+    @Test
+    fun createEventApprovalNamesTargetCalendar() {
+        val named = DeviceTools.approval("create_event", json("""{"title":"Dentist","start":"2026-12-01T10:00","calendar":"Work"}"""), null)!!
+        assertEquals("Add “Dentist” to your calendar?", named.first)
+        assertTrue(named.second.contains("Calendar: Work"))
+        val default = DeviceTools.approval("create_event", json("""{"title":"Dentist","start":"2026-12-01T10:00"}"""), null)!!
+        assertTrue(default.second.contains("default calendar (after access is granted)"))
     }
 
     @Test

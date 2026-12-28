@@ -180,6 +180,22 @@ object Calendars {
         return base
     }
 
+    /** The calendar an event would actually land in, for the approval card. */
+    fun targetName(context: Context, a: JsonObject?): String {
+        val requested = string(a, "calendar")
+        if (!DeviceTools.granted(context, "create_event")) return requested ?: "default calendar (after access is granted)"
+        return try {
+            val calendar = writableCalendar(context, a, creating = true)
+            when {
+                calendar == null -> requested ?: "default calendar"
+                calendar.account.isNotEmpty() -> "${calendar.name} (${calendar.account})"
+                else -> calendar.name
+            }
+        } catch (e: Exception) {
+            requested ?: "default calendar"
+        }
+    }
+
     private fun writableCalendar(context: Context, a: JsonObject?, creating: Boolean): Calendar_? {
         val name = string(a, "calendar")
         if (name != null) {
