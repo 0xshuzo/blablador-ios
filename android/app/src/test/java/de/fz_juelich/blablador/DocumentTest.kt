@@ -41,13 +41,24 @@ class DocumentTest {
         val html = DocumentExport.html(sample)
         assertTrue(html.contains("<h1>Report</h1>"))
         assertTrue(html.contains("<strong>bold</strong>"))
-        assertTrue(html.contains("<a href=\"https://fz-juelich.de\">link</a>"))
+        assertTrue(html.contains("<a href=\"https://fz-juelich.de\" rel=\"noopener noreferrer\">link</a>"))
         assertFalse(html.contains("[3]"))
         assertTrue(html.contains("<ul><li>first</li><li>second</li></ul>"))
         assertTrue(html.contains("<th style=\"padding:4px 8px\">Name</th>"))
         assertTrue(html.contains("<blockquote>A quote</blockquote>"))
         assertTrue(DocumentExport.plain(sample).contains("• first"))
         assertEquals("Report", DocumentExport.fileName(sample))
+    }
+
+    @Test
+    fun unsafeLinkSchemesStayPlainText() {
+        val js = DocumentExport.inlineHtml("[click](javascript:alert(1))")
+        assertFalse(js.contains("<a "))
+        assertTrue(js.contains("click"))
+        val data = DocumentExport.inlineHtml("[file](data:text/html,hi)")
+        assertFalse(data.contains("<a "))
+        val https = DocumentExport.inlineHtml("[site](https://example.org)")
+        assertTrue(https.contains("rel=\"noopener noreferrer\""))
     }
 
     @Test

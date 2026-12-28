@@ -93,6 +93,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -438,35 +440,91 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     @Suppress("DEPRECATION")
                     intent.getParcelableArrayListExtra<Uri>(android.content.Intent.EXTRA_STREAM)?.let(::addAll)
                 }.distinct()
-                viewModelScope.launch { incoming = Incoming.Share(text, copyShared(app, uris)) }
+                queueShare(text, app, uris)
             }
             android.content.Intent.ACTION_VIEW -> {
                 val data = intent.data ?: return
                 if (data.scheme == "blablador") incoming = Incoming.parse(data.toString())
-                else viewModelScope.launch { incoming = Incoming.Share("", copyShared(app, listOf(data))) }
+                else queueShare("", app, listOf(data))
             }
             ACTION_NEW_CHAT -> incoming = Incoming.Share("")
             ACTION_ADD_MEMORY -> incoming = Incoming.AddMemory
         }
     }
 
+    private val sharedCopyMutex = Mutex()
+    private var sharedCopyJob: Job? = null
+    @Volatile private var sharedCopyDir: java.io.File? = null
+    private val maxSharedUris = 20
+
+    /// Cancels and cleans the previous pending import, then copies this batch under one aggregate byte budget.
+    private fun queueShare(text: String, app: Application, uris: List<Uri>) {
+        sharedCopyJob?.cancel()
+        sharedCopyDir?.deleteRecursively()
+        sharedCopyDir = null
+        if (uris.size > maxSharedUris) {
+            incoming = Incoming.Share(text, emptyList())
+            return
+        }
+        sharedCopyJob = viewModelScope.launch {
+            sharedCopyMutex.withLock {
+                if (!isActive) return@withLock
+                val files = try {
+                    copyShared(app, uris)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    emptyList()
+                }
+                if (isActive) incoming = Incoming.Share(text, files)
+            }
+        }
+    }
+
     private suspend fun copyShared(app: Application, uris: List<Uri>): List<java.io.File> = withContext(Dispatchers.IO) {
+        if (uris.size > maxSharedUris) return@withContext emptyList()
         val folder = java.io.File(app.cacheDir, "shared/" + java.util.UUID.randomUUID()).apply { mkdirs() }
-        uris.mapIndexedNotNull { index, uri ->
-            // Only content:// from another app through this app's provider path: a file:// or a direct Uri
-            // naming a file inside the app's own data folder is not shared content and is refused.
-            if (uri.scheme != "content") return@mapIndexedNotNull null
-            runCatching {
-                val name = app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                    if (it.moveToFirst()) it.getString(0) else null
-                } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Shared ${index + 1}"
-                val type = app.contentResolver.getType(uri).orEmpty()
-                // Photos often come without an extension; the attachment code goes by name.
-                val named = if ('.' !in name && type.startsWith("image/")) "$name.${type.substringAfter('/')}" else name
-                val file = java.io.File(folder, named.replace('/', '_'))
-                app.contentResolver.openInputStream(uri)?.use { input -> file.outputStream().use { copyLimited(input, it) } } ?: return@runCatching null
-                file
-            }.getOrNull()
+        sharedCopyDir = folder
+        var complete = false
+        try {
+            var remaining = maxAttachmentBytes.toLong()
+            val files = mutableListOf<java.io.File>()
+            for ((index, uri) in uris.withIndex()) {
+                if (!isActive) throw CancellationException()
+                // Only content:// from another app through this app's provider path: a file:// or a direct Uri
+                // naming a file inside the app's own data folder is not shared content and is refused.
+                if (uri.scheme != "content") continue
+                var file: java.io.File? = null
+                try {
+                    val name = app.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Shared ${index + 1}"
+                    val type = app.contentResolver.getType(uri).orEmpty()
+                    // Photos often come without an extension; the attachment code goes by name.
+                    val named = if ('.' !in name && type.startsWith("image/")) "$name.${type.substringAfter('/')}" else name
+                    val safe = named.replace('/', '_').replace('\\', '_')
+                    if (safe == "." || safe == ".." || safe.isEmpty()) continue
+                    file = java.io.File(folder, safe)
+                    val limit = minOf(maxAttachmentBytes.toLong(), remaining)
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        file!!.outputStream().use { output -> copyLimited(input, output, limit.toInt()) }
+                    } ?: continue
+                    val size = file.length()
+                    remaining -= size
+                    files += file
+                } catch (e: CancellationException) {
+                    file?.delete()
+                    throw e
+                } catch (e: Exception) {
+                    file?.delete()
+                    if (remaining <= 0) break
+                }
+            }
+            complete = true
+            files
+        } finally {
+            if (!complete) folder.deleteRecursively()
+            if (sharedCopyDir === folder) sharedCopyDir = null
         }
     }
 

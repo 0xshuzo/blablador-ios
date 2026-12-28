@@ -722,9 +722,15 @@ object Structure {
                     val entry = zip.nextEntry ?: break
                     val name = entry.name
                     if (entry.isDirectory || SUFFIXES.none { name.lowercase().endsWith(it) }) continue
-                    var bytes = zip.readBytes()
+                    val (entryBytes, entryCut) = zip.readBounded(WebPage.MAX_BYTES)
+                    if (entryCut) continue
+                    var bytes = entryBytes
                     if (name.lowercase().endsWith(".gz")) {
-                        bytes = runCatching { GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() } }.getOrNull() ?: continue
+                        val inflated = runCatching {
+                            GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBounded(WebPage.MAX_BYTES) }
+                        }.getOrNull() ?: continue
+                        if (inflated.second) continue
+                        bytes = inflated.first
                     }
                     found += StructureFile(name, bytes.decodeToString(), bytes.size)
                 }
