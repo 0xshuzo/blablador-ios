@@ -3,6 +3,14 @@ import XCTest
 
 /// The same cases as shared/src/outside.rs, so the apps and bla agree on which addresses ask.
 final class KnownAddressesTests: XCTestCase {
+    func testDenseUrlRunsAreBounded() {
+        let dense = (0..<5_000).map { "https://e\($0).example/x" }.joined(separator: " ")
+        let found = KnownAddresses.addresses(in: dense, bare: false)
+        XCTAssertLessThanOrEqual(found.count, 200)
+        let long = "https://example.org/" + String(repeating: "a", count: 3_000)
+        XCTAssertTrue(KnownAddresses.addresses(in: long, bare: false).isEmpty)
+    }
+
     func testAddressesAreKnownAsWritten() {
         var known = KnownAddresses()
         known.user("see example.org, (https://a.org/x).")
