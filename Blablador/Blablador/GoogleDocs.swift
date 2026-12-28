@@ -28,21 +28,29 @@ enum GoogleDocs {
               index + 2 < parts.count, parts[index + 1] == "d" else { return nil }
         let id = parts[index + 2]
         guard id.count >= 20, id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return nil }
-        let gid = (url.fragment ?? URLComponents(url: url, resolvingAgainstBaseURL: false)?.query)?
+        let rawGid = (url.fragment ?? URLComponents(url: url, resolvingAgainstBaseURL: false)?.query)?
             .split(separator: "&").first { $0.hasPrefix("gid=") }.map { String($0.dropFirst(4)) }
+        let gid = rawGid.flatMap { !$0.isEmpty && $0.allSatisfy(\.isNumber) ? $0 : nil }
         return Link(kind: kind, id: id, gid: gid)
     }
 
     /// Export addresses to try, best first: Markdown keeps a document's headings, lists and tables.
     static func exports(_ link: Link) -> [(url: URL, format: String)] {
-        let base = "https://docs.google.com/\(link.kind.rawValue)/d/\(link.id)/export"
+        func make(_ format: String, gid: String? = nil) -> (url: URL, format: String)? {
+            var components = URLComponents(string: "https://docs.google.com/\(link.kind.rawValue)/d/\(link.id)/export")
+            var items = [URLQueryItem(name: "format", value: format)]
+            if let gid { items.append(URLQueryItem(name: "gid", value: gid)) }
+            components?.queryItems = items
+            guard let url = components?.url else { return nil }
+            return (url, format)
+        }
         switch link.kind {
         case .document:
-            return [(URL(string: base + "?format=md")!, "md"), (URL(string: base + "?format=txt")!, "txt")]
+            return [make("md"), make("txt")].compactMap { $0 }
         case .spreadsheets:
-            return [(URL(string: base + "?format=csv" + (link.gid.map { "&gid=\($0)" } ?? ""))!, "csv")]
+            return [make("csv", gid: link.gid)].compactMap { $0 }
         case .presentation:
-            return [(URL(string: base + "?format=txt")!, "txt")]
+            return [make("txt")].compactMap { $0 }
         }
     }
 

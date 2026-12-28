@@ -52,6 +52,11 @@ final class EffortTests: XCTestCase {
         XCTAssertTrue(ReasoningEffort.candidates(for: model, .off).last?.isEmpty == true)
     }
 
+    func testTerminalSafeStripsEscapesAndBidi() {
+        XCTAssertEqual(BlaCommand.terminalSafe("ok \u{1B}[2J\u{1B}]0;title\u{7}\u{202E}evil\nnext"), "ok evil\nnext")
+        XCTAssertEqual(BlaCommand.terminalSafe("plain\ttab\nline"), "plain\ttab\nline")
+    }
+
     @MainActor
     func testCommandLineOptions() throws {
         let options = try BlaCommand.parse(["-m", "x", "-e", "xhigh", "-t", "why", "is", "the", "sky", "blue"])

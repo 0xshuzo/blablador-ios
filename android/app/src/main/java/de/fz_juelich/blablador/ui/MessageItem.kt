@@ -92,6 +92,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil.ImageLoader
 import coil.compose.AsyncImage
 import de.fz_juelich.blablador.R
 import de.fz_juelich.blablador.data.ChatMessage
@@ -99,6 +100,7 @@ import de.fz_juelich.blablador.data.ChatRole
 import de.fz_juelich.blablador.data.DocumentAttachment
 import de.fz_juelich.blablador.data.SearchResult
 import de.fz_juelich.blablador.data.WebImage
+import de.fz_juelich.blablador.data.WebPage
 import de.fz_juelich.blablador.data.Skill
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.TableChart
@@ -460,10 +462,11 @@ private fun ImageRequest(request: String?) {
 @Composable
 private fun WebImages(images: List<WebImage>) {
     val context = LocalContext.current
+    val loader = remember { ImageLoader.Builder(context).okHttpClient(WebPage.imageClient).build() }
     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(images.filter { isSafeLink(it.url) }, key = { it.image }) { image ->
+        items(images.filter { isSafeLink(it.url) && WebPage.isPublic(it.thumbnail ?: it.image) }, key = { it.image }) { image ->
             AsyncImage(
-                model = image.thumbnail ?: image.image, contentDescription = image.title, contentScale = ContentScale.Crop,
+                model = image.thumbnail ?: image.image, imageLoader = loader, contentDescription = image.title, contentScale = ContentScale.Crop,
                 modifier = Modifier.size(150.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
                     .clickable { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(image.url))) } },
             )

@@ -139,6 +139,18 @@ final class WebPageTests: XCTestCase {
         XCTAssertFalse(text.contains("Imprint"))
         XCTAssertFalse(text.contains("Home | About"))
     }
+
+    func testMalformedHtmlAndNestedArticleStayBounded() {
+        let malformed = String(repeating: "<article><script>", count: 2_000) + "tail"
+        XCTAssertFalse(WebPage.readableText(malformed).isEmpty)
+        let nested = "<article><article>inner</article>outer</article>"
+        let nestedText = WebPage.readableText(nested)
+        XCTAssertTrue(nestedText.contains("inner"))
+        XCTAssertTrue(nestedText.contains("outer"))
+        XCTAssertEqual(WebPage.title(of: "<html><head><title>Case</title>"), "Case")
+        let late = String(repeating: "x", count: 100 * 1024) + "<title>Late</title>"
+        XCTAssertNil(WebPage.title(of: late), "title discovery is bounded to the first 100 KiB")
+    }
 }
 
 final class RenderingTests: XCTestCase {
@@ -240,6 +252,19 @@ final class VersionTests: XCTestCase {
         XCTAssertEqual(DataFiles.safeName("Wärmeleitung_v2.PPTX"), "Wärmeleitung_v2.pptx")
         XCTAssertEqual(DataFiles.safeName("../../etc/passwd"), "etc passwd")
         XCTAssertEqual(DataFiles.safeName("🎓.docx"), "file.docx")
+    }
+
+    func testCSVFormulaCellsAreNeutralised() {
+        func sanitize(_ text: String, _ delimiter: Character = ",") -> String {
+            String(decoding: PythonRunner.sanitizeTable(Data(text.utf8), delimiter: delimiter), as: UTF8.self)
+        }
+        XCTAssertEqual(sanitize("=1+1,plain\n"), "'=1+1,plain\n")
+        XCTAssertEqual(sanitize("a,+2,-3,@x\n"), "a,'+2,'-3,'@x\n")
+        XCTAssertEqual(sanitize("\"=SUM(A1:A2)\",\"safe\"\r\n"), "\"'=SUM(A1:A2)\",\"safe\"\r\n")
+        XCTAssertEqual(sanitize("\"a\"\"=b\",\"=x\"\n"), "\"a\"\"=b\",\"'=x\"\n")
+        XCTAssertEqual(sanitize("a\t=b\tplain\n", "\t"), "a\t'=b\tplain\n")
+        XCTAssertEqual(sanitize("\"line1\n=2\",x\n"), "\"line1\n=2\",x\n")
+        XCTAssertEqual(sanitize("year,nodes\n2025,10\n"), "year,nodes\n2025,10\n")
     }
 
     func testSaveDocumentMakesOfficeFiles() throws {

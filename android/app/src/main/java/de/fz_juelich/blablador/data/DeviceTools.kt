@@ -122,10 +122,15 @@ object DeviceTools {
     fun approval(name: String, arguments: JsonObject?, context: Context? = null): Pair<String, String>? {
         val title = jsonString(arguments?.get("title")).orEmpty()
         return when (name) {
-            "create_event" -> "Add “$title” to your calendar?" to listOfNotNull(
-                listOfNotNull(jsonString(arguments?.get("start")), jsonString(arguments?.get("end"))).joinToString(" – "),
-                jsonString(arguments?.get("location")), jsonString(arguments?.get("notes")),
-            ).filter { it.isNotEmpty() }.joinToString("\n")
+            "create_event" -> {
+                val calendar = if (context != null && granted(context, "create_event")) Calendars.targetName(context, arguments)
+                    else jsonString(arguments?.get("calendar")) ?: "default calendar (after access is granted)"
+                "Add “$title” to your calendar?" to listOfNotNull(
+                    "Calendar: $calendar",
+                    listOfNotNull(jsonString(arguments?.get("start")), jsonString(arguments?.get("end"))).joinToString(" – "),
+                    jsonString(arguments?.get("location")), jsonString(arguments?.get("notes")),
+                ).filter { it.isNotEmpty() }.joinToString("\n")
+            }
             "update_event", "delete_event" -> {
                 val existing = context?.takeIf { granted(it, "calendar_events") }?.let { describeExisting(it, arguments) }
                 val event = existing?.first?.let { "“$it”" } ?: "this event"

@@ -188,9 +188,10 @@ object WebSearch {
             fun JsonObject.https(key: String) = this[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") }
             results.mapNotNull {
                 val item = it.jsonObject
-                val image = item.https("img_src") ?: return@mapNotNull null
+                val image = item.https("img_src")?.takeIf { WebPage.isPublic(it) } ?: return@mapNotNull null
                 val page = item.https("url") ?: return@mapNotNull null
-                WebImage(item["title"]?.jsonPrimitive?.contentOrNull.orEmpty(), page, image, item.https("thumbnail_src"))
+                val thumbnail = item.https("thumbnail_src")?.takeIf { WebPage.isPublic(it) }
+                WebImage(item["title"]?.jsonPrimitive?.contentOrNull.orEmpty(), page, image, thumbnail)
             }.take(MAX_IMAGES)
         }
     }

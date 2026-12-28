@@ -71,12 +71,13 @@ pub fn serve(agent: &mut Agent, options: Options) -> Result<(), String> {
     let name = me.get("username").and_then(|u| u.as_str()).unwrap_or("the bot").to_string();
     if options.allowed.is_empty() {
         return Err(format!(
-            "Nobody is allowed to talk to @{name}. Message the bot, then start it again with --telegram-allow <id>: \
-             the id is printed here for every message that is refused."
+            "Nobody is allowed to talk to @{}. Message the bot, then start it again with --telegram-allow <id>: \
+             the id is printed here for every message that is refused.",
+            crate::ui::one_line(&name)
         ));
     }
     let folder = agent.session.cwd.display().to_string();
-    println!("bla is on Telegram as @{name}, working in {folder}.");
+    println!("bla is on Telegram as @{}, working in {}.", crate::ui::one_line(&name), crate::ui::one_line(&folder));
     println!("Allowed chats: {}", options.allowed.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", "));
     println!("Ctrl-C stops it.");
 
@@ -93,14 +94,14 @@ pub fn serve(agent: &mut Agent, options: Options) -> Result<(), String> {
         // Everything about who is talking is decided here, before the model is involved at all.
         if !options.allowed.contains(&chat) {
             let who = message.pointer("/from/username").and_then(|u| u.as_str()).unwrap_or("someone");
-            println!("Refused a message from {who} (chat {chat}). Add --telegram-allow {chat} to let them in.");
+            println!("Refused a message from {} (chat {chat}). Add --telegram-allow {chat} to let them in.", crate::ui::one_line(who));
             let _ = mail.bot.send(chat, "This bla is not yours to talk to.");
             continue;
         }
         // A group chat is everyone in it: only allowed when asked for with --telegram-groups.
         if !options.groups && is_group(message) {
             let kind = message.pointer("/chat/type").and_then(|t| t.as_str()).unwrap_or("group");
-            println!("Refused a message from {kind} chat {chat}. Start it with --telegram-groups to allow groups.");
+            println!("Refused a message from {} chat {chat}. Start it with --telegram-groups to allow groups.", crate::ui::one_line(kind));
             let _ = mail.bot.send(chat, "This bla does not take orders in group chats.");
             continue;
         }
@@ -214,8 +215,8 @@ impl Mailbox {
         Ok(self.waiting.borrow_mut().pop_front())
     }
 
-    /// Waits for the next thing said in one chat, keeping anything else for later.
-    fn reply_from(&self, chat: i64, within: Duration) -> Option<String> {
+    /// Waits for a reply to one specific approval message in one chat, keeping anything else for later.
+    fn reply_from(&self, chat: i64, approval_id: i64, within: Duration) -> Option<String> {
         let until = Instant::now() + within;
         let mut keep = Vec::new();
         let answer = loop {
@@ -227,10 +228,9 @@ impl Mailbox {
                 Ok(None) => continue,
                 Err(_) => break None,
             };
-            let from_this_chat = update.pointer("/message/chat/id").and_then(|c| c.as_i64()) == Some(chat);
-            match update.pointer("/message/text").and_then(|t| t.as_str()) {
-                Some(text) if from_this_chat => break Some(text.to_string()),
-                _ => keep.push(update),
+            match approval_answer(&update, chat, approval_id) {
+                Some(text) => break Some(text),
+                None => keep.push(update),
             }
         };
         let mut queue = self.waiting.borrow_mut();
@@ -238,6 +238,18 @@ impl Mailbox {
             queue.push_front(u);
         }
         answer
+    }
+}
+
+/// Only a text reply to the exact approval question in the same chat is an answer.
+fn approval_answer(update: &Value, chat: i64, approval_id: i64) -> Option<String> {
+    let message = update.get("message")?;
+    let from_this_chat = message.pointer("/chat/id").and_then(|c| c.as_i64()) == Some(chat);
+    let replies_to_question = message.pointer("/reply_to_message/message_id").and_then(|m| m.as_i64()) == Some(approval_id);
+    if from_this_chat && replies_to_question {
+        message.get("text").and_then(|t| t.as_str()).map(str::to_string)
+    } else {
+        None
     }
 }
 
@@ -281,7 +293,7 @@ impl<'a> ChatUi<'a> {
                 Ok(mp3) => {
                     let _ = self.mail.bot.voice(self.chat, &mp3);
                 }
-                Err(e) => println!("Drama 3: {e}"),
+                Err(e) => println!("Drama 3: {}", crate::ui::one_line(&e)),
             }
         }
     }
@@ -317,11 +329,19 @@ impl Ui for ChatUi<'_> {
 
     /// Nothing runs on the machine until the chat says so.
     fn approve(&mut self, name: &str, summary: &str, reason: &str) -> Approval {
-        let question = format!("May I?\n\n{name} {}\n{reason}\n\nReply yes, always, or no.", crate::util::clip(summary, 500));
-        if self.mail.bot.send(self.chat, &question).is_err() {
-            return Approval::No;
+        let question = format!("May I?\n\n{name} {summary}\n{reason}");
+        let chunks = split(&question, MAX_MESSAGE);
+        let mut approval_id = 0;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let last = index + 1 == chunks.len();
+            let text = if last { format!("{chunk}\n\nReply to this message with yes, always, or no.") } else { chunk.clone() };
+            match self.mail.bot.send(self.chat, &text) {
+                Ok(id) if last => approval_id = id,
+                Ok(_) => {}
+                Err(_) => return Approval::No,
+            }
         }
-        match self.mail.reply_from(self.chat, ANSWER_WITHIN) {
+        match self.mail.reply_from(self.chat, approval_id, ANSWER_WITHIN) {
             Some(answer) => match answer.trim().to_lowercase().as_str() {
                 "yes" | "y" | "ok" | "sim" | "ja" => Approval::Once,
                 "always" | "a" | "sempre" | "immer" => Approval::Always,
@@ -405,15 +425,16 @@ impl Bot {
             Ok(_) => Ok(Vec::new()),
             // A network hiccup is not a reason to stop being on Telegram.
             Err(e) => {
-                println!("Telegram: {e}");
+                println!("Telegram: {}", crate::ui::one_line(&e));
                 std::thread::sleep(Duration::from_secs(5));
                 Ok(Vec::new())
             }
         }
     }
 
-    pub(crate) fn send(&self, chat: i64, text: &str) -> Result<(), String> {
-        self.call("sendMessage", &json!({"chat_id": chat, "text": text, "disable_web_page_preview": true})).map(|_| ())
+    pub(crate) fn send(&self, chat: i64, text: &str) -> Result<i64, String> {
+        let result = self.call("sendMessage", &json!({"chat_id": chat, "text": text, "disable_web_page_preview": true}))?;
+        Ok(result.get("message_id").and_then(|m| m.as_i64()).unwrap_or(0))
     }
 
     fn typing(&self, chat: i64) -> Result<(), String> {
@@ -447,5 +468,30 @@ impl Bot {
         let answer = crate::http::check(answer).map_err(|e| format!("Telegram: {e}"))?;
         let bytes = crate::http::bytes(answer).map_err(|e| format!("Telegram: {e}"))?;
         Ok((bytes, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_requires_a_reply_to_the_exact_question_in_the_same_chat() {
+        let queued_yes = json!({"message": {"chat": {"id": 7}, "text": "yes"}});
+        assert_eq!(approval_answer(&queued_yes, 7, 42), None, "a queued yes is not an answer");
+        let other_question = json!({"message": {"chat": {"id": 7}, "text": "yes", "reply_to_message": {"message_id": 41}}});
+        assert_eq!(approval_answer(&other_question, 7, 42), None);
+        let other_chat = json!({"message": {"chat": {"id": 8}, "text": "yes", "reply_to_message": {"message_id": 42}}});
+        assert_eq!(approval_answer(&other_chat, 7, 42), None);
+        let answer = json!({"message": {"chat": {"id": 7}, "text": "yes", "reply_to_message": {"message_id": 42}}});
+        assert_eq!(approval_answer(&answer, 7, 42), Some("yes".into()));
+    }
+
+    #[test]
+    fn long_approval_keeps_the_full_summary() {
+        let summary = format!("bash echo {}SENTINEL", "x".repeat(900));
+        let question = format!("May I?\n\n{name} {summary}\n{reason}", name = "bash", reason = "outside");
+        let chunks = split(&question, 4000);
+        assert!(chunks.iter().any(|chunk| chunk.contains("SENTINEL")), "the full command is shown");
     }
 }

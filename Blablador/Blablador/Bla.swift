@@ -107,7 +107,8 @@ enum BlaCommand {
             let api = BlabladorAPI(apiKey: key)
             if options.listModels {
                 let models = try await api.models().filter(\.isChatCapable).map(\.id).sorted()
-                print(models.joined(separator: "\n"))
+                let tty = isatty(STDOUT_FILENO) != 0
+                print(models.map { tty ? terminalSafe($0) : $0 }.joined(separator: "\n"))
                 exit(0)
             }
             let effort = options.effort.flatMap { ReasoningEffort.levels(for: options.model).contains($0) ? $0 : nil }
@@ -129,7 +130,9 @@ enum BlaCommand {
             }
             guard interactive else { throw Failure.message(usage) }
             // A chat in the terminal.
-            FileHandle.standardError.write(Data("\(RemoteModel(id: options.model).displayName)\(effort.map { " · \($0.name)" } ?? ""). Ctrl-D ends the chat.\n".utf8))
+            let heading = "\(RemoteModel(id: options.model).displayName)\(effort.map { " · \($0.name)" } ?? ""). Ctrl-D ends the chat."
+            let ttyError = isatty(STDERR_FILENO) != 0
+            FileHandle.standardError.write(Data("\(ttyError ? terminalSafe(heading) : heading)\n".utf8))
             while true {
                 FileHandle.standardError.write(Data("\n› ".utf8))
                 guard let line = readLine() else { print(); exit(0) }
@@ -142,7 +145,8 @@ enum BlaCommand {
             print(usage)
             exit(0)
         } catch {
-            FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+            let message = isatty(STDERR_FILENO) != 0 ? terminalSafe(error.localizedDescription) : error.localizedDescription
+            FileHandle.standardError.write(Data("\(message)\n".utf8))
             exit(1)
         }
     }
@@ -151,21 +155,49 @@ enum BlaCommand {
     /// Drops terminal control characters and escape sequences from model output written to a terminal, keeping
     /// ordinary whitespace. Raw output stays untouched when redirected to a pipe or file.
     static func terminalSafe(_ text: String) -> String {
+        let scalars = text.unicodeScalars
         var out = String.UnicodeScalarView()
-        var escape = false
-        for scalar in text.unicodeScalars {
-            if escape {
-                escape = false
-                if scalar == "[" {
+        var i = scalars.startIndex
+        while i < scalars.endIndex {
+            let scalar = scalars[i]
+            if scalar == "\u{1B}" {
+                let next = scalars.index(after: i)
+                guard next < scalars.endIndex else { break }
+                let kind = scalars[next]
+                if kind == "[" {
                     // CSI sequence: skip until the final byte 0x40...0x7E.
+                    var j = scalars.index(after: next)
+                    while j < scalars.endIndex {
+                        let c = scalars[j]
+                        j = scalars.index(after: j)
+                        if c.value >= 0x40 && c.value <= 0x7E { break }
+                    }
+                    i = j
                     continue
                 }
+                if kind == "]" {
+                    // OSC sequence: up to BEL or ESC \\.
+                    var j = scalars.index(after: next)
+                    while j < scalars.endIndex {
+                        let c = scalars[j]
+                        let after = scalars.index(after: j)
+                        if c == "\u{7}" { j = after; break }
+                        if c == "\u{1B}", after < scalars.endIndex, scalars[after] == "\\" { j = scalars.index(after: after); break }
+                        j = after
+                    }
+                    i = j
+                    continue
+                }
+                i = scalars.index(after: next)
                 continue
             }
-            if scalar == "\u{1B}" { escape = true; continue }
-            if scalar.value < 0x20 && scalar != "\n" && scalar != "\t" && scalar != "\r" { continue }
-            if scalar.value >= 0x7F && scalar.value <= 0x9F { continue }
+            if scalar.value < 0x20 && scalar != "\n" && scalar != "\t" && scalar != "\r" { i = scalars.index(after: i); continue }
+            if scalar.value >= 0x7F && scalar.value <= 0x9F { i = scalars.index(after: i); continue }
+            if scalar.value == 0x200E || scalar.value == 0x200F
+                || (UInt32(0x202A)...UInt32(0x202E)).contains(scalar.value)
+                || (UInt32(0x2066)...UInt32(0x2069)).contains(scalar.value) { i = scalars.index(after: i); continue }
             out.append(scalar)
+            i = scalars.index(after: i)
         }
         return String(out)
     }

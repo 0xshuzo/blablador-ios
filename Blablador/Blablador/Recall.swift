@@ -143,10 +143,11 @@ extension ChatSearch {
         if best.count > 1, let order = try? await api.rerank(query: query, documents: best.map { String($0.message.content.prefix(1_500)) }) {
             best = order.compactMap { best.indices.contains($0) ? best[$0] : nil }
         }
-        return best.prefix(maxResults).map { hit in
+        let excerpts = best.prefix(maxResults).map { hit in
             let who = hit.message.role == .user ? "User" : "Assistant"
             let date = hit.message.date.formatted(date: .abbreviated, time: .omitted)
             return "[\(hit.conversation.title), \(date)] \(who): \(String(hit.message.content.prefix(600)))"
         }.joined(separator: "\n\n")
+        return UntrustedText.framed("earlier chats", excerpts)
     }
 }
