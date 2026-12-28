@@ -237,8 +237,11 @@ mod tests {
 
     #[test]
     fn a_snippet_runs_and_cannot_read_outside_its_directory() {
-        // Skipped where Node is not installed (as on a bare build machine), and where the installed Node cannot start
-        // its permission runtime (some Windows CI runners crash in ncrypto before running the snippet).
+        // Skipped where Node is not installed (as on a bare build machine), and on Windows where the CI runners'
+        // Node crashes in its permission runtime (ncrypto CSPRNG) before running the snippet.
+        if cfg!(windows) {
+            return;
+        }
         let node = |args: &[&str]| {
             std::process::Command::new("node").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
         };
