@@ -1360,7 +1360,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun runTask(task: ScheduledTask): String {
         val date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date())
         val message = ChatMessage(role = ChatRole.user, content = task.prompt,
-            mentions = if (task.webSearch) listOf(Mention(Mention.Kind.tool, "web", "Web search")) else emptyList())
+            mentions = taskMentions(task, webSearchEnabled))
         val conversation = Conversation(title = "${task.title} · $date", model = selectedModel, messages = listOf(message))
         conversations.add(0, conversation)
         persist()
@@ -2020,7 +2020,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if ("$chat|$kind" in chatAllowed) return true
         if (chat != currentId || !appVisible) Notifier.notify(getApplication(), "Blablador needs your OK", title, chat)
         val deferred = kotlinx.coroutines.CompletableDeferred<ApprovalChoice>()
-        val approval = ToolApproval(chat, kind, title, detail.take(2_000), deferred)
+        val approval = ToolApproval(chat, kind, title, detail, deferred)
         approvals += approval
         val choice = try { deferred.await() } finally { approvals.remove(approval) }
         when (choice) {
@@ -2140,6 +2140,10 @@ fun markingInterrupted(conversation: Conversation): Conversation = conversation.
         m.copy(content = "The reply was interrupted. Tap Regenerate to try again.", isError = true)
     else m
 })
+
+/// A scheduled run gets the web mention only when both the task and the current global setting allow web search.
+internal fun taskMentions(task: ScheduledTask, webEnabled: Boolean): List<Mention> =
+    if (task.webSearch && webEnabled) listOf(Mention(Mention.Kind.tool, "web", "Web search")) else emptyList()
 
 /** A helper model's refusal instead of a title, e.g. "I'm sorry, but I can't help with that". */
 fun isRefusal(text: String): Boolean {
