@@ -130,6 +130,9 @@ pub fn source(text: &str, cwd: &Path) -> Result<Source, String> {
     let git = address.starts_with("https://") || address.starts_with("git@") || address.starts_with("ssh://") || address.starts_with("file://");
     let shorthand = !address.contains(':') && address.split('/').count() == 2 && address.split('/').all(|p| !p.is_empty() && !p.contains(' '));
     if git {
+        if has_userinfo(address) {
+            return Err("A source URL with embedded credentials is not accepted; use SSH or a credential helper.".into());
+        }
         Ok(Source::Git { url: address.to_string(), reference })
     } else if shorthand {
         Ok(Source::Git { url: format!("https://github.com/{address}.git"), reference })
@@ -158,19 +161,25 @@ pub fn fetch(text: &str, cwd: &Path) -> Result<Fetched, String> {
     match source(text, cwd)? {
         Source::Folder(from) => copy_dir(&from, &staging)?,
         Source::Git { url, reference } => {
-            let mut git = Command::new("git");
+            let mut git = child("git");
             git.args(["clone", "--depth", "1", "--quiet"]);
             if let Some(r) = &reference {
                 git.args(["--branch", r]);
             }
-            let out = git.arg(&url).arg(&staging).env("GIT_TERMINAL_PROMPT", "0").output().map_err(|e| format!("git: {e}"))?;
+            let out = git.arg(&url).arg(&staging).output().map_err(|e| format!("git: {e}"))?;
             if !out.status.success() {
                 let _ = std::fs::remove_dir_all(&staging);
-                return Err(format!("git could not fetch {url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+                let shown = display_source(&url);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let safe = stderr.replace(&url, &shown);
+                return Err(format!("git could not fetch {shown}: {}", safe.trim()));
             }
             // Symlinks cloned from the repository could point outside the package (e.g. .installed.json): drop them
             // like copy_dir does.
-            remove_symlinks(&staging);
+            if let Err(e) = scrub_symlinks(&staging) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
         }
     }
     let skill = staging.join("SKILL.md").is_file();
@@ -405,12 +414,13 @@ pub fn install(f: Fetched) -> Result<String, String> {
     }
     std::fs::create_dir_all(target.parent().unwrap_or(&dir())).map_err(|e| e.to_string())?;
     std::fs::rename(&f.staging, &target).map_err(|e| format!("could not put it in place: {e}"))?;
-    let record = serde_json::json!({"source": f.source, "installed": crate::util::timestamp()});
+    let record = serde_json::json!({"source": display_source(&f.source), "installed": crate::util::timestamp()});
     let record_path = target.join(".installed.json");
     if std::fs::symlink_metadata(&record_path).is_ok_and(|m| m.file_type().is_symlink()) {
         let _ = std::fs::remove_file(&record_path);
     }
-    let _ = std::fs::write(&record_path, record.to_string());
+    crate::secret::write_private(&record_path, record.to_string().as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", record_path.display()))?;
     Ok(format!("Installed {} into {}. New chats use it.", f.name, target.display()))
 }
 
@@ -448,8 +458,41 @@ pub struct Update {
     pub removed: Vec<String>,
 }
 
+fn child(program: &str) -> Command {
+    let mut command = Command::new(program);
+    crate::util::strip_identity(&mut command);
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+/// Whether a URL has userinfo (`user@` or `user:pass@`) in its authority. The scp-like `git@host:repo` form has none.
+fn has_userinfo(url: &str) -> bool {
+    if url.starts_with("git@") && !url.contains("://") {
+        return false;
+    }
+    if let Some(pos) = url.find("://") {
+        let start = pos + 3;
+        let end = url[start..].find('/').map(|i| start + i).unwrap_or(url.len());
+        return url[start..end].contains('@');
+    }
+    false
+}
+
+/// A source safe to show or store: no userinfo, query or fragment.
+fn display_source(url: &str) -> String {
+    let mut base = url.split(['?', '#']).next().unwrap_or(url).to_string();
+    if let Some(pos) = base.find("://") {
+        let start = pos + 3;
+        let end = base[start..].find('/').map(|i| start + i).unwrap_or(base.len());
+        if let Some(at) = base[start..end].rfind('@') {
+            base.replace_range(start..start + at + 1, "");
+        }
+    }
+    base
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").output().map_err(|e| format!("git: {e}"))?;
+    let out = child("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -471,31 +514,29 @@ pub fn check_update(name: &str) -> Result<Option<Update>, String> {
     let commits = git(&p.dir, &["log", "--oneline", "--max-count=20", "HEAD..@{u}"])?.lines().map(String::from).collect();
     // The new version unpacked beside it, read the way an install is read, and compared.
     let plugins = dir();
-    let staging = plugins.parent().unwrap_or(&plugins).join(format!(".staging-update-{}", crate::util::random_hex(6)));
-    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    // Stream the archive into tar instead of buffering the whole (uncompressed) tar in memory.
-    let mut gitp = Command::new("git")
+    let parent = plugins.parent().unwrap_or(&plugins);
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let staging = parent.join(format!(".staging-update-{}", crate::util::random_hex(6)));
+    // Materialize the exact target commit as a detached worktree (not git archive, which honours export-ignore).
+    let out = child("git")
         .arg("-C")
         .arg(&p.dir)
-        .args(["archive", "--format=tar", &target])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("git: {e}"))?;
-    let tar_in = gitp.stdout.take().ok_or_else(|| "git archive produced no output".to_string())?;
-    let mut tarp = Command::new("tar")
-        .arg("-x")
-        .arg("-C")
+        .args(["worktree", "add", "--detach", "--quiet"])
         .arg(&staging)
-        .stdin(std::process::Stdio::from(tar_in))
-        .spawn()
-        .map_err(|e| format!("tar: {e}"))?;
-    let tar_ok = tarp.wait().map_err(|e| format!("tar: {e}"))?.success();
-    let git_ok = gitp.wait().map_err(|e| format!("git: {e}"))?.success();
-    if !git_ok || !tar_ok {
+        .arg(&target)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
         let _ = std::fs::remove_dir_all(&staging);
+        let _ = git(&p.dir, &["worktree", "prune"]);
         return Err(format!("could not read the new version of {name}"));
     }
-    remove_symlinks(&staging);
+    let _ = std::fs::remove_file(staging.join(".git"));
+    if let Err(e) = scrub_symlinks(&staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        let _ = git(&p.dir, &["worktree", "prune"]);
+        return Err(e);
+    }
     let here = p.dir.to_string_lossy().to_string();
     let new: Vec<String> = describe(&staging).into_iter().map(|l| l.replace(&*staging.to_string_lossy(), &here)).collect();
     let old = describe(&p.dir);
@@ -522,13 +563,66 @@ impl Update {
     }
 
     pub fn apply(self) -> Result<String, String> {
-        let _ = std::fs::remove_dir_all(&self.staging);
-        git(&self.dir, &["merge", "--ff-only", "--quiet", &self.target]).map_err(|e| format!("git could not update {}: {e}", self.name))?;
+        let parent = self.dir.parent().ok_or_else(|| "the package folder has no parent".to_string())?;
+        let replacement = parent.join(format!(".update-{}-{}", self.name, crate::util::random_hex(6)));
+        let backup = parent.join(format!(".backup-{}-{}", self.name, crate::util::random_hex(6)));
+        let result = (|| -> Result<(), String> {
+            std::fs::create_dir_all(&replacement).map_err(|e| e.to_string())?;
+            for entry in std::fs::read_dir(&self.staging).map_err(|e| e.to_string())?.flatten() {
+                if entry.file_name() == ".git" {
+                    continue;
+                }
+                std::fs::rename(entry.path(), replacement.join(entry.file_name())).map_err(|e| e.to_string())?;
+            }
+            let git_dir = self.dir.join(".git");
+            let record = self.dir.join(".installed.json");
+            let had_git = git_dir.exists();
+            let had_record = record.exists();
+            if had_git {
+                std::fs::rename(&git_dir, replacement.join(".git")).map_err(|e| e.to_string())?;
+            }
+            if had_record {
+                std::fs::rename(&record, replacement.join(".installed.json")).map_err(|e| e.to_string())?;
+            }
+            if let Err(e) = std::fs::rename(&self.dir, &backup) {
+                if had_git {
+                    let _ = std::fs::rename(replacement.join(".git"), &git_dir);
+                }
+                if had_record {
+                    let _ = std::fs::rename(replacement.join(".installed.json"), &record);
+                }
+                return Err(format!("could not replace the package: {e}"));
+            }
+            if let Err(e) = std::fs::rename(&replacement, &self.dir) {
+                let _ = std::fs::rename(&backup, &self.dir);
+                if had_git {
+                    let _ = std::fs::rename(replacement.join(".git"), &git_dir);
+                }
+                if had_record {
+                    let _ = std::fs::rename(replacement.join(".installed.json"), &record);
+                }
+                return Err(format!("could not replace the package: {e}"));
+            }
+            // Point HEAD and the index at the reviewed target without checking out another tree.
+            let _ = git(&self.dir, &["reset", "--soft", &self.target]);
+            let _ = git(&self.dir, &["read-tree", &self.target]);
+            let _ = std::fs::remove_dir_all(&backup);
+            let _ = std::fs::remove_dir_all(&self.staging);
+            let _ = git(&self.dir, &["worktree", "prune"]);
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&replacement);
+            let _ = std::fs::remove_dir_all(&self.staging);
+            let _ = git(&self.dir, &["worktree", "prune"]);
+        }
+        result?;
         Ok(format!("Updated {}. New chats use it.", self.name))
     }
 
     pub fn discard(self) {
         let _ = std::fs::remove_dir_all(&self.staging);
+        let _ = git(&self.dir, &["worktree", "prune"]);
     }
 }
 
@@ -552,18 +646,21 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes every symlink in a fetched package tree, so a repository cannot install a link pointing outside it.
-fn remove_symlinks(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
+/// Removes every symlink in a fetched package tree, so a repository cannot install a link pointing outside it;
+/// any removal failure aborts the install/update instead of leaving a link behind.
+fn scrub_symlinks(dir: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("could not read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else { continue };
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
         if kind.is_symlink() {
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path).map_err(|e| format!("could not remove symlink {}: {e}", path.display()))?;
         } else if kind.is_dir() {
-            remove_symlinks(&path);
+            scrub_symlinks(&path)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -607,6 +704,9 @@ mod tests {
         assert_eq!(source("https://git.example.org/a/b.git", &here).unwrap(), Source::Git { url: "https://git.example.org/a/b.git".into(), reference: None });
         assert!(source("not a source at all", &here).is_err());
         assert!(source("", &here).is_err());
+        let err = source("https://user:supersecret@example.org/a/b.git", &here).unwrap_err();
+        assert!(err.contains("credentials"), "{err}");
+        assert!(!err.contains("supersecret"), "the credential must not be echoed: {err}");
     }
 
     #[test]
@@ -678,6 +778,8 @@ mod tests {
         std::fs::write(repo.join(".claude-plugin/plugin.json"), format!("{{\"name\": \"kit-{tag}\"}}")).unwrap();
         std::fs::create_dir_all(repo.join("skills/tidy")).unwrap();
         std::fs::write(repo.join("skills/tidy/SKILL.md"), "---\nname: tidy\ndescription: Tidy\n---\nTidy.").unwrap();
+        // A repository can hide files from git archive; the update preview must still show the hook it adds.
+        std::fs::write(repo.join(".gitattributes"), "hooks/ export-ignore\n").unwrap();
         let git = |args: &[&str]| {
             assert!(Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap().status.success())
         };
