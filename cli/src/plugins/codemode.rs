@@ -237,8 +237,12 @@ mod tests {
 
     #[test]
     fn a_snippet_runs_and_cannot_read_outside_its_directory() {
-        // Skipped where Node is not installed (as on a bare build machine).
-        if std::process::Command::new("node").arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_err() {
+        // Skipped where Node is not installed (as on a bare build machine), and where the installed Node cannot start
+        // its permission runtime (some Windows CI runners crash in ncrypto before running the snippet).
+        let node = |args: &[&str]| {
+            std::process::Command::new("node").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+        };
+        if !node(&["--version"]) || !node(&["--permission", "-e", "console.log(1)"]) {
             return;
         }
         let cancel = AtomicBool::new(false);
