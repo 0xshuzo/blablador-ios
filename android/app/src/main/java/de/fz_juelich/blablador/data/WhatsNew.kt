@@ -15,6 +15,11 @@ data class WhatsNewItem(val icon: String, val title: String, val text: String, v
 
 object WhatsNew {
     val releases: List<Pair<String, List<WhatsNewItem>>> = listOf(
+        "4.2.5" to listOf(
+            WhatsNewItem("key", "Keychain restored",
+                "bla and the desktop app read the vault and API keys from the system keychain again; sessions and " +
+                    "job logs are sealed again and the API key is no longer left in a file."),
+        ),
         "4.2.4" to listOf(
             WhatsNewItem("bolt", "Faster startup",
                 "bla no longer re-wraps old background job logs on every start when the vault key is unavailable, " +
