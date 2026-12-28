@@ -24,12 +24,14 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.buffer
 import okio.source
+import java.io.EOFException
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -80,7 +82,8 @@ class McpClient(private val server: McpServer) {
     private var initialized = false
     private var nextId = 1
     private val lock = Mutex()
-    private val http = BlabladorApi.client.newBuilder().readTimeout(120, TimeUnit.SECONDS).callTimeout(180, TimeUnit.SECONDS).build()
+    private val http = BlabladorApi.client.newBuilder().readTimeout(120, TimeUnit.SECONDS).callTimeout(180, TimeUnit.SECONDS)
+        .followRedirects(false).followSslRedirects(false).build()
 
     suspend fun listTools(): List<McpTool> = lock.withLock {
         initializeIfNeeded()
@@ -143,58 +146,93 @@ class McpClient(private val server: McpServer) {
         return answer["result"] as? JsonObject ?: JsonObject(emptyMap())
     }
 
-    private suspend fun send(message: JsonObject, expectsAnswer: Boolean): JsonObject? = withContext(Dispatchers.IO) {
-        val url = server.url.trim().toHttpUrlOrNull()
+    private fun checkedUrl(raw: String): HttpUrl {
+        val url = raw.trim().toHttpUrlOrNull()
         if (url == null || !(url.scheme == "https" || (url.scheme == "http" && url.host in setOf("localhost", "127.0.0.1")))) {
             throw McpException("The server address must start with https://.")
         }
-        val request = Request.Builder().url(url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", "2025-06-18")
-            .apply {
-                if (server.token.isNotEmpty()) header("Authorization", "Bearer ${server.token}")
-                sessionId?.let { header("Mcp-Session-Id", it) }
-            }
-            .post(message.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-        http.newCall(request).await().use { response ->
-            response.header("Mcp-Session-Id")?.let { sessionId = it }
-            if (!response.isSuccessful) {
-                if (response.code == 404 && sessionId != null) { sessionId = null; initialized = false }
-                throw McpException("The server answered ${response.code}. ${response.body?.string().orEmpty().take(200)}")
-            }
-            if (!expectsAnswer) return@use null
-            val id = (message["id"] as? JsonPrimitive)?.intOrNull
-            val body = response.body ?: return@use null
-            if (response.header("Content-Type").orEmpty().contains("text/event-stream")) {
-                // Read events until the one answering this request.
-                val source = body.byteStream().source().buffer()
-                val data = StringBuilder()
-                var read = 0L
-                while (true) {
-                    val line = source.readUtf8Line() ?: break
-                    read += line.length + 1
-                    if (read > MAX_ANSWER_BYTES * 4) throw McpException("${server.name} sent an answer over ${MAX_ANSWER_BYTES / 1_000_000} MB.")
-                    if (line.startsWith("data:")) {
-                        data.append(line.removePrefix("data:").trim())
-                        val parsed = runCatching { BlabladorApi.json.parseToJsonElement(data.toString()).jsonObject }.getOrNull()
-                        if (parsed != null) {
-                            data.clear()
-                            if ((parsed["id"] as? JsonPrimitive)?.intOrNull == id) return@use parsed
-                        }
-                    } else if (line.isEmpty()) data.clear()
+        return url
+    }
+
+    private suspend fun send(message: JsonObject, expectsAnswer: Boolean): JsonObject? = withContext(Dispatchers.IO) {
+        val configured = checkedUrl(server.url)
+        var current = configured
+        var redirects = 0
+        while (true) {
+            val sameOrigin = current.scheme == configured.scheme && current.host == configured.host && current.port == configured.port
+            val request = Request.Builder().url(current)
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2025-06-18")
+                .apply {
+                    if (sameOrigin) {
+                        if (server.token.isNotEmpty()) header("Authorization", "Bearer ${server.token}")
+                        sessionId?.let { header("Mcp-Session-Id", it) }
+                    }
                 }
-                return@use null
+                .post(message.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val response = http.newCall(request).await()
+            if (response.code == 301 || response.code == 302 || response.code == 303 || response.code == 307 || response.code == 308) {
+                val location = response.header("Location")
+                val code = response.code
+                response.close()
+                if (code != 307 && code != 308) throw McpException("The server redirected with $code, which cannot preserve this request.")
+                if (redirects >= 5) throw McpException("${server.name} redirected too many times.")
+                if (location.isNullOrBlank()) throw McpException("The server answered $code without a location.")
+                val next = current.resolve(location) ?: throw McpException("${server.name} redirected to an invalid address.")
+                current = checkedUrl(next.toString())
+                redirects += 1
+                continue
             }
-            val (bytes, cut) = body.byteStream().use { it.readBounded(MAX_ANSWER_BYTES) }
-            if (cut) throw McpException("${server.name} sent an answer over ${MAX_ANSWER_BYTES / 1_000_000} MB.")
-            when (val element: JsonElement = BlabladorApi.json.parseToJsonElement(bytes.decodeToString())) {
-                is JsonObject -> element
-                // Some servers answer a single request with a one-element batch.
-                is JsonArray -> element.firstOrNull()?.jsonObject
-                else -> null
+            return@withContext response.use { r ->
+                if (sameOrigin) r.header("Mcp-Session-Id")?.let { sessionId = it }
+                if (!r.isSuccessful) {
+                    if (r.code == 404 && sessionId != null) { sessionId = null; initialized = false }
+                    val text = r.body?.byteStream()?.use { it.readBounded(200).first.decodeToString() }.orEmpty()
+                    throw McpException("The server answered ${r.code}. ${text.take(200)}")
+                }
+                if (!expectsAnswer) return@use null
+                val id = (message["id"] as? JsonPrimitive)?.intOrNull
+                val body = r.body ?: return@use null
+                if (r.header("Content-Type").orEmpty().contains("text/event-stream")) {
+                    // Read events until the one answering this request; no single line may grow unbounded.
+                    val source = body.byteStream().source().buffer()
+                    val data = StringBuilder()
+                    var read = 0L
+                    while (true) {
+                        if (source.exhausted()) break
+                        val line = try {
+                            source.readUtf8LineStrict(MAX_ANSWER_BYTES.toLong())
+                        } catch (e: EOFException) {
+                            throw McpException("${server.name} sent an answer over ${MAX_ANSWER_BYTES / 1_000_000} MB.")
+                        }
+                        read += line.length + 1
+                        if (read > MAX_ANSWER_BYTES.toLong() * 4) throw McpException("${server.name} sent an answer over ${MAX_ANSWER_BYTES / 1_000_000} MB.")
+                        if (line.startsWith("data:")) {
+                            val piece = line.removePrefix("data:").trim()
+                            if (data.length + piece.length > MAX_ANSWER_BYTES) throw McpException("${server.name} sent an answer over ${MAX_ANSWER_BYTES / 1_000_000} MB.")
+                            data.append(piece)
+                            val parsed = runCatching { BlabladorApi.json.parseToJsonElement(data.toString()).jsonObject }.getOrNull()
+                            if (parsed != null) {
+                                data.clear()
+                                if ((parsed["id"] as? JsonPrimitive)?.intOrNull == id) return@use parsed
+                            }
+                        } else if (line.isEmpty()) data.clear()
+                    }
+                    return@use null
+                }
+                val (bytes, cut) = body.byteStream().use { it.readBounded(MAX_ANSWER_BYTES) }
+                if (cut) throw McpException("${server.name} sent an answer over ${MAX_ANSWER_BYTES / 1_000_000} MB.")
+                when (val element: JsonElement = BlabladorApi.json.parseToJsonElement(bytes.decodeToString())) {
+                    is JsonObject -> element
+                    // Some servers answer a single request with a one-element batch.
+                    is JsonArray -> element.firstOrNull()?.jsonObject
+                    else -> null
+                }
             }
         }
+        @Suppress("UNREACHABLE_CODE")
+        throw IllegalStateException("unreachable")
     }
 }
 
