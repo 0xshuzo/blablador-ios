@@ -6,7 +6,7 @@ Two sets of tasks, both scored by a program and not by what the model says about
 
 | To measure… | Use |
 | --- | --- |
-| A change to prompts, tools or the agent loop, with one agent | [bench/](bench/README.md): 33 coding and science tasks, a pass-rate table and a comparison of two binaries |
+| A change to prompts, tools or the agent loop, with one agent | [bench/](bench/README.md): 33 coding and science tasks, a pass-rate table, a comparison of two binaries and [results over time](bench/RESULTS.md) |
 | One agent against a team, or a Lean proof | The runner on this page, [run.py](run.py) |
 
 ## Tasks

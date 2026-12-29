@@ -24,8 +24,8 @@ const MAX_TIMEOUT: u64 = 2_147_483;
 
 /// The timeout a bash call asks for: 600 s when omitted, and an explicit value is used as given (only capped
 /// at the timer's own limit).
-fn bash_timeout(args: &Value) -> u64 {
-    args["timeout"].as_u64().unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT)
+fn bash_timeout(args: &Value, default: u64) -> u64 {
+    args["timeout"].as_u64().unwrap_or(default).clamp(1, MAX_TIMEOUT)
 }
 
 /// Whether the background-job limit is reached.
@@ -60,13 +60,13 @@ impl Tool for Bash {
         "bash"
     }
     fn description(&self) -> &str {
-        "Run a shell command in the working directory and get its output and exit code. On Unix a successful `cd` persists for later calls. Keep the working directory inside the project. Long output keeps its start and end (2000 lines or 50 KB in all), and the whole of it is saved to a file whose path the result gives. Default timeout 600 s; a timeout you give is used as given; for a background run the default timeout is unlimited — pass timeout explicitly for a hard kill. Not for interactive programs. To find files or text use glob and grep, to see a file use read, not find, grep, cat or sed."
+        "Run a shell command in the working directory and get its output and exit code. On Unix a successful `cd` persists for later calls. Keep the working directory inside the project. Long output keeps its start and end (400 lines or 12 KB in all), and the whole of it is saved to a file whose path the result gives. A command still running after 600 s goes on in the background and says here when it ends; give a timeout to have it stopped instead. Not for interactive programs. To find files or text use glob and grep, to see a file use read, not find, grep, cat or sed."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
             "command": {"type": "string"},
-            "timeout": {"type": "integer", "description": "Seconds: default 600 for a foreground command and unlimited for a background one; an explicit value is used as given (up to 2147483)"},
-            "run_in_background": {"type": "boolean", "description": "Start it and carry on without waiting. It becomes a background job: it says here when it ends, bash_output reads it meanwhile by job id, bash_kill stops it, and /jobs shows it. The default timeout is unlimited; pass timeout explicitly for a hard kill."}
+            "timeout": {"type": "integer", "description": "Seconds after which the command is stopped. Left out, it is never stopped: after 600 it goes on in the background"},
+            "run_in_background": {"type": "boolean", "description": "Start it and carry on without waiting. It becomes a background job: it says here when it ends, bash_output reads it meanwhile by job id, bash_kill stops it, and /jobs shows it."}
         }, "required": ["command"]})
     }
     fn kind(&self, _args: &Value) -> Kind {
@@ -82,157 +82,179 @@ impl Tool for Bash {
     /// while it runs instead of a blank wait and then everything at once, and what lets the user push it into
     /// the background and get on with something else, with an id to come back by.
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
-        let Some(command) = args["command"].as_str().filter(|c| !c.trim().is_empty()) else { return ToolOutput::err("Give a command.") };
-        let seconds = bash_timeout(args);
-        let background = args["run_in_background"].as_bool().unwrap_or(false);
-        let explicit_timeout = args["timeout"].as_u64().map(|t| t.clamp(1, MAX_TIMEOUT));
-        // Every new shell counts, foreground or background: a foreground command can leave a lingering process
-        // group behind just as a background one can.
-        if at_background_limit(crate::jobs::table().running_background_shells()) {
-            return ToolOutput::err(format!(
-                "At most {} shell jobs may run in the background at once; wait for one to end or stop one with bash_kill first.",
-                jobs::MAX_BACKGROUND
-            ));
+        run_command(args, ctx, DEFAULT_TIMEOUT)
+    }
+}
+
+/// `patience`: the seconds a foreground command may take when the call names no timeout.
+fn run_command(args: &Value, ctx: &ToolCtx, patience: u64) -> ToolOutput {
+    let Some(command) = args["command"].as_str().filter(|c| !c.trim().is_empty()) else { return ToolOutput::err("Give a command.") };
+    let seconds = bash_timeout(args, patience);
+    let background = args["run_in_background"].as_bool().unwrap_or(false);
+    let explicit_timeout = args["timeout"].as_u64().map(|t| t.clamp(1, MAX_TIMEOUT));
+    // Every new shell counts, foreground or background: a foreground command can leave a lingering process
+    // group behind just as a background one can.
+    if at_background_limit(crate::jobs::table().running_background_shells()) {
+        return ToolOutput::err(format!(
+            "At most {} shell jobs may run in the background at once; wait for one to end or stop one with bash_kill first.",
+            jobs::MAX_BACKGROUND
+        ));
+    }
+    let name = util::clip(command.trim().lines().next().unwrap_or(command), 30).to_string();
+    let background = args["run_in_background"].as_bool().unwrap_or(false);
+    // A successful foreground command leaves the session in the directory it ended in: on Unix the command
+    // is wrapped so `pwd -P` is written only when it exits 0 (a failed `cd && false` moves nothing). The
+    // capture lives in a private 0700 directory created exclusively, and writing it never changes the
+    // command's exit status.
+    let mut cwd_dir: Option<std::path::PathBuf> = None;
+    let exec_command = if cfg!(unix) && !background {
+        let dir = std::env::temp_dir().join(format!("bla-bash-cwd-{}", util::random_hex(12)));
+        if std::fs::create_dir(&dir).is_err() {
+            return ToolOutput::err("Could not create a private folder for the shell directory capture.");
         }
-        let name = util::clip(command.trim().lines().next().unwrap_or(command), 30).to_string();
-        let background = args["run_in_background"].as_bool().unwrap_or(false);
-        // A successful foreground command leaves the session in the directory it ended in: on Unix the command
-        // is wrapped so `pwd -P` is written only when it exits 0 (a failed `cd && false` moves nothing). The
-        // capture lives in a private 0700 directory created exclusively, and writing it never changes the
-        // command's exit status.
-        let mut cwd_dir: Option<std::path::PathBuf> = None;
-        let exec_command = if cfg!(unix) && !background {
-            let dir = std::env::temp_dir().join(format!("bla-bash-cwd-{}", util::random_hex(12)));
-            if std::fs::create_dir(&dir).is_err() {
-                return ToolOutput::err("Could not create a private folder for the shell directory capture.");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let tmp = dir.join("cwd");
+        cwd_dir = Some(dir);
+        format!(
+            "eval {}; __bla_status=$?; if [ $__bla_status -eq 0 ]; then pwd -P > {} 2>/dev/null || true; fi; exit $__bla_status",
+            shell_quote(command),
+            shell_quote(&tmp.display().to_string())
+        )
+    } else {
+        command.to_string()
+    };
+    let id = match crate::jobs::table().start_shell_with(&exec_command, command, Some(&name), ctx.cwd) {
+        Ok(id) => id,
+        Err(e) => {
+            if let Some(dir) = &cwd_dir {
+                let _ = std::fs::remove_dir_all(dir);
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            }
-            let tmp = dir.join("cwd");
-            cwd_dir = Some(dir);
-            format!(
-                "eval {}; __bla_status=$?; if [ $__bla_status -eq 0 ]; then pwd -P > {} 2>/dev/null || true; fi; exit $__bla_status",
-                shell_quote(command),
-                shell_quote(&tmp.display().to_string())
-            )
-        } else {
-            command.to_string()
-        };
-        let id = match crate::jobs::table().start_shell_with(&exec_command, command, Some(&name), ctx.cwd) {
-            Ok(id) => id,
-            Err(e) => {
-                if let Some(dir) = &cwd_dir {
-                    let _ = std::fs::remove_dir_all(dir);
+            return ToolOutput::err(e);
+        }
+    };
+    // Watch this job's log cap independently of screen polling: a foreground command may block without any
+    // draw, and a detached job may run without the TUI.
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(500));
+        if !crate::jobs::table().job_running(id) {
+            return;
+        }
+        crate::jobs::table().enforce_cap(id);
+    });
+    // Asked to be left running: hand back the job and carry on, without waiting at all.
+    if background {
+        if let Some(me) = crate::registry::self_id() {
+            crate::jobs::table().notify(id, &me);
+        }
+        // A background job has no default timeout; an explicit one kills it (and its process group).
+        if let Some(limit) = explicit_timeout {
+            let started = std::time::Instant::now();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(250));
+                if !crate::jobs::table().job_running(id) {
+                    return;
                 }
-                return ToolOutput::err(e);
-            }
-        };
-        // Watch this job's log cap independently of screen polling: a foreground command may block without any
-        // draw, and a detached job may run without the TUI.
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(500));
-            if !crate::jobs::table().job_running(id) {
-                return;
-            }
-            crate::jobs::table().enforce_cap(id);
-        });
-        // Asked to be left running: hand back the job and carry on, without waiting at all.
-        if background {
-            if let Some(me) = crate::registry::self_id() {
-                crate::jobs::table().notify(id, &me);
-            }
-            // A background job has no default timeout; an explicit one kills it (and its process group).
-            if let Some(limit) = explicit_timeout {
-                let started = std::time::Instant::now();
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(Duration::from_millis(250));
-                    if !crate::jobs::table().job_running(id) {
-                        return;
-                    }
-                    if started.elapsed() >= Duration::from_secs(limit) {
-                        let _ = crate::jobs::table().kill(id);
-                        return;
-                    }
-                });
-            }
-            let pid = crate::jobs::table().pid_of(id).map(|p| format!(" (pid {p})")).unwrap_or_default();
+                if started.elapsed() >= Duration::from_secs(limit) {
+                    let _ = crate::jobs::table().kill(id);
+                    return;
+                }
+            });
+        }
+        let pid = crate::jobs::table().pid_of(id).map(|p| format!(" (pid {p})")).unwrap_or_default();
+        return ToolOutput::ok(format!(
+            "Started job {id}{pid}. It tells you here when it ends; bash_output (id {id}) reads it meanwhile, \
+             bash_kill stops it."
+        ));
+    }
+    crate::jobs::hold(id);
+    let started = std::time::Instant::now();
+    let outcome = loop {
+        // Let go: the job carries on, nobody waits for it, and the id is how to find it again.
+        if crate::jobs::detach_asked() {
+            crate::jobs::note_detached();
+            let pid = leave_running(id, cwd_dir.clone());
             return ToolOutput::ok(format!(
-                "Started job {id}{pid}. It tells you here when it ends; bash_output (id {id}) reads it meanwhile, \
-                 bash_kill stops it."
+                "The user moved this to the background as job {id}{pid}. It is still running and will say here when \
+                 it ends. Do not wait for it, do not poll it, and do not start anything to watch it — say what you \
+                 have and stop, so the user can type. /jobs shows it; bash_kill with id {id} stops it."
             ));
         }
-        crate::jobs::hold(id);
-        let started = std::time::Instant::now();
-        let outcome = loop {
-            // Let go: the job carries on, nobody waits for it, and the id is how to find it again.
-            if crate::jobs::detach_asked() {
-                crate::jobs::release();
-                crate::jobs::note_detached();
-                // The wrapped command still writes its directory file when it ends; remove it then.
-                if let Some(dir) = cwd_dir.clone() {
-                    std::thread::spawn(move || {
-                        while crate::jobs::table().finished(id).is_none() {
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
-                        let _ = std::fs::remove_dir_all(&dir);
-                    });
-                }
-                if let Some(me) = crate::registry::self_id() {
-                    crate::jobs::table().notify(id, &me);
-                }
-                let pid = crate::jobs::table().pid_of(id).map(|p| format!(" (pid {p})")).unwrap_or_default();
+        match crate::jobs::table().finished(id) {
+            Some(code) => break Some(code),
+            None if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) => break None,
+            // No limit was asked for, so nothing says this command should end now: a long build or test run is not
+            // thrown away, it goes on in the background.
+            None if explicit_timeout.is_none() && started.elapsed() > Duration::from_secs(seconds) => {
+                let pid = leave_running(id, cwd_dir.clone());
+                let so_far = crate::jobs::table().peek(id, usize::MAX).unwrap_or_default();
                 return ToolOutput::ok(format!(
-                    "The user moved this to the background as job {id}{pid}. It is still running and will say here when \
-                     it ends. Do not wait for it, do not poll it, and do not start anything to watch it — say what you \
-                     have and stop, so the user can type. /jobs shows it; bash_kill with id {id} stops it."
+                    "{}\n[Still running after {seconds} s, so it went on in the background as job {id}{pid}. Nothing was stopped. It \
+                     says here when it ends; bash_output (id {id}) reads it meanwhile, and bash_kill stops it if it hangs. Do \
+                     something else that is useful until then, and do not start it again.]",
+                    shorten(so_far.trim_end(), BASH_LINES, BASH_BYTES)
                 ));
             }
-            match crate::jobs::table().finished(id) {
-                Some(code) => break Some(code),
-                None if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) => break None,
-                None if started.elapsed() > Duration::from_secs(seconds) => break None,
-                None => std::thread::sleep(Duration::from_millis(60)),
-            }
-        };
-        crate::jobs::release();
-        let timed_out = outcome.is_none() && started.elapsed() > Duration::from_secs(seconds);
-        let text = crate::jobs::table().peek(id, usize::MAX).unwrap_or_default();
-        if outcome.is_none() {
-            let _ = crate::jobs::table().kill(id);
+            None if started.elapsed() > Duration::from_secs(seconds) => break None,
+            None => std::thread::sleep(Duration::from_millis(60)),
         }
-        let out = shorten(text.trim_end(), BASH_LINES, BASH_BYTES);
-        // Read back the directory a successful foreground command ended in; a failure moves nothing.
-        let new_cwd = cwd_dir.as_ref().and_then(|dir| {
-            let read = if outcome == Some(Some(0)) {
-                std::fs::read_to_string(dir.join("cwd")).ok().map(|t| std::path::PathBuf::from(t.trim())).filter(|p| p.is_dir())
-            } else {
-                None
-            };
-            let _ = std::fs::remove_dir_all(dir);
-            read
-        });
-        match outcome {
-            Some(Some(0)) => {
-                let mut output = ToolOutput::ok(if out.is_empty() { "(no output)".into() } else { out });
-                output.cwd = new_cwd;
-                output
-            }
-            Some(Some(code)) => {
-                let hint = interpret_exit_code(command, code, &out).map(|h| format!(" ({h})")).unwrap_or_default();
-                ToolOutput::err(format!("{out}\n[exit code {code}{hint}]").trim_start().to_string())
-            }
-            Some(None) => ToolOutput::err(format!("{out}\n[stopped]").trim_start().to_string()),
-            None if timed_out => {
-                let mut o = ToolOutput::err(format!("{out}\n[stopped after {seconds} s]").trim_start().to_string());
-                o.timed_out = true;
-                o
-            }
-            None => ToolOutput::err(format!("{out}\n[stopped by the user]").trim_start().to_string()),
-        }
+    };
+    crate::jobs::release();
+    let timed_out = outcome.is_none() && started.elapsed() > Duration::from_secs(seconds);
+    let text = crate::jobs::table().peek(id, usize::MAX).unwrap_or_default();
+    if outcome.is_none() {
+        let _ = crate::jobs::table().kill(id);
     }
+    let out = shorten(text.trim_end(), BASH_LINES, BASH_BYTES);
+    // Read back the directory a successful foreground command ended in; a failure moves nothing.
+    let new_cwd = cwd_dir.as_ref().and_then(|dir| {
+        let read = if outcome == Some(Some(0)) {
+            std::fs::read_to_string(dir.join("cwd")).ok().map(|t| std::path::PathBuf::from(t.trim())).filter(|p| p.is_dir())
+        } else {
+            None
+        };
+        let _ = std::fs::remove_dir_all(dir);
+        read
+    });
+    match outcome {
+        Some(Some(0)) => {
+            let mut output = ToolOutput::ok(if out.is_empty() { "(no output)".into() } else { out });
+            output.cwd = new_cwd;
+            output
+        }
+        Some(Some(code)) => {
+            let hint = interpret_exit_code(command, code, &out).map(|h| format!(" ({h})")).unwrap_or_default();
+            ToolOutput::err(format!("{out}\n[exit code {code}{hint}]").trim_start().to_string())
+        }
+        Some(None) => ToolOutput::err(format!("{out}\n[stopped]").trim_start().to_string()),
+        None if timed_out => {
+            let mut o = ToolOutput::err(format!("{out}\n[stopped after {seconds} s]").trim_start().to_string());
+            o.timed_out = true;
+            o
+        }
+        None => ToolOutput::err(format!("{out}\n[stopped by the user]").trim_start().to_string()),
+    }
+}
+
+/// Lets go of a command somebody was waiting for: it says when it ends. Gives its pid, as the answer names it.
+fn leave_running(id: usize, cwd_dir: Option<std::path::PathBuf>) -> String {
+    crate::jobs::release();
+    // The wrapped command still writes its directory file when it ends; remove it then.
+    if let Some(dir) = cwd_dir {
+        std::thread::spawn(move || {
+            while crate::jobs::table().finished(id).is_none() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+    if let Some(me) = crate::registry::self_id() {
+        crate::jobs::table().notify(id, &me);
+    }
+    crate::jobs::table().pid_of(id).map(|p| format!(" (pid {p})")).unwrap_or_default()
 }
 
 pub struct CoreTools {
@@ -621,6 +643,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A slow command nobody set a limit for is kept: it used to be killed after ten minutes, with everything it had done.
+    #[test]
+    #[cfg(unix)]
+    fn a_slow_command_goes_on_in_the_background_unless_a_limit_was_asked_for() {
+        let dir = std::env::temp_dir();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let out = run_command(&json!({"command": "echo begun; sleep 2; echo finished"}), &ctx, 1);
+        assert!(!out.is_error && !out.timed_out && out.content.starts_with("begun\n"), "{}", out.content);
+        let id: usize = out.content.split("as job ").nth(1).and_then(|r| r.split([' ', '.']).next()).and_then(|n| n.parse().ok()).expect("it names the job");
+        while crate::jobs::table().finished(id).is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(crate::jobs::table().finished(id), Some(Some(0)), "it ran to its end");
+        assert!(crate::jobs::table().peek(id, 1000).unwrap().contains("finished"));
+
+        let limited = run_command(&json!({"command": "sleep 5", "timeout": 1}), &ctx, 600);
+        assert!(limited.is_error && limited.timed_out && limited.content.contains("stopped after 1 s"), "{}", limited.content);
+    }
+
     #[test]
     fn bash_output_and_exit_code() {
         // The commands are Unix shell; Windows runs cmd.
@@ -630,7 +672,8 @@ mod tests {
         let dir = temp();
         let cancel = AtomicBool::new(false);
         let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
-        let ok = Bash.run(&json!({"command": "echo hi; echo oops >&2"}), &ctx);
+        // A pause between them: the two streams are read apart, so their order is only sure when they are not written at once.
+        let ok = Bash.run(&json!({"command": "echo hi; sleep 0.3; echo oops >&2"}), &ctx);
         assert_eq!(ok.content, "hi\noops");
         let failed = Bash.run(&json!({"command": "exit 3"}), &ctx);
         assert!(failed.is_error && failed.content.contains("exit code 3"));
@@ -655,10 +698,10 @@ mod tests {
 
     #[test]
     fn bash_timeout_defaults_to_600_and_honours_explicit_values() {
-        assert_eq!(bash_timeout(&json!({"command": "x"})), 600);
-        assert_eq!(bash_timeout(&json!({"command": "x", "timeout": 900})), 900);
-        assert_eq!(bash_timeout(&json!({"command": "x", "timeout": 0})), 1);
-        assert_eq!(bash_timeout(&json!({"command": "x", "timeout": u64::MAX})), MAX_TIMEOUT);
+        assert_eq!(bash_timeout(&json!({"command": "x"}), 600), 600);
+        assert_eq!(bash_timeout(&json!({"command": "x", "timeout": 900}), 600), 900);
+        assert_eq!(bash_timeout(&json!({"command": "x", "timeout": 0}), 600), 1);
+        assert_eq!(bash_timeout(&json!({"command": "x", "timeout": u64::MAX}), 600), MAX_TIMEOUT);
     }
 
     #[cfg(unix)]

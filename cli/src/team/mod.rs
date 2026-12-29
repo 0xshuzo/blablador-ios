@@ -419,6 +419,8 @@ pub fn team_allowed(key: &str) -> bool {
 // Running a team: `bla __team run <dir>`.
 
 pub fn main(argv: &[String]) -> Result<(), String> {
+    // The engine moves a refused job to another model, which waiting inside the job would hold up.
+    std::env::set_var(crate::pace::ENV_RETRIES, "0");
     match argv {
         [run, dir] if run == "run" => {
             // A sub-team starts only from its parent, which passes its spec's hash.

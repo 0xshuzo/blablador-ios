@@ -24,6 +24,8 @@ pub struct Agent {
     pub max_steps: usize,
     /// Model requests for one message that works on a goal, instead of `max_steps`.
     pub goal_max_steps: usize,
+    /// How often a request refused over the rate limit is sent again.
+    pub rate_limit_retries: usize,
     pub interactive: bool,
     /// Approve everything that would ask (--yes).
     pub yes: bool,
@@ -122,6 +124,7 @@ impl Agent {
             effort: None,
             max_steps: 600,
             goal_max_steps: 1000,
+            rate_limit_retries: crate::config::RATE_LIMIT_RETRIES,
             interactive: false,
             yes: false,
             persist_approvals: true,
@@ -142,6 +145,10 @@ impl Agent {
     /// Starts plugins and builds the system prompt once, so it stays the same (and cacheable) all session.
     pub fn start(&mut self) {
         self.load_always();
+        // A conversation carried on gets back the tool groups it was using: their calls are in its history.
+        if let Some(groups) = self.host.groups() {
+            groups.on_for_history(&self.session.messages);
+        }
         let ps = self.plugin_session();
         self.host.session_start(&ps);
         self.build_system();
@@ -180,6 +187,11 @@ impl Agent {
             base.push_str("\n\n");
             base.push_str(crate::voice::SYSTEM_PROMPT);
         }
+        // How much the model can hold decides how long the list of skills may be. The endpoint is asked for it, so not
+        // when there is no such list.
+        let lists_skills = self.host.plugins.iter().any(|p| p.name() == "skills");
+        let window = lists_skills.then(|| crate::context::resolve(&self.model, self.provider.context_length(&self.model)));
+        let ps = PluginSession { window, ..ps };
         self.system = Some(self.host.system_prompt(&ps, base));
     }
 
@@ -269,6 +281,7 @@ impl Agent {
         if let Some(name) = self.naming.take() {
             name(&text);
         }
+        self.session.turn_started();
         self.session.push(Message::user(text));
         if let Some(mirror) = &self.mirror {
             *mirror.lock().unwrap_or_else(|e| e.into_inner()) = (self.model.clone(), self.session.messages.clone());
@@ -302,6 +315,7 @@ impl Agent {
             host: &self.host,
             always: &mut self.always,
             interactive: self.interactive,
+            rate_limit_retries: self.rate_limit_retries,
             yes: self.yes,
             persist_approvals: self.persist_approvals,
             spoken: self.spoken,
@@ -315,6 +329,8 @@ impl Agent {
         let mut events = UiEvents(ui);
         let result = blablador_engine::turn::run(&settings, &mut seat, &mut events);
         let ui = events.0;
+        // Written however the turn ended, also when the user stopped it: only a bla that died leaves it out.
+        self.session.turn_ended();
         if let Some(mut speed) = meter.speed() {
             speed.total = Some(turn_started.elapsed().as_secs_f64());
             let congestion = crate::speed::record(&self.model, speed.first_token);
@@ -335,6 +351,7 @@ impl Agent {
             interactive: self.interactive,
             measured: self.session.anchor(&self.model).0,
             measured_at: self.session.usage_at,
+            window: None,
         }
     }
 
@@ -456,6 +473,7 @@ struct Seat<'a> {
     host: &'a Host,
     always: &'a mut HashSet<String>,
     interactive: bool,
+    rate_limit_retries: usize,
     yes: bool,
     persist_approvals: bool,
     spoken: bool,
@@ -476,6 +494,7 @@ impl Seat<'_> {
             interactive: self.interactive,
             measured: self.session.anchor(self.model).0,
             measured_at: self.session.usage_at,
+            window: None,
         }
     }
 
@@ -539,6 +558,20 @@ impl Harness for Seat<'_> {
         if crate::util::inside(&self.session.cwd, &cwd) {
             self.session.shell_cwd = cwd;
         }
+    }
+
+    /// With someone at the keyboard, until they stop it. A script or a helper gives up after a while: whoever started it
+    /// is waiting for an answer.
+    fn waits_offline(&self) -> std::time::Duration {
+        if self.interactive {
+            std::time::Duration::MAX
+        } else {
+            std::time::Duration::from_secs(10 * 60)
+        }
+    }
+
+    fn waits_refused(&self, error: &str, tries: usize) -> Option<std::time::Duration> {
+        crate::engine::is_rate_limit(error).then(|| crate::pace::before_retry(self.model, tries, self.rate_limit_retries)).flatten()
     }
 
     fn before_request(&mut self) {

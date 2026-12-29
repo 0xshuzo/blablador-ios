@@ -91,6 +91,16 @@ pub trait Harness {
     }
     /// Moves the working directory for later calls (a bash `cd` that succeeded).
     fn set_cwd(&mut self, _cwd: std::path::PathBuf) {}
+    /// How long a request may keep trying while this computer has no network ([offline]), after the quick tries. By
+    /// default not at all.
+    fn waits_offline(&self) -> Duration {
+        Duration::ZERO
+    }
+    /// How long to wait before sending a refused request again, or None to end the turn with the error. For a server that
+    /// says "not now" (a rate limit). `tries`: how often this request has been sent again for it already. By default never.
+    fn waits_refused(&self, _error: &str, _tries: usize) -> Option<Duration> {
+        None
+    }
     /// Before each model request: mail to take in, compaction.
     fn before_request(&mut self) {}
     /// After each model request that answered.
@@ -476,6 +486,9 @@ fn timing(line: &str) {
 
 /// A request that failed on the way rather than by the server's decision, and is worth sending again.
 pub fn transient(error: &str) -> bool {
+    if offline(error) {
+        return true;
+    }
     let e = error.to_ascii_lowercase();
     e.starts_with("the connection broke")
         || e.starts_with("http 502")
@@ -485,6 +498,29 @@ pub fn transient(error: &str) -> bool {
             .iter()
             .any(|w| e.contains(w))
 }
+
+/// Whether an error says this computer has no network: a laptop that just woke up, or left the Wi-Fi. Nothing reached a
+/// server, so nothing is wrong with the request, and it can wait as long as the host likes.
+pub fn offline(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    [
+        "failed to lookup address",
+        "name or service not known",
+        "name resolution",
+        "no such host",
+        "network is unreachable",
+        "network is down",
+        "no route to host",
+        "host is down",
+        "unreachable network",
+        "unreachable host",
+    ]
+    .iter()
+    .any(|w| e.contains(w))
+}
+
+/// Seconds between tries once the quick ones are used up and there is still no network.
+const OFFLINE_WAIT: u64 = 15;
 
 /// Waits, unless stopped first. False when stopped.
 fn wait_unless(cancel: &AtomicBool, wait: Duration) -> bool {
@@ -558,6 +594,9 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
             // A request lost on the way — the connection dropped mid-answer, or a gateway answered 502, 503 or 504 —
             // is sent again rather than ending the turn. What the server refused (a 4xx, a rate limit) is not.
             let mut tries = 0;
+            let patience = host.waits_offline();
+            let mut lost: Option<Instant> = None;
+            let mut refused = 0;
             events.start_reply();
             let reply = loop {
                 let reply = {
@@ -576,7 +615,30 @@ pub fn run(turn: &Turn, host: &mut dyn Harness, events: &mut dyn Events) -> Resu
                     };
                     turn.provider.stream(&request, &mut on, turn.cancel)
                 };
+                let again = match &reply {
+                    Err(e) if !turn.cancel.load(Ordering::Relaxed) => host.waits_refused(e, refused),
+                    _ => None,
+                };
                 match reply {
+                    Err(e) if again.is_some() => {
+                        let wait = again.unwrap_or_default();
+                        refused += 1;
+                        events.notice(&format!("{e} Waiting {} s, then sending it again (try {refused}).", wait.as_secs()));
+                        if !wait_unless(turn.cancel, wait) {
+                            break Err("cancelled".into());
+                        }
+                    }
+                    Err(e) if offline(&e) && !turn.cancel.load(Ordering::Relaxed) && lost.get_or_insert_with(Instant::now).elapsed() < patience => {
+                        // Said once: it may take minutes, and a line for each try would bury the conversation.
+                        if tries == 0 {
+                            events.notice(&format!("No network ({e}). Trying again until it is back."));
+                        }
+                        let wait = RETRY_WAITS.get(tries).copied().unwrap_or(OFFLINE_WAIT).min(OFFLINE_WAIT);
+                        tries += 1;
+                        if !wait_unless(turn.cancel, Duration::from_secs(wait)) {
+                            break Err("cancelled".into());
+                        }
+                    }
                     Err(e) if tries < RETRY_WAITS.len() && transient(&e) && !turn.cancel.load(Ordering::Relaxed) => {
                         let wait = RETRY_WAITS[tries];
                         tries += 1;
@@ -1095,6 +1157,12 @@ mod tests {
     }
 
     impl Harness for Host {
+        fn waits_offline(&self) -> Duration {
+            Duration::from_secs(60)
+        }
+        fn waits_refused(&self, error: &str, tries: usize) -> Option<Duration> {
+            (error.starts_with("Rate limit") && tries < 2).then_some(Duration::from_millis(20))
+        }
         fn messages(&self) -> &[Message] {
             &self.messages
         }
@@ -1145,6 +1213,81 @@ mod tests {
         run(&settings, &mut host, &mut screen).unwrap();
         let seen = provider.seen.into_inner().unwrap();
         (host, screen, seen)
+    }
+
+    #[test]
+    fn no_network_is_told_from_a_server_that_failed() {
+        for e in [
+            "io: failed to lookup address information: nodename nor servname provided, or not known",
+            "io: failed to lookup address information: Temporary failure in name resolution",
+            "io: Network is unreachable (os error 51)",
+            "error sending request: dns error: No route to host",
+        ] {
+            assert!(offline(e) && transient(e), "{e}");
+        }
+        for e in ["io: Connection refused (os error 61)", "HTTP 503: busy", "HTTP 401: bad key", "timed out"] {
+            assert!(!offline(e), "{e}");
+        }
+    }
+
+    /// Has no network for the first tries, then answers.
+    struct Away(std::sync::atomic::AtomicUsize);
+    impl Provider for Away {
+        fn name(&self) -> &str {
+            "away"
+        }
+        fn stream(&self, _: &Request, _: &mut dyn FnMut(Delta), _: &AtomicBool) -> Result<Reply, String> {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err("io: failed to lookup address information".into());
+            }
+            Ok(Reply { message: Message::assistant_text("Back."), usage: None, finish: "stop".into() })
+        }
+        fn models(&self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Says "not now" this many times, then answers.
+    struct Busy(std::sync::atomic::AtomicUsize, usize);
+    impl Provider for Busy {
+        fn name(&self) -> &str {
+            "busy"
+        }
+        fn stream(&self, _: &Request, _: &mut dyn FnMut(Delta), _: &AtomicBool) -> Result<Reply, String> {
+            if self.0.fetch_add(1, Ordering::Relaxed) < self.1 {
+                return Err("Rate limit reached for m.".into());
+            }
+            Ok(Reply { message: Message::assistant_text("Here."), usage: None, finish: "stop".into() })
+        }
+        fn models(&self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_refused_request_is_sent_again_as_often_as_the_host_says() {
+        for (refusals, sent, ends) in [(2, 3, Ok(())), (9, 3, Err("Rate limit reached for m.".to_string()))] {
+            let cancel = AtomicBool::new(false);
+            let provider = Busy(Default::default(), refusals);
+            let turn = Turn { provider: &provider, model: "m", system: "", effort: None, schemas: &[], budget: 3, max_continuations: 1, cancel: &cancel };
+            let mut host = Host { messages: vec![Message::user("hi")], tools: Vec::new(), cwd: PathBuf::from(".") };
+            let mut screen = Screen::default();
+            assert_eq!(run(&turn, &mut host, &mut screen), ends);
+            assert_eq!(provider.0.load(Ordering::Relaxed), sent);
+            assert_eq!(screen.0.iter().filter(|n| n.contains("sending it again")).count(), 2, "{:?}", screen.0);
+        }
+    }
+
+    #[test]
+    fn a_request_waits_for_the_network_to_come_back() {
+        let cancel = AtomicBool::new(false);
+        let provider = Away(Default::default());
+        let turn = Turn { provider: &provider, model: "m", system: "", effort: None, schemas: &[], budget: 3, max_continuations: 1, cancel: &cancel };
+        let mut host = Host { messages: vec![Message::user("hi")], tools: Vec::new(), cwd: PathBuf::from(".") };
+        let mut screen = Screen::default();
+        run(&turn, &mut host, &mut screen).unwrap();
+        assert_eq!(host.messages.last().unwrap().content, "Back.");
+        assert_eq!(screen.0.iter().filter(|n| n.contains("No network")).count(), 1, "{:?}", screen.0);
     }
 
     #[test]

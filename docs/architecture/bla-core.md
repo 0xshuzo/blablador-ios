@@ -78,7 +78,8 @@ The kind decides whether it may run in parallel and what each permission mode do
 Core tools are always sent. The rest are in groups such as `images`, `lean` or `timers`
 ([`TOOL_GROUPS`](../../cli/src/plugin.rs)), and a group is sent only once it is on: from the `toolGroups` setting, with
 `/tools on NAME`, by a command that needs it, or when the model calls `enable_tools`. The part of the prompt that explains a
-group is held back with it.
+group is held back with it. A plugin can bring groups of its own with `own_groups`: each MCP server is one. A resumed
+conversation gets back the groups it was using.
 
 ## Staying inside the context
 
@@ -86,7 +87,19 @@ group is held back with it.
 cleared first. If that is not enough, older messages are summarised, and your task and corrections are kept word for word.
 bla has no tokeniser: it takes the endpoint's own count and estimates only what came after it
 ([tokens.rs](../../cli/src/tokens.rs)). Long command output keeps its start and end in the history, and the whole of it is
-in a file the model can read.
+in a file the model can read. The list of skills has a budget too: every name, and descriptions as far as `skillList` allows.
+
+## When something goes wrong
+
+- **No network.** The request waits and tries again, for as long as [`waits_offline`](../../shared/engine/src/turn.rs) says.
+  A broken connection or a gateway error is tried three more times. Other refusals are not tried again.
+- **Over the rate limit.** The request waits as long as the server says and goes out again, as often as the host's
+  [`waits_refused`](../../shared/engine/src/turn.rs) allows. Teams and audits turn this off: their
+  [job engine](../../cli/src/engine.rs) moves the job to another model.
+- **A slow command.** One the model set no limit for goes on as a [background job](agent-engine.md#inside-a-terminal-turn)
+  after ten minutes, and its result arrives as a message.
+- **bla dies.** The log marks where each turn starts and ends. A log that ends inside a turn belongs to a bla that died, and
+  opening it offers to carry on. A tool call without a result gets one that says it was interrupted.
 
 ## The session is a tree
 

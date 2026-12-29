@@ -106,6 +106,11 @@ set (the model, endpoint, rules, plugins, environment and the files settings com
 `/context` prints its page instead of opening a window, so it can be used in a script without anything
 waiting for a key.
 
+### When bla was cut off
+
+If bla crashes or its terminal is closed in the middle of an answer, the conversation is kept. Open it again with `bla -c`
+or `/resume`, and bla asks whether to carry on where it stopped.
+
 ### While the agent works
 
 Enter queues a message for the next turn. Up in an empty input takes the last queued message back for

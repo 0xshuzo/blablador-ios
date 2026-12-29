@@ -9,6 +9,9 @@
 //! from, and `{"type":"label","node":N,"label":…}` names an entry (`null` removes the name). The model is sent
 //! the path from that point up to the root, or to the nearest replace entry on it. An entry with no `parent`
 //! follows the one before it, so a log written before the tree reads as one straight line.
+//!
+//! `{"type":"turn","state":"start","pid":N}` and `"end"` stand around each turn. A log whose last one is a start, from a
+//! process that is gone, belongs to a bla that died at work.
 
 use crate::llm::Message;
 use crate::util;
@@ -50,6 +53,9 @@ pub struct Session {
     next_key: u64,
     /// The node added last, which a line without `parent` follows.
     last: Option<usize>,
+    /// The log ends inside a turn: the bla that wrote it died (a crash, a closed terminal, the power) before the turn
+    /// was over.
+    pub interrupted: bool,
     /// How many messages the SQLite index already has for this session (0 means sync it in full on the next push).
     sqlite_synced: usize,
 }
@@ -204,6 +210,7 @@ impl Session {
             keys: Default::default(),
             next_key: 0,
             last: None,
+            interrupted: false,
             sqlite_synced: 0,
         }
     }
@@ -274,6 +281,11 @@ impl Session {
                             }
                         }
                     }
+                }
+                // Open in another window that is still at work on it: that one has not died.
+                Some("turn") => {
+                    session.interrupted = entry["state"].as_str() == Some("start")
+                        && !entry["pid"].as_u64().is_some_and(|p| p != u64::from(std::process::id()) && crate::audit::alive(p as u32))
                 }
                 Some("usage") => {
                     session.usage = entry["input"].as_u64().map(|n| (entry["model"].as_str().unwrap_or_default().into(), n));
@@ -383,6 +395,18 @@ impl Session {
         self.add(key, self.leaf, NodeKind::Message(message));
         let seq = self.messages.len() - 1;
         self.sync_sqlite_push(&for_sqlite, seq);
+    }
+
+    pub fn turn_started(&mut self) {
+        self.append(json!({"type": "turn", "state": "start", "pid": std::process::id(), "at": util::timestamp()}));
+        self.interrupted = false;
+    }
+
+    /// The turn is over, whatever came of it. Also written when the user does not want an interrupted one carried on, so
+    /// they are asked once.
+    pub fn turn_ended(&mut self) {
+        self.append(json!({"type": "turn", "state": "end", "at": util::timestamp()}));
+        self.interrupted = false;
     }
 
     pub fn model(&self) -> &str {
@@ -840,6 +864,34 @@ mod tests {
         s.push(Message::user("question"));
         s.replace(vec![Message::user("summary")]);
         assert_eq!(Session::open(&s.id).unwrap().title(), "Work");
+    }
+
+    /// Only a bla that died leaves a turn open: one that ended, however it ended, closed it, and so did an answer of "not
+    /// now".
+    #[test]
+    fn a_log_that_ends_inside_a_turn_was_interrupted() {
+        let dir = std::env::temp_dir();
+        let mut s = Session::new(&dir, "m");
+        s.turn_started();
+        s.push(Message::user("build it"));
+        let mut call = Message::assistant_text("");
+        call.tool_calls = vec![crate::llm::ToolCall { id: "c1".into(), name: "bash".into(), arguments: "{}".into() }];
+        s.push(call);
+        let mut again = Session::open(&s.id).unwrap();
+        assert!(again.interrupted, "the turn was started and never ended");
+        assert_eq!(again.messages.last().map(|m| m.role.as_str()), Some("tool"), "and the call it left open has an answer");
+        again.turn_ended();
+        assert!(!Session::open(&s.id).unwrap().interrupted, "asked once");
+        let mut before = Session::new(&dir, "m");
+        before.push(Message::user("hello"));
+        assert!(!Session::open(&before.id).unwrap().interrupted, "a log from before the marks is not taken for one");
+        // Another bla (here: this test's parent process) is still at work on it.
+        #[cfg(unix)]
+        {
+            let parent = std::os::unix::process::parent_id();
+            before.append(json!({"type": "turn", "state": "start", "pid": parent}));
+            assert!(!Session::open(&before.id).unwrap().interrupted, "open and working in another window");
+        }
     }
 
     #[test]

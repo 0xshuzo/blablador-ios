@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_ENDPOINT: &str = "https://api.blablador.fz-juelich.de/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-v4.1-flash-at-hzdr";
+/// The default of `rateLimitRetries`: as often as Claude Code tries again.
+pub const RATE_LIMIT_RETRIES: usize = 10;
+/// The default of `skillList`: what Claude Code gives its list of skills.
+pub const SKILL_LIST_PERCENT: f64 = 1.0;
 
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(default)]
@@ -88,8 +92,14 @@ pub struct Settings {
     /// reads as `user`. `teamStart` in settings.json.
     pub team_start: String,
     /// Tool groups sent from the start of every session (`images`, `audio`, `models`, `lean`, `timers`, `messages`,
-    /// `teams`, `artifacts`, `chats`, or `all`). Empty: only the core tools, the rest when asked for. `toolGroups`.
+    /// `teams`, `artifacts`, `chats`, `tasks`, a connected MCP server's name, or `all`). Empty: only the core tools, the rest when asked for. `toolGroups`.
     pub tool_groups: Vec<String>,
+    /// How often a request refused over the rate limit is sent again, each time after the wait the server names. 0: never,
+    /// the turn ends there. `rateLimitRetries` in settings.json.
+    pub rate_limit_retries: usize,
+    /// How much of the model's window the list of skills in the system prompt may take, in percent. Every name is listed;
+    /// long descriptions are cut to fit. The model reads the whole skill when it loads one. `skillList` in settings.json.
+    pub skill_list: f64,
     /// How many requests a team (across its whole tree of sub-teams) sends to one model at once. 0, the default: no limit
     /// of bla's own. A rate limit (HTTP 429) still drops that model to one at a time until it answers again, so the
     /// account's limit decides, not a number bla guessed. An audit keeps its own 2 unless this is set. `perModel` in
@@ -147,6 +157,8 @@ impl Default for Settings {
             team_models: Vec::new(),
             team_start: "user".into(),
             tool_groups: Vec::new(),
+            rate_limit_retries: RATE_LIMIT_RETRIES,
+            skill_list: SKILL_LIST_PERCENT,
             per_model: 0,
             team_budget: 0,
             preview_lines: 3,

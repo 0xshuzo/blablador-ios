@@ -143,6 +143,20 @@ pub fn held_for(model: &str) -> Option<Duration> {
     (until > now).then(|| Duration::from_secs(until - now))
 }
 
+/// Set to 0 for an agent whose starter takes a refusal as its cue to use another model (teams, audits).
+pub const ENV_RETRIES: &str = "BLA_RATE_LIMIT_RETRIES";
+
+/// The longest wait worth sitting through. A server that names more means a quota, not a busy minute.
+const LONGEST: Duration = Duration::from_secs(10 * 60);
+
+/// How long to wait before sending a request `model` refused again: what the server said, and more each time when it says
+/// next to nothing. None: not worth it, or tried `most` times.
+pub fn before_retry(model: &str, tries: usize, most: usize) -> Option<Duration> {
+    let at_least = Duration::from_secs([1, 2, 5, 15, 30].get(tries).copied().unwrap_or(60));
+    let wait = held_for(model).unwrap_or_default().max(at_least);
+    (tries < most && wait <= LONGEST).then_some(wait)
+}
+
 /// What a caller should do before sending to `model`: the policy the engine follows with `held_for` and
 /// `PATIENCE`, written out so the tests can say it plainly.
 #[cfg(test)]
@@ -231,6 +245,22 @@ mod tests {
         refused(&n, Some(5));
         refused(&n, Some(120));
         assert!(matches!(advise(&n), Advice::Elsewhere(_)));
+    }
+
+    #[test]
+    fn a_retry_waits_as_long_as_the_server_said_and_not_for_ever() {
+        let model = format!("retry-{}", crate::util::random_hex(6));
+        refused(&model, Some(40));
+        let wait = before_retry(&model, 0, 10).unwrap().as_secs();
+        assert!((38..=40).contains(&wait), "{wait}");
+        assert_eq!(before_retry(&model, 10, 10), None, "tried often enough");
+        assert_eq!(before_retry(&model, 0, 0), None, "turned off");
+        let quota = format!("quota-{}", crate::util::random_hex(6));
+        refused(&quota, Some(3600));
+        assert_eq!(before_retry(&quota, 0, 10), None, "an hour is not a wait");
+        let hasty = format!("hasty-{}", crate::util::random_hex(6));
+        refused(&hasty, Some(0));
+        assert!(before_retry(&hasty, 4, 10).unwrap().as_secs() >= 30, "a server that names no real time is not hammered");
     }
 
     /// No Retry-After still means "not now": the gateway's own window is a minute.

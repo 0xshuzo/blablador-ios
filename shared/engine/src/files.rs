@@ -15,9 +15,10 @@ use unicode_normalization::UnicodeNormalization;
 
 const READ_LINES: usize = 2000;
 const READ_BYTES: usize = 50 * 1024;
-/// What a command's output is cut to: its start and end, this many lines or bytes in all.
-pub const BASH_LINES: usize = 2000;
-pub const BASH_BYTES: usize = 50 * 1024;
+/// What a command's output is cut to: its start and end, this many lines or bytes in all. It is sent again with every later
+/// step, so it is kept short; the whole of it is in a file the model can read.
+pub const BASH_LINES: usize = 400;
+pub const BASH_BYTES: usize = 12 * 1024;
 const MAX_FILE: u64 = 20 * 1024 * 1024;
 
 /// A hash of each file's content when it was last read or written by a tool, so a change can check what happened
