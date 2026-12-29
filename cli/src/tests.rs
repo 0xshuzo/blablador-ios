@@ -441,6 +441,171 @@ fn telegram_refuses_a_group_chat() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A fake Telegram the test drives: updates are queued by the test, and every message sent gets a rising id.
+#[derive(Default)]
+struct TelegramScript {
+    calls: Vec<(String, Value)>,
+    inbox: std::collections::VecDeque<Value>,
+    next_id: i64,
+}
+
+fn scripted_telegram() -> (String, Arc<Mutex<TelegramScript>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let script = Arc::new(Mutex::new(TelegramScript::default()));
+    let shared = script.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let method = first.split('/').nth(2).unwrap_or("").split_whitespace().next().unwrap_or("").to_string();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let result = {
+                let mut s = shared.lock().unwrap();
+                s.calls.push((method.clone(), body));
+                match method.as_str() {
+                    "getMe" => json!({"username": "bla_test_bot"}),
+                    "getUpdates" => {
+                        if s.inbox.is_empty() {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        let mut updates = Vec::new();
+                        while let Some(m) = s.inbox.pop_front() {
+                            updates.push(json!({"update_id": updates.len() + 1, "message": m}));
+                        }
+                        Value::Array(updates)
+                    }
+                    "sendMessage" => {
+                        s.next_id += 1;
+                        json!({"message_id": s.next_id})
+                    }
+                    _ => json!([]),
+                }
+            };
+            let payload = json!({"ok": true, "result": result}).to_string();
+            let out = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+            let _ = stream.write_all(out.as_bytes());
+        }
+    });
+    (base, script)
+}
+
+/// Waits for the bridge to have sent a message the predicate accepts, then returns it.
+fn wait_sent(script: &Arc<Mutex<TelegramScript>>, accept: impl Fn(&str) -> bool) -> Option<String> {
+    for _ in 0..400 {
+        let text = script.lock().unwrap().calls.iter().find_map(|(m, b)| {
+            (m == "sendMessage").then(|| b.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string()).filter(|t| accept(t))
+        });
+        if text.is_some() {
+            return text;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    None
+}
+
+/// "Always" answered in the chat lasts for the bridge run: the next message does not ask again for the same
+/// thing, and a plain "always" sent after the question counts as the answer.
+#[test]
+fn telegram_always_lasts_across_messages() {
+    let dir = temp();
+    let (address, _) = fake_server(vec![
+        vec![call("c1", "write", json!({"path": "a.txt", "content": "one\n"}))],
+        vec![text("Wrote it once.")],
+        vec![call("c2", "write", json!({"path": "a.txt", "content": "two\n"}))],
+        vec![text("Wrote it twice.")],
+    ]);
+    let mut agent = agent(&address, &dir, permissions::Mode::Careful);
+    let (base, script) = scripted_telegram();
+    script.lock().unwrap().inbox.push_back(json!({"chat": {"id": 4242}, "message_id": 1, "text": "write a.txt"}));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let options = crate::telegram::Options {
+        token: "test-token".into(),
+        allowed: vec![4242],
+        groups: false,
+        speak: false,
+        language: None,
+        endpoint: "http://127.0.0.1:1/v1".into(),
+        key: "k".into(),
+        stop: stop.clone(),
+        api: base,
+    };
+    let worker = std::thread::spawn(move || crate::telegram::serve(&mut agent, options).unwrap());
+    let question = wait_sent(&script, |t| t.starts_with("May I?")).expect("the write should have asked first");
+    assert!(question.contains("write"), "{question}");
+    // The question's own message id is the last one the bot sent; answer it plainly after it.
+    let asked_id = script.lock().unwrap().next_id;
+    script.lock().unwrap().inbox.push_back(json!({"chat": {"id": 4242}, "message_id": asked_id + 1, "text": "always"}));
+    wait_sent(&script, |t| t == "Wrote it once.").expect("the first turn should finish");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+    let before = script.lock().unwrap().next_id;
+    script.lock().unwrap().inbox.push_back(json!({"chat": {"id": 4242}, "message_id": before + 1, "text": "write it again"}));
+    wait_sent(&script, |t| t == "Wrote it twice.").expect("the second turn should finish");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    worker.join().unwrap();
+    let calls = script.lock().unwrap().calls.clone();
+    let asked: Vec<&str> = calls
+        .iter()
+        .filter(|(m, _)| m == "sendMessage")
+        .filter_map(|(_, b)| b.get("text").and_then(|t| t.as_str()))
+        .filter(|t| t.starts_with("May I?"))
+        .collect();
+    assert_eq!(asked.len(), 1, "the second write should not ask again: {asked:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `/yolo` in the chat turns the questions off, as in the terminal.
+#[test]
+fn telegram_obeys_yolo() {
+    let dir = temp();
+    let (address, _) = fake_server(vec![
+        vec![call("c1", "write", json!({"path": "a.txt", "content": "one\n"}))],
+        vec![text("Wrote it.")],
+    ]);
+    let mut agent = agent(&address, &dir, permissions::Mode::Careful);
+    let (base, script) = scripted_telegram();
+    script.lock().unwrap().inbox.push_back(json!({"chat": {"id": 4242}, "message_id": 1, "text": "/yolo"}));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let options = crate::telegram::Options {
+        token: "test-token".into(),
+        allowed: vec![4242],
+        groups: false,
+        speak: false,
+        language: None,
+        endpoint: "http://127.0.0.1:1/v1".into(),
+        key: "k".into(),
+        stop: stop.clone(),
+        api: base,
+    };
+    let worker = std::thread::spawn(move || crate::telegram::serve(&mut agent, options).unwrap());
+    wait_sent(&script, |t| t.starts_with("Yolo:")).expect("/yolo should be answered in the chat");
+    let before = script.lock().unwrap().next_id;
+    script.lock().unwrap().inbox.push_back(json!({"chat": {"id": 4242}, "message_id": before + 1, "text": "write a.txt"}));
+    wait_sent(&script, |t| t == "Wrote it.").expect("the turn should finish");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    worker.join().unwrap();
+    let calls = script.lock().unwrap().calls.clone();
+    assert!(!calls.iter().any(|(m, b)| m == "sendMessage" && b.get("text").and_then(|t| t.as_str()).is_some_and(|t| t.starts_with("May I?"))), "yolo must not ask");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Long answers are cut where a line ends, not in the middle of a word.
 #[test]
 fn long_answers_are_split() {

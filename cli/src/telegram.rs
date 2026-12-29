@@ -12,12 +12,12 @@
 
 use crate::agent::Agent;
 use crate::llm::Usage;
-use crate::plugin::ToolOutput;
+use crate::plugin::{CommandResult, ToolOutput};
 use crate::session::Session;
 use crate::ui::{Approval, Ui};
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,6 +59,8 @@ const HELP: &str = "bla, here in the chat.\n\n\
 Send a message and it answers, in the folder it was started in, with the same tools it has in the terminal.\n\
 Send a voice note and it listens.\n\n\
 /new — forget this conversation and start again\n\
+/yolo — stop asking for permission\n\
+/safe — ask again\n\
 /speak — read the answers aloud, or stop\n\
 /whoami — the id of this chat\n\
 /help — this";
@@ -85,6 +87,9 @@ pub fn serve(agent: &mut Agent, options: Options) -> Result<(), String> {
     let mut speak = options.speak;
     // One conversation per chat, kept while the bridge runs, so a chat picks up where it left off.
     let mut sessions: HashMap<i64, Session> = HashMap::new();
+    // What each chat answered "always" to, kept for this run only and only for the chat that said it:
+    // switching the session back in clears the agent's own set.
+    let mut approvals: HashMap<i64, HashSet<String>> = HashMap::new();
     let cwd = agent.session.cwd.clone();
 
     while !options.stop.load(Ordering::Relaxed) {
@@ -131,8 +136,23 @@ pub fn serve(agent: &mut Agent, options: Options) -> Result<(), String> {
             }
             "/new" => {
                 sessions.remove(&chat);
+                approvals.remove(&chat);
                 agent.switch(Session::new(&cwd, &agent.model.clone()));
                 let _ = mail.bot.send(chat, "Starting again.");
+                continue;
+            }
+            // The permission switches work here too: /yolo stops the questions, /safe asks again.
+            "/yolo" | "/safe" => {
+                let name = text.trim().trim_start_matches('/');
+                match agent.command(name, "") {
+                    Some(Ok(CommandResult::Output(said))) => {
+                        let _ = mail.bot.send(chat, &said);
+                    }
+                    Some(Err(e)) => {
+                        let _ = mail.bot.send(chat, &format!("That went wrong: {e}"));
+                    }
+                    _ => {}
+                }
                 continue;
             }
             _ => {}
@@ -142,6 +162,9 @@ pub fn serve(agent: &mut Agent, options: Options) -> Result<(), String> {
         // for it the way /resume does in the terminal.
         let session = sessions.remove(&chat).unwrap_or_else(|| Session::new(&cwd, &agent.model));
         agent.switch(session);
+        if let Some(kept) = approvals.get(&chat) {
+            agent.set_always(kept.clone());
+        }
         agent.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
 
         let mut ui = ChatUi::new(&mail, chat, speak, &options);
@@ -153,6 +176,7 @@ pub fn serve(agent: &mut Agent, options: Options) -> Result<(), String> {
         // Park it again under this chat; the agent holds a fresh one until the next message.
         let done = std::mem::replace(&mut agent.session, Session::new(&cwd, &agent.model));
         sessions.insert(chat, done);
+        approvals.insert(chat, agent.always());
     }
     Ok(())
 }
@@ -241,15 +265,29 @@ impl Mailbox {
     }
 }
 
-/// Only a text reply to the exact approval question in the same chat is an answer.
+/// Only an answer to the approval question in the same chat counts: a reply to that exact message, or a
+/// message sent after it that reads as yes, always or no. Anything sent before the question is kept.
 fn approval_answer(update: &Value, chat: i64, approval_id: i64) -> Option<String> {
     let message = update.get("message")?;
-    let from_this_chat = message.pointer("/chat/id").and_then(|c| c.as_i64()) == Some(chat);
+    if message.pointer("/chat/id").and_then(|c| c.as_i64()) != Some(chat) {
+        return None;
+    }
+    let text = message.get("text").and_then(|t| t.as_str())?;
+    approval_choice(text)?;
     let replies_to_question = message.pointer("/reply_to_message/message_id").and_then(|m| m.as_i64()) == Some(approval_id);
-    if from_this_chat && replies_to_question {
-        message.get("text").and_then(|t| t.as_str()).map(str::to_string)
-    } else {
-        None
+    // Message ids rise within a chat, so one above the question's id was sent after it.
+    let sent_after_question = message.get("message_id").and_then(|m| m.as_i64()).is_some_and(|id| id > approval_id);
+    (replies_to_question || sent_after_question).then(|| text.to_string())
+}
+
+/// What a chat's answer to "May I?" means; None when it is not an answer at all.
+fn approval_choice(text: &str) -> Option<Approval> {
+    let word = text.split_whitespace().next()?.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    match word.as_str() {
+        "yes" | "y" | "ok" | "sim" | "ja" => Some(Approval::Once),
+        "always" | "a" | "sempre" | "immer" => Some(Approval::Always),
+        "no" | "n" | "nope" | "nein" | "nao" | "não" => Some(Approval::No),
+        _ => None,
     }
 }
 
@@ -334,7 +372,7 @@ impl Ui for ChatUi<'_> {
         let mut approval_id = 0;
         for (index, chunk) in chunks.iter().enumerate() {
             let last = index + 1 == chunks.len();
-            let text = if last { format!("{chunk}\n\nReply to this message with yes, always, or no.") } else { chunk.clone() };
+            let text = if last { format!("{chunk}\n\nReply yes, always, or no.") } else { chunk.clone() };
             match self.mail.bot.send(self.chat, &text) {
                 Ok(id) if last => approval_id = id,
                 Ok(_) => {}
@@ -342,11 +380,7 @@ impl Ui for ChatUi<'_> {
             }
         }
         match self.mail.reply_from(self.chat, approval_id, ANSWER_WITHIN) {
-            Some(answer) => match answer.trim().to_lowercase().as_str() {
-                "yes" | "y" | "ok" | "sim" | "ja" => Approval::Once,
-                "always" | "a" | "sempre" | "immer" => Approval::Always,
-                _ => Approval::No,
-            },
+            Some(answer) => approval_choice(&answer).unwrap_or(Approval::No),
             None => {
                 let _ = self.mail.bot.send(self.chat, "Nobody answered, so I left it alone.");
                 Approval::No
@@ -476,15 +510,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn approval_requires_a_reply_to_the_exact_question_in_the_same_chat() {
+    fn approval_is_answered_by_a_reply_or_by_a_later_yes_in_the_same_chat() {
         let queued_yes = json!({"message": {"chat": {"id": 7}, "text": "yes"}});
         assert_eq!(approval_answer(&queued_yes, 7, 42), None, "a queued yes is not an answer");
-        let other_question = json!({"message": {"chat": {"id": 7}, "text": "yes", "reply_to_message": {"message_id": 41}}});
-        assert_eq!(approval_answer(&other_question, 7, 42), None);
-        let other_chat = json!({"message": {"chat": {"id": 8}, "text": "yes", "reply_to_message": {"message_id": 42}}});
+        let earlier = json!({"message": {"chat": {"id": 7}, "message_id": 40, "text": "yes"}});
+        assert_eq!(approval_answer(&earlier, 7, 42), None, "sent before the question");
+        let other_question = json!({"message": {"chat": {"id": 7}, "message_id": 43, "text": "yes", "reply_to_message": {"message_id": 41}}});
+        assert_eq!(approval_answer(&other_question, 7, 42), Some("yes".into()), "a later yes still answers");
+        let other_chat = json!({"message": {"chat": {"id": 8}, "message_id": 43, "text": "yes"}});
         assert_eq!(approval_answer(&other_chat, 7, 42), None);
         let answer = json!({"message": {"chat": {"id": 7}, "text": "yes", "reply_to_message": {"message_id": 42}}});
         assert_eq!(approval_answer(&answer, 7, 42), Some("yes".into()));
+        let later_yes = json!({"message": {"chat": {"id": 7}, "message_id": 43, "text": "yes"}});
+        assert_eq!(approval_answer(&later_yes, 7, 42), Some("yes".into()));
+        // Something else said while the question waits is a message for later, not a no.
+        let other = json!({"message": {"chat": {"id": 7}, "message_id": 43, "text": "also fix the tests"}});
+        assert_eq!(approval_answer(&other, 7, 42), None);
+        let other_reply = json!({"message": {"chat": {"id": 7}, "text": "also fix the tests", "reply_to_message": {"message_id": 42}}});
+        assert_eq!(approval_answer(&other_reply, 7, 42), None);
+        assert_eq!(approval_choice("Always."), Some(Approval::Always));
+        assert_eq!(approval_choice("YES, go ahead"), Some(Approval::Once));
+        assert_eq!(approval_choice("não"), Some(Approval::No));
+        assert_eq!(approval_choice("wait"), None);
     }
 
     #[test]

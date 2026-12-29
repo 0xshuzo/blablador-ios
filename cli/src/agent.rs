@@ -187,6 +187,16 @@ impl Agent {
         self.system.as_deref().unwrap_or_default()
     }
 
+    /// The "always" answers in effect. A bridge that switches sessions keeps them per chat.
+    pub fn always(&self) -> HashSet<String> {
+        self.always.clone()
+    }
+
+    /// Puts a chat's own "always" answers back in effect after a session switch.
+    pub fn set_always(&mut self, always: HashSet<String>) {
+        self.always = always;
+    }
+
     /// Replaces the session (/new, /resume) and starts plugins again.
     pub fn switch(&mut self, session: Session) {
         self.finish();

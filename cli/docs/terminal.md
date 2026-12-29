@@ -181,8 +181,8 @@ add it if it was you. Start it without a list and it refuses to start at all. An
 in the terminal asks in the chat — the command is shown and nothing runs until an allowed chat replies
 `yes`, `always` or `no`, and after ten minutes with no answer it is a no.
 
-In the chat: `/new` forgets the conversation, `/speak` turns reading aloud on and off, `/whoami` gives
-the chat id, `/help` lists them. Each chat keeps its own conversation. Ctrl-C stops the bridge.
+In the chat: `/new` forgets the conversation, `/yolo` stops asking for permission and `/safe` asks again,
+`/speak` turns reading aloud on and off, `/whoami` gives the chat id, `/help` lists them. Each chat keeps its own conversation. Ctrl-C stops the bridge.
 
 `BLA_TELEGRAM_API` points it at a bot API server of your own instead of Telegram's.
 
