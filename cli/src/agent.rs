@@ -26,6 +26,8 @@ pub struct Agent {
     pub goal_max_steps: usize,
     /// How often a request refused over the rate limit is sent again.
     pub rate_limit_retries: usize,
+    /// The models that stand in when `model` cannot answer. `model` is always the one at work.
+    pub backups: crate::backup::Backups,
     pub interactive: bool,
     /// Approve everything that would ask (--yes).
     pub yes: bool,
@@ -130,6 +132,7 @@ impl Agent {
             max_steps: 600,
             goal_max_steps: 1000,
             rate_limit_retries: crate::config::RATE_LIMIT_RETRIES,
+            backups: Default::default(),
             interactive: false,
             yes: false,
             persist_approvals: true,
@@ -201,6 +204,21 @@ impl Agent {
         let window = lists_skills.then(|| crate::context::resolve(&self.model, self.provider.context_length(&self.model)));
         let ps = PluginSession { window, ..ps };
         self.system = Some(self.host.system_prompt(&ps, base));
+    }
+
+    /// The model the user wants from now on.
+    pub fn choose_model(&mut self, model: &str) {
+        self.backups.choose(model);
+        self.use_model(model);
+    }
+
+    /// The prompt names the model answering, so it is made again: the next request goes to this one.
+    fn use_model(&mut self, model: &str) {
+        self.model = model.to_string();
+        self.build_system();
+        if let Some(mirror) = &self.mirror {
+            mirror.lock().unwrap_or_else(|e| e.into_inner()).0 = self.model.clone();
+        }
     }
 
     pub fn system_prompt(&self) -> &str {
@@ -285,6 +303,12 @@ impl Agent {
         if self.system.is_none() {
             self.start();
         }
+        let model = self.backups.at_start(&self.model);
+        if model != self.model {
+            self.use_model(&model);
+            ui.model(&model);
+            ui.notice(&format!("{model} answers again."));
+        }
         self.turn += 1;
         let turn = self.turn;
         if let Some(me) = &self.registered {
@@ -312,8 +336,51 @@ impl Agent {
         let on_a_goal = self.host.goal_open(&ps);
         let budget = if on_a_goal { self.goal_max_steps } else { self.max_steps }.max(1);
         let max_continuations = if on_a_goal { budget } else { MAX_CONTINUATIONS };
-        let mut meter = crate::speed::Meter::default();
         let turn_started = std::time::Instant::now();
+        let mut meter = crate::speed::Meter::default();
+        let mut spent = 0;
+        let result = loop {
+            let left = budget.saturating_sub(spent).max(1);
+            let result = self.work(&schemas, left, max_continuations, &mut meter, &mut spent, ui);
+            let failed = match &result {
+                Err(e) if !self.cancel.load(Ordering::Relaxed) => e,
+                _ => break result,
+            };
+            // The model can't go on. Another takes the conversation from where it stands.
+            let Some(next) = self.backups.after(failed, self.provider.as_ref()) else { break result };
+            // What there is of an answer goes: the other model writes its own.
+            ui.discard_reply();
+            let why = crate::util::clip(failed, 200).trim_end_matches('.');
+            ui.notice(&format!("{} can't go on: {why}. {next} takes over; bla goes back to {} later.", self.model, self.backups.chosen()));
+            self.use_model(&next);
+            ui.model(&next);
+            meter = crate::speed::Meter::default();
+        };
+        if let Some(files) = self.files.as_mut() {
+            files.turn_over();
+        }
+        // Written however the turn ended, also when the user stopped it: only a bla that died leaves it out.
+        self.session.turn_ended();
+        if let Some(mut speed) = meter.speed() {
+            speed.total = Some(turn_started.elapsed().as_secs_f64());
+            let congestion = crate::speed::record(&self.model, speed.first_token);
+            ui.speed(&speed, congestion);
+        }
+        let ps = self.plugin_session();
+        self.host.event(&ps, &Event::TurnEnd { turn });
+        result
+    }
+
+    /// The turn on the model now at work, until it is done or that model gives up. `spent`: the requests made for it so far.
+    fn work(
+        &mut self,
+        schemas: &[Value],
+        budget: usize,
+        max_continuations: usize,
+        meter: &mut crate::speed::Meter,
+        spent: &mut usize,
+        ui: &mut dyn Ui,
+    ) -> Result<(), String> {
         let provider = self.provider.clone();
         let system = self.system.clone().unwrap_or_default();
         let model = self.model.clone();
@@ -323,7 +390,7 @@ impl Agent {
             model: &model,
             system: &system,
             effort: self.effort.as_deref(),
-            schemas: &schemas,
+            schemas,
             budget,
             max_continuations,
             cancel: &cancel,
@@ -334,6 +401,8 @@ impl Agent {
             always: &mut self.always,
             interactive: self.interactive,
             rate_limit_retries: self.rate_limit_retries,
+            backups: &self.backups,
+            requests: spent,
             yes: self.yes,
             persist_approvals: self.persist_approvals,
             spoken: self.spoken,
@@ -342,25 +411,11 @@ impl Agent {
             files: self.files.as_mut(),
             provider: provider.as_ref(),
             model: &model,
-            meter: &mut meter,
+            meter,
             cancel: &cancel,
         };
-        let mut events = UiEvents(ui);
-        let result = blablador_engine::turn::run(&settings, &mut seat, &mut events);
+        let result = blablador_engine::turn::run(&settings, &mut seat, &mut UiEvents(ui));
         seat.note_files();
-        if let Some(files) = seat.files {
-            files.turn_over();
-        }
-        let ui = events.0;
-        // Written however the turn ended, also when the user stopped it: only a bla that died leaves it out.
-        self.session.turn_ended();
-        if let Some(mut speed) = meter.speed() {
-            speed.total = Some(turn_started.elapsed().as_secs_f64());
-            let congestion = crate::speed::record(&self.model, speed.first_token);
-            ui.speed(&speed, congestion);
-        }
-        let ps = self.plugin_session();
-        self.host.event(&ps, &Event::TurnEnd { turn });
         result
     }
 
@@ -497,6 +552,9 @@ struct Seat<'a> {
     always: &'a mut HashSet<String>,
     interactive: bool,
     rate_limit_retries: usize,
+    backups: &'a crate::backup::Backups,
+    /// Model requests made for this message, by whichever model.
+    requests: &'a mut usize,
     yes: bool,
     persist_approvals: bool,
     spoken: bool,
@@ -602,7 +660,12 @@ impl Harness for Seat<'_> {
     }
 
     fn waits_refused(&self, error: &str, tries: usize) -> Option<std::time::Duration> {
-        crate::engine::is_rate_limit(error).then(|| crate::pace::before_retry(self.model, tries, self.rate_limit_retries)).flatten()
+        if crate::backup::trouble(error) != crate::backup::Trouble::Busy {
+            return None;
+        }
+        let wait = crate::pace::before_retry(self.model, tries, self.rate_limit_retries)?;
+        // A long wait only where nobody can take over.
+        (crate::backup::worth_waiting(wait) || !self.backups.elsewhere(self.provider)).then_some(wait)
     }
 
     fn before_request(&mut self) {
@@ -620,6 +683,7 @@ impl Harness for Seat<'_> {
     }
 
     fn request_done(&mut self, done: &RequestDone) {
+        *self.requests += 1;
         self.meter.request(done.first, done.streaming, done.usage.map(|u| u.output), done.chars);
         if let Some(usage) = done.usage {
             // The endpoint just told us what those bytes were worth in tokens: the one chance to learn

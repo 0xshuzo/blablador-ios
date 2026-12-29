@@ -10,7 +10,7 @@
 //! - a network error makes everyone wait (`rules::network_backoff`), and the job goes back to the front;
 //! - a rate limit (HTTP 429) is a wait, not a failure. The model runs one job at a time until it has answered again,
 //!   and nothing is sent to it while `pace` says it is held. A short hold is waited out, a long one
-//!   (over `pace::PATIENCE`) sends the job to its next model. A held model is never retried in a loop: Blablador
+//!   (`backup::worth_waiting`) sends the job to its next model. A held model is never retried in a loop: Blablador
 //!   locks out a client that keeps hammering it;
 //! - any other error sets the model aside for the rest of the run and the job goes to its next model;
 //! - when the queue is empty and a job has run far longer than the others (`rules::race_after`), an idle model of
@@ -24,6 +24,7 @@
 //!   own slots, and attempts on the same model in the other processes of its tree;
 //! - `Exec::settled` may hand back new jobs, which join the queue.
 
+use crate::backup::{self, Trouble};
 use crate::util;
 use blablador_models::audit as rules;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -121,11 +122,6 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits { workers: 4, per_model: 2, stall: None, budget_requests: None }
     }
-}
-
-/// True when `error` is the gateway refusing over its rate limit. See `rules::is_rate_limit`.
-pub fn is_rate_limit(error: &str) -> bool {
-    rules::is_rate_limit(error)
 }
 
 /// The wait a rate-limit error names ("Try again in 30s."), if it names one.
@@ -349,7 +345,7 @@ impl Engine<'_> {
             return Free::Unusable;
         }
         match Self::held(s, model) {
-            Some(d) if d.as_secs() > crate::pace::PATIENCE => return Free::Elsewhere,
+            Some(d) if !backup::worth_waiting(d) => return Free::Elsewhere,
             Some(_) => return Free::Wait,
             None => {}
         }
@@ -683,7 +679,8 @@ impl Engine<'_> {
 
     /// An attempt that ended in an error. False when the run was cancelled.
     fn failed(&self, s: &mut Sched, job: &Job, model: &str, id: u64, e: String, outs: &mut Vec<Out>) -> bool {
-        let rate_limited = is_rate_limit(&e);
+        let trouble = backup::trouble(&e);
+        let rate_limited = trouble == Trouble::Busy;
         if rate_limited {
             // Never set aside, never hammered: one attempt at a time on it, and nothing until its hold is over.
             s.throttled.insert(model.to_string());
@@ -724,8 +721,9 @@ impl Engine<'_> {
             entry.job.models.retain(|m| m != model);
             s.queue.push_back(entry);
         } else if rate_limited {
-            let left = Self::held(s, model).unwrap_or_default().as_secs();
-            if left > crate::pace::PATIENCE {
+            let held = Self::held(s, model).unwrap_or_default();
+            let left = held.as_secs();
+            if !backup::worth_waiting(held) {
                 outs.push(Out::Tell(format!("  {model} is over its rate limit for {left} s; {} goes to another model", job.label)));
                 entry.job.models.retain(|m| m != model);
                 entry.job.models.push(model.to_string());
@@ -733,7 +731,7 @@ impl Engine<'_> {
                 outs.push(Out::Tell(format!("  {model} is over its rate limit; {} waits {left} s for it", job.label)));
             }
             s.queue.push_front(entry);
-        } else if rules::is_network_error(&e) {
+        } else if trouble == Trouble::Network {
             // The connection, not the model: everyone waits, the job goes back to the front with its next model
             // first, and nothing is lost or set aside.
             if s.offline.1.is_none_or(|until| Instant::now() >= until) {

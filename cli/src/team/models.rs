@@ -10,7 +10,7 @@
 //! never runs outside it. Nobody picks, and the planner is told nothing about models. With `choose` beside it, a list
 //! is a choice instead: the planner picks for the units it makes, the main agent for the planner and the recipe's units
 //! when it starts the team, and units nobody picked are spread evenly over the list. With `auto`, a unit nobody picks
-//! starts on the main agent's model, then the usual fallbacks (`swarm::models_for`). A unit none of whose models the
+//! starts on the main agent's model, then the usual fallbacks (`backup::models_for`). A unit none of whose models the
 //! endpoint serves gives up at once, saying so.
 
 use super::{Plan, PlannerLimits, Unit, PLANNER};
@@ -178,7 +178,7 @@ pub(super) fn job_models(plan: &Plan, u: &Unit, mode: &str, type_model: Option<&
     let a = allowed(plan, u);
     if a.auto() {
         let asked = u.model.clone().or_else(|| type_model.map(String::from)).or_else(|| Some(plan.model.clone()).filter(|m| !m.is_empty()));
-        return crate::plugins::swarm::models_for(&u.id, mode, asked.as_deref());
+        return crate::backup::models_for(&u.id, mode, asked.as_deref());
     }
     let mut list = served_of(plan, &a.models);
     if list.is_empty() {
@@ -250,7 +250,7 @@ pub(super) fn team_model(plan: &Plan) -> String {
 pub(super) fn voter_models(plan: &Plan, u: &Unit) -> Vec<String> {
     let a = allowed(plan, u);
     if a.auto() {
-        return crate::plugins::swarm::models_for("verifier", "plan", Some(&main(plan)));
+        return crate::backup::models_for("verifier", "plan", Some(&main(plan)));
     }
     a.models
 }
@@ -734,7 +734,7 @@ mod tests {
     fn with_no_list_a_unit_starts_on_the_main_model_then_the_usual_fallbacks() {
         let mut plan = Plan { task: "t".into(), model: "main-model".into(), ..Plan::default() };
         let models = job_models(&plan, &unit("u"), "accept-edits", None);
-        assert_eq!(models, crate::plugins::swarm::models_for("u", "accept-edits", Some("main-model")));
+        assert_eq!(models, crate::backup::models_for("u", "accept-edits", Some("main-model")));
         assert_eq!(models[0], "main-model");
         assert_eq!(job_models(&plan, &planners("alias-huge"), "accept-edits", None)[0], "alias-huge", "a pick first");
         assert_eq!(job_models(&plan, &unit("u"), "accept-edits", Some("alias-code"))[0], "alias-code", "an agent type's model, as before");

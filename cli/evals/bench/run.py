@@ -62,6 +62,9 @@ def run_one(bla, model, task, timeout, keep):
     real = os.path.join(os.path.expanduser("~"), ".bla", ".apikey")
     if os.path.exists(real) and "BLABLADOR_API_KEY" not in os.environ:
         os.symlink(real, os.path.join(home, ".apikey"))
+    # The score is this model's: no other stands in for it.
+    with open(os.path.join(home, "settings.json"), "w") as f:
+        json.dump({"backupModels": []}, f)
     env = dict(os.environ, BLA_HOME=home, BLA_NO_AUTO_UPDATE="1", BLA_NO_UPDATE_CHECK="1", PYTHONDONTWRITEBYTECODE="1",
                BLABLADOR_DATA_DIR=os.path.join(tmp, "data"))  # BLA_HOME does not move the memory shared with the apps
     prompt = open(os.path.join(task, "prompt.txt")).read()

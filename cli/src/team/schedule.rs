@@ -547,7 +547,7 @@ impl Team {
             super::models::job_models(plan, u, &mode, type_model.as_deref())
         } else {
             let asked = u.model.clone().or(type_model).or_else(|| Some(plan.model.clone()).filter(|m| !m.is_empty()));
-            crate::plugins::swarm::models_for(&u.id, &mode, asked.as_deref())
+            crate::backup::models_for(&u.id, &mode, asked.as_deref())
         };
         let read_only = matches!(mode.as_str(), "careful" | "plan");
         let mut job = Job::new(u.id.clone(), crate::util::clip(&u.goal, 60).to_string(), models);

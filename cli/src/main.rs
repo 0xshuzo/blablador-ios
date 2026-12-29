@@ -4,6 +4,7 @@
 mod acp;
 mod agent;
 mod audit;
+mod backup;
 mod colours;
 mod config;
 mod context;
@@ -585,7 +586,10 @@ fn main() {
     agent.effort = args.effort.clone().or(settings.effort.clone());
     agent.max_steps = settings.max_steps.max(1);
     agent.goal_max_steps = settings.goal_max_steps.max(1);
-    agent.rate_limit_retries = std::env::var(pace::ENV_RETRIES).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(settings.rate_limit_retries);
+    // An agent of a team or an audit: whoever started it moves the work to another model.
+    let started_with = std::env::var(pace::ENV_RETRIES).ok().and_then(|n| n.trim().parse().ok());
+    agent.rate_limit_retries = started_with.unwrap_or(settings.rate_limit_retries);
+    agent.backups = backup::Backups::new(if started_with.is_some() { Vec::new() } else { settings.backups() });
     // A helper started by the `agent` tool gets its own turn limit through this variable; it caps, never raises,
     // the configured budgets.
     if let Some(n) = std::env::var("BLA_MAX_STEPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0) {
@@ -1802,9 +1806,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 }
                 "model" => {
                     let carried = panel::measure(agent).total;
-                    agent.model = args.to_string();
-                    // The prompt names the model answering: the next request, which goes to the new one, says so.
-                    agent.build_system();
+                    agent.choose_model(args);
                     let _ = Settings::save_user("model", serde_json::Value::from(args));
                     screen.set_info(&agent.model, agent.effort.as_deref(), &cwd);
                     let window = context::resolve(args, agent.provider.context_length(args));

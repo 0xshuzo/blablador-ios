@@ -69,29 +69,6 @@ pub const MODELS: &[(&str, &str)] = &[
     (blablador_models::DEFAULT_MODEL, "the default: research, long documents and broad reading, writing, and general work"),
 ];
 
-/// The models a member tries in order: the one asked for (deepseek at HZDR when none is), then the aliases that
-/// suit its job, so a model that is down or out of quota hands the work on instead of stopping it.
-pub fn models_for(name: &str, mode: &str, asked: Option<&str>) -> Vec<String> {
-    let by_role: &[&str] = if name == "verifier" || group(name) == Some("verifier") {
-        &["alias-large", "alias-huge", "alias-code", "alias-fast"]
-    } else if mode == "plan" {
-        &["alias-large", "alias-code", "alias-huge", "alias-fast"]
-    } else {
-        &["alias-code", "alias-large", "alias-huge", "alias-fast"]
-    };
-    let mut chain = vec![asked.unwrap_or(blablador_models::DEFAULT_MODEL).to_string()];
-    if asked.is_some() {
-        chain.push(blablador_models::DEFAULT_MODEL.to_string());
-    }
-    for m in by_role {
-        if !chain.iter().any(|c| c == m) {
-            chain.push(m.to_string());
-        }
-    }
-    chain.dedup();
-    chain
-}
-
 const MEMBER_GUIDE: &str = "You are an agent of a team working on one task. The team's board is public: the planner, every \
 other agent and the user read it. Post with board_post: facts other units need, each with its evidence (a file and line as \
 path:line, an artifact path, or a check the team recorded); a question to @planner; or, at the end, your handoff. Anything \
@@ -1222,10 +1199,6 @@ mod tests {
         assert!(!p("parser", &["all"]).for_member("parser"), "not its own post");
         assert_eq!(group("api-tests"), None);
         assert_eq!(group("verifier-1"), Some("verifier"));
-        let d = blablador_models::DEFAULT_MODEL;
-        assert_eq!(models_for("verifier-2", "yolo", None), [d, "alias-large", "alias-huge", "alias-code", "alias-fast"]);
-        assert_eq!(models_for("scout", "plan", None)[..2], [d, "alias-large"]);
-        assert_eq!(models_for("parser", "accept-edits", Some("alias-huge")), ["alias-huge", d, "alias-code", "alias-large", "alias-fast"]);
     }
 
     #[test]
