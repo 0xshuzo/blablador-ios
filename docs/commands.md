@@ -45,7 +45,7 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/safe` | — | `/default` | — | — | Return to default approval behavior. |
 | `/goal` | Yes | — | Yes | Yes | Use `/goal TEXT` to start. In apps, use the banner to end a goal. |
 | `/plan` | Plan card | — | Plan card | Plan card | Display progress. The CLI's plan permission mode (Shift+Tab) is separate. |
-| `/tasks` | Yes | — | Yes | Yes | **Different effect.** The CLI shows the agent's task list (`task_create`/`task_get`/`task_update`/`task_list`); the apps open scheduled tasks. |
+| `/tasks` | Yes | — | Yes | Yes | **Different effect.** The CLI shows the agent's task list (the `tasks` tool group); the apps open scheduled tasks. |
 | `/decide` | Yes | — | Yes | Yes | CLI asks questions in sequence. The apps open the Clef form. |
 | `/audit` | via bla | via bla | — | — | A GUI starts its own audit and renders its events; one started elsewhere is that one's to show and stop. |
 | `/lean` | — | — | — | — | CLI only: what is installed for Lean's tools; `/lean setup FOLDER` installs Lean and Mathlib there. The apps reach it as `/proof setup`. |

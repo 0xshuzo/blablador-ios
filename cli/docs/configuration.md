@@ -180,7 +180,9 @@ the settings below that are lists rather than choices, are edited by hand.
 | `maxAgents` | agents alive at once, this conversation included (8). The real governor is requests a minute, which is why this is a setting: many small fast workers and a couple of strong ones draw on different models' limits |
 | `maxAgentDepth` | how far agents may nest (3). 1 lets only this conversation start agents; 2 lets those start their own. `maxAgents` still caps how many are alive at once, however deep |
 | `teamStart` | who starts a team: `user` (only a typed `/swarm`, one team each time) or `auto` (the model may also start one team by itself for each message; the permission mode still asks first unless it is yolo) |
-| `toolGroups` | tool groups sent from the start of every session: `images`, `audio`, `models`, `lean`, `timers`, `messages`, `teams`, `artifacts`, `chats`, `codemode`, `verify`, or `all`. Empty, the default: only the core tools; the rest come on when you type `/tools on NAME`, use a command that needs them (`/cron`, `/lean`, `/swarm`) or the model calls `enable_tools` |
+| `toolGroups` | tool groups sent from the start of every session: `images`, `audio`, `models`, `lean`, `timers`, `messages`, `teams`, `artifacts`, `chats`, `tasks`, `codemode`, `verify`, a connected MCP server's name, or `all`. Empty, the default: only the core tools; the rest come on when you type `/tools on NAME`, use a command that needs them (`/cron`, `/lean`, `/swarm`) or the model calls `enable_tools` |
+| `rateLimitRetries` | how often a request is sent again when the server says it is over its rate limit (`10`). bla waits as long as the server says each time, or a minute when it doesn't say. A wait of more than ten minutes ends the turn instead. `0`: never. Teams and audits go to another model instead |
+| `skillList` | how much of the model's window the list of skills may take, in percent (`1`). Every name is listed; long descriptions are cut to fit, the longest first. `0` lists only names, `100` cuts nothing |
 | `perModel` | how many requests a team (across its whole tree of sub-teams) sends to one model at once (`0`, no limit of bla's own). A rate limit (HTTP 429) still drops that model to one at a time until it answers again, so your account's limit decides. An audit sends 2 to each model unless this is set. More agents at once also need `maxAgents` raised. Read when a team or audit starts |
 | `teamBudget` | the most requests one team may spend, its sub-teams included (`0`, no limit: it runs until its work is done or you stop it in `/jobs`). A recipe's own `budget` counts too, and the smaller applies. Read when a team starts |
 | `teamVoters` | how many reviewers must accept a team's unit that no program can check, a vote (2; at least 1). They run on the unit's models, as its worker does, one model again when its list is shorter. A recipe's `voters` or a unit's `vote:N` may ask for more, never fewer, so a package cannot lower it. Read when a team starts |
@@ -273,6 +275,8 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
   `BLA_REPEAT_GUARD_OBSERVE=1` only logs what it would do.
 - `BLA_ANOMALY_OBSERVE=1` and `BLA_REPEAT_GUARD_OBSERVE=1` only log what those guards would do (tag and preview on
   standard error) and leave the reply and the calls alone, for checking for false positives.
+- A request that finds no network waits for it: in a chat until it is back or you press Esc, in a script or a helper for
+  ten minutes. Over the rate limit, it waits as [`rateLimitRetries`](#settings-and-trust) says. A connection that breaks and a server that is briefly down are tried three more times.
 - `BLA_VERIFY_TIMEOUT_MS` (default 45 minutes) and `BLA_VERIFY_MAX_TURNS` (default 100 model requests) limit the
   reviewer that the `verify` tool group's `AuditSpec` starts.
 - Harness reminders (such as the plan reminder) are sent as mid-history `system` messages; a server that refuses

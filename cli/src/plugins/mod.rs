@@ -58,7 +58,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("lean", "Lean 4 tools: compile against Mathlib, try tactics, search Mathlib, print axioms; /lean setup installs Lean and Mathlib"),
     ("mcp", "MCP servers from ~/.bla/mcp.json and a trusted project's .mcp.json, as tools"),
     ("checkpoints", "Keeps files as they were before each turn; /undo restores them"),
-    ("tools", "Sends only the core tools; enable_tools and /tools turn on images, audio, Lean, timers, messages, teams, artifacts, chats"),
+    ("tools", "Sends only the core tools; enable_tools and /tools turn on the rest: images, Lean, timers, tasks, MCP servers and more"),
     ("compaction", "Summarises long conversations so they fit the model's context"),
 ];
 
@@ -178,7 +178,7 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         // A recipe says which plugins it needs; these are the ones that are on.
         let mut on_now: Vec<String> = BUILT_IN.iter().map(|(n, _)| n.to_string()).filter(|n| on(n)).collect();
         on_now.extend(s.plugins.external.iter().map(|e| e.name.clone()));
-        plugins.push(Arc::new(skills::Skills::new(own, dirs).with_context(o.cwd, s.project_trusted, on_now)));
+        plugins.push(Arc::new(skills::Skills::new(own, dirs).with_context(o.cwd, s.project_trusted, on_now).with_list_percent(s.skill_list)));
     }
     if on("messages") {
         plugins.push(Arc::new(messages::Messages));

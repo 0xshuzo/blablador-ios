@@ -550,6 +550,7 @@ fn main() {
     agent.effort = args.effort.clone().or(settings.effort.clone());
     agent.max_steps = settings.max_steps.max(1);
     agent.goal_max_steps = settings.goal_max_steps.max(1);
+    agent.rate_limit_retries = std::env::var(pace::ENV_RETRIES).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(settings.rate_limit_retries);
     // A helper started by the `agent` tool gets its own turn limit through this variable; it caps, never raises,
     // the configured budgets.
     if let Some(n) = std::env::var("BLA_MAX_STEPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0) {
@@ -1133,6 +1134,25 @@ fn shown_title(agent: &Agent) -> String {
     }
 }
 
+/// What the model is told when the user wants interrupted work carried on.
+const CARRY_ON: &str = "bla stopped in the middle of this work, and has just been started again. Carry on where you left off. A step \
+whose result says it was interrupted may have run in part or in full: look at what is there before you do it again. Background jobs \
+and helpers from before are gone.";
+
+/// A conversation whose bla died at work is picked up where it stopped, if the user wants that.
+fn offer_to_carry_on(agent: &mut Agent, screen: &mut tui::Screen) {
+    use crate::ui::Ui;
+    if !agent.session.interrupted {
+        return;
+    }
+    let options = ["Carry on".to_string(), "Not now".to_string()];
+    let answer = screen.choose("bla stopped in the middle of this work: it crashed, or its terminal was closed. Carry on where it left off?", &options);
+    agent.session.turn_ended();
+    if answer.as_deref() == Some("Carry on") {
+        *FIRST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(CARRY_ON.to_string());
+    }
+}
+
 /// Takes up another conversation in this window: `/resume`.
 fn resume_into(agent: &mut Agent, screen: &mut tui::Screen, id: &str) {
     use crate::ui::Ui;
@@ -1149,6 +1169,7 @@ fn resume_into(agent: &mut Agent, screen: &mut tui::Screen, id: &str) {
             let (sent, got) = session_totals(&agent.session.id);
             screen.set_usage(sent, got);
             screen.notice(&format!("Resumed {} ({n} messages).", agent.session.title()));
+            offer_to_carry_on(agent, screen);
         }
         Err(e) => screen.error(&e),
     }
@@ -1268,6 +1289,8 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
     }
     commands.sort();
     screen.set_commands(commands);
+
+    offer_to_carry_on(agent, &mut screen);
 
     // `/decide`'s assistant, while it is asking: every line goes to it, empty ones too.
     let mut wizard: Option<decide::Wizard> = None;

@@ -649,7 +649,7 @@ fn refused_by(cmd: &str, gate: &Gate, settings: &crate::config::Settings) -> Opt
     }
     // The packages' hooks as well as the user's: bash in the chat is held to both.
     let hooks = crate::plugins::hooks::Hooks::with_source(&crate::packages::all_hooks(&settings.hooks, &settings.packages.disabled), "startup");
-    let session = crate::plugin::Session { id: "team", cwd: folder, shell_cwd: folder, interactive: false, measured: None, measured_at: 0 };
+    let session = crate::plugin::Session { id: "team", cwd: folder, shell_cwd: folder, interactive: false, measured: None, measured_at: 0, window: None };
     match hooks.pre_tool(&session, bash.as_ref(), &mut args) {
         Decision::Deny(why) => Some(format!("a hook refuses it: {why}")),
         Decision::Ask(why) => Some(format!("a hook asks first, and a team has nobody to ask: {why}")),

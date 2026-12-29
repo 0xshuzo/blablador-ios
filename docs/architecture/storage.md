@@ -92,8 +92,9 @@ test executable. A missing file falls back to normal discovery.
 
 [Session files](../../cli/src/session.rs) are append-only logs in `BLA_HOME/sessions/<id>.jsonl`. The header
 records the folder, the model and, for new sessions, the Git branch. Older logs have no branch, and the CLI
-shows none rather than guessing. Four kinds of line are not messages: `replace` (a compaction), `usage`
-(the model and prompt size of the last request, which a `replace` clears), `leaf` and `label`. The log is a
+shows none rather than guessing. Five kinds of line are not messages: `replace` (a compaction), `usage`
+(the model and prompt size of the last request, which a `replace` clears), `leaf`, `label`, and `turn`, which marks where
+each turn starts and ends, so that a log cut off inside one shows that bla died at work. The log is a
 tree: each message and `replace` has an `id` and a `parent`, `leaf` records where `/tree` moved the
 conversation to, and `label` names a point. The model gets the path from that point back to the root or the
 nearest `replace`; abandoned branches stay in the file. A line without `parent` follows the one before it, so

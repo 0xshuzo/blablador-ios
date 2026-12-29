@@ -235,6 +235,8 @@ fn say(text: &str) {
 
 /// The entry point for `bla audit …`.
 pub fn main(argv: &[String], cwd: &Path) -> Result<(), String> {
+    // The engine moves a refused job to another model, which waiting inside the job would hold up.
+    std::env::set_var(crate::pace::ENV_RETRIES, "0");
     let o = parse(argv)?;
     THINKING.store(o.thinking, Ordering::Relaxed);
     if o.json {
