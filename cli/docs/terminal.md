@@ -76,6 +76,7 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | Start a task and check its plan | `/goal TEXT`, `/plan`, `/tasks`, `/goal clear` |
 | Put a team or a recipe on a task | `/skills` lists skills and recipes; `/NAME TASK` runs one, `/a /b TASK` several; add `/swarm` to ask for a team (`/swarm TASK`, `/review /swarm TASK`); `/jobs` shows a team and `k` stops it; `/agents` lists the agent types. See [teams](plugins.md#teams) and [recipes](plugins.md#recipes) |
 | Ask the Clef decision model | `/decide`, then follow the prompts. Press Enter on an empty line to finish. |
+| See what changed in the project | `/diff`, or `/diff PATH` for [one file or folder](#seeing-what-changed) |
 | Go back one step | `/undo` takes back your last message and, if you like, [what bla changed in the files](#going-back) since |
 | Try something else without losing this | `/fork [NAME]` carries on in a copy of the conversation. The original stays as it is, under `/resume` |
 | Summarize older messages | `/compact` |
@@ -107,6 +108,15 @@ set (the model, endpoint, rules, plugins, environment and the files settings com
 
 `/context` prints its page instead of opening a window, so it can be used in a script without anything
 waiting for a key.
+
+### Seeing what changed
+
+`/diff` shows what is different in the project since the last commit, whoever changed it: a list of the files with the lines
+added and removed, then the changes. Files that Git does not know yet are included, ignored ones are not. `/diff PATH` shows
+one file or folder.
+
+It needs a Git repository, and it only looks: nothing is staged. A long result shows its first 500 lines, and a file over
+5 MB is named but not shown. What it shows does not go to the model.
 
 ### Going back
 

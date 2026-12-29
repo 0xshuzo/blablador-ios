@@ -659,7 +659,7 @@ fn main() {
             let (name, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             let (name, rest) = (name.to_string(), rest.trim().to_string());
             match agent.command(&name, &rest) {
-                Some(Ok(CommandResult::Output(text))) => {
+                Some(Ok(CommandResult::Output(text) | CommandResult::Markdown(text))) => {
                     ui.text(&text);
                     ui.end_reply();
                     wait_for_teams(ui.as_mut());
@@ -1947,6 +1947,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 }
                 _ => match agent.command(name, args) {
                     Some(Ok(CommandResult::Output(text))) => screen.say(&text),
+                    Some(Ok(CommandResult::Markdown(text))) => screen.say_markdown(&text),
                     Some(Ok(CommandResult::Prompt(prompt))) => {
                         name_by_command(agent, name, args);
                         if let Err(e) = agent.turn(&prompt, &mut screen) {

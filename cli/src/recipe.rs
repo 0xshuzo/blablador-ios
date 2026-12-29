@@ -1339,6 +1339,7 @@ pub const RESERVED: &[&str] = &[
     "cron",
     "decide",
     "default",
+    "diff",
     "drive",
     "effort",
     "exit",

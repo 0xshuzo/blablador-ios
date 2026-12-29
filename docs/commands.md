@@ -50,6 +50,7 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/decide` | Yes | — | Yes | Yes | CLI asks questions in sequence. The apps open the Clef form. |
 | `/audit` | via bla | via bla | — | — | A GUI starts its own audit and renders its events; one started elsewhere is that one's to show and stop. |
 | `/lean` | — | — | — | — | CLI only: what is installed for Lean's tools; `/lean setup FOLDER` installs Lean and Mathlib there. The apps reach it as `/proof setup`. |
+| `/diff` | File change review | — | — | — | CLI shows everything changed in the project since the last commit, new files included; `/diff PATH` narrows it. Mac shows the changes the agent made in a chat. |
 | `/undo` | File change review | — | — | — | CLI goes back one step, in the chat, the files bla changed, or both. Mac can undo recorded file changes. |
 | `/fork` | — | — | — | — | CLI only: carry on in a copy of the conversation. |
 | `/compact` | Automatic | — | Automatic | Automatic | Manual summarization in CLI, threshold-based in Apple and Android. |

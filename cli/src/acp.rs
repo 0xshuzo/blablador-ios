@@ -349,7 +349,7 @@ fn prompt(agent: &mut Agent, question: &str, ui: &mut AcpUi) -> &'static str {
         let (name, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         let (name, rest) = (name.to_string(), rest.trim().to_string());
         match agent.command(&name, &rest) {
-            Some(Ok(CommandResult::Output(text))) => {
+            Some(Ok(CommandResult::Output(text) | CommandResult::Markdown(text))) => {
                 ui.text(&text);
                 return "end_turn";
             }

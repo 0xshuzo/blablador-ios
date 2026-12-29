@@ -10,6 +10,7 @@ pub mod codemode;
 pub mod compaction;
 pub mod context;
 pub mod core_tools;
+pub mod diff;
 pub mod external;
 pub mod hooks;
 pub mod lean;
@@ -54,6 +55,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("web", "web_search on Blablador's SearXNG and read_page for public pages and PDFs"),
     ("artifacts", "A place for results too long to say: artifact_write, artifact_read, artifact_list"),
     ("aside", "/btw: a question answered from the conversation without being added to it"),
+    ("diff", "/diff: what changed in the project since the last commit, new files included"),
     ("ask", "ask_user: put a question to the user with a few options instead of burying it in a paragraph"),
     ("swarm", "The agent tool, and teams on one shared board, started by the main agent once the user types /swarm; /agents"),
     ("processes", "/jobs, the page of everything running, and /audit"),
@@ -216,6 +218,9 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     }
     if on("aside") {
         plugins.push(Arc::new(aside::Aside));
+    }
+    if on("diff") {
+        plugins.push(Arc::new(diff::Diff));
     }
     // A team's planner: the plan tools, given only in the planner's own process.
     if let Some(planner) = crate::team::PlannerTools::from_env() {
