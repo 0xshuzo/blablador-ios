@@ -5,42 +5,34 @@
 //! the way git sees it (`.gitignore` respected, hidden folders skipped), are read-only (so they run
 //! in parallel and in careful mode), and cap what they return with a note saying how to narrow it.
 
+use crate::place::Place;
 use crate::tool::{Kind, Tool, ToolCtx, ToolOutput};
 use crate::util;
-use ignore::overrides::OverrideBuilder;
-use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
 
 const GLOB_LIMIT: usize = 200;
 const GREP_DEFAULT_LIMIT: usize = 250;
 const GREP_BYTES: usize = 50 * 1024;
 const MAX_SEARCHED_FILE: u64 = 5 * 1024 * 1024;
 
-fn root(args: &Value, ctx: &ToolCtx) -> Result<PathBuf, String> {
+fn root(place: &dyn Place, args: &Value, ctx: &ToolCtx) -> Result<PathBuf, String> {
     let given = args["path"].as_str().filter(|p| !p.trim().is_empty()).unwrap_or(".");
-    let path = util::resolve(ctx.cwd, given);
-    if path.exists() {
+    let path = place.resolve(ctx.cwd, given);
+    if place.exists(&path) {
         Ok(path)
     } else {
         Err(format!("{given} doesn't exist."))
     }
 }
 
-/// Files under `root` the way git sees them, optionally only those matching `globs`.
-fn walk(root: &Path, globs: &[&str]) -> Result<Vec<PathBuf>, String> {
-    let mut builder = WalkBuilder::new(root);
-    builder.hidden(true).git_ignore(true).git_global(true).git_exclude(true).ignore(true).parents(true).require_git(false);
-    if !globs.is_empty() {
-        let mut o = OverrideBuilder::new(root);
-        for g in globs {
-            o.add(g).map_err(|e| format!("bad glob {g}: {e}"))?;
-        }
-        builder.overrides(o.build().map_err(|e| e.to_string())?);
-    }
-    Ok(builder.build().flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())).map(|e| e.into_path()).collect())
+/// Files under `root` the way git sees them, newest first, optionally only those matching `globs`.
+fn walk(place: &dyn Place, root: &Path, globs: &[&str]) -> Result<Vec<PathBuf>, String> {
+    let mut files = place.walk(root, globs)?;
+    files.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+    Ok(files.into_iter().map(|(f, _)| f).collect())
 }
 
 /// Relative to the working directory when inside it, always with forward slashes (Windows takes them too,
@@ -54,10 +46,6 @@ fn shown(path: &Path, cwd: &Path) -> String {
     }
 }
 
-fn mtime(path: &Path) -> SystemTime {
-    std::fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
 /// `{a,b}` and `**` patterns; a pattern without a slash matches at any depth, as in .gitignore.
 fn glob_patterns(pattern: &str) -> Vec<String> {
     let p = pattern.trim().trim_start_matches("./");
@@ -68,7 +56,7 @@ fn glob_patterns(pattern: &str) -> Vec<String> {
     }
 }
 
-pub struct Glob;
+pub struct Glob(pub Arc<dyn Place>);
 
 impl Tool for Glob {
     fn name(&self) -> &str {
@@ -94,20 +82,19 @@ impl Tool for Glob {
     }
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
         let Some(pattern) = args["pattern"].as_str().filter(|p| !p.trim().is_empty()) else { return ToolOutput::err("Give a pattern.") };
-        let root = match root(args, ctx) {
+        let root = match root(self.0.as_ref(), args, ctx) {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(e),
         };
         let patterns = glob_patterns(pattern);
         let refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
-        let mut files = match walk(&root, &refs) {
+        let files = match walk(self.0.as_ref(), &root, &refs) {
             Ok(f) => f,
             Err(e) => return ToolOutput::err(e),
         };
         if files.is_empty() {
             return ToolOutput::ok(format!("No files match {pattern}."));
         }
-        files.sort_by_key(|f| std::cmp::Reverse(mtime(f)));
         let total = files.len();
         let mut out: Vec<String> = files.iter().take(GLOB_LIMIT).map(|f| shown(f, ctx.cwd)).collect();
         if total > GLOB_LIMIT {
@@ -117,7 +104,7 @@ impl Tool for Glob {
     }
 }
 
-pub struct Grep;
+pub struct Grep(pub Arc<dyn Place>);
 
 impl Tool for Grep {
     fn name(&self) -> &str {
@@ -169,21 +156,22 @@ impl Tool for Grep {
                 return ToolOutput::err(format!("Not a valid regular expression: {e}{hint}"));
             }
         };
-        let root = match root(args, ctx) {
+        let root = match root(self.0.as_ref(), args, ctx) {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(e),
         };
         let patterns: Vec<String> = args["glob"].as_str().map(glob_patterns).unwrap_or_default();
         let refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
-        let mut files = if root.is_file() {
+        let place = self.0.as_ref();
+        let files = if place.stat(&root).is_ok_and(|s| s.is_file) {
             vec![root.clone()]
         } else {
-            match walk(&root, &refs) {
+            match walk(place, &root, &refs) {
                 Ok(f) => f,
                 Err(e) => return ToolOutput::err(e),
             }
         };
-        files.sort_by_key(|f| std::cmp::Reverse(mtime(f)));
+        let files = place.narrow(files, pattern, args["ignore_case"].as_bool().unwrap_or(false));
         let mode = args["output_mode"].as_str().unwrap_or("files");
         let context = args["context"].as_u64().unwrap_or(0).min(20) as usize;
         let limit = args["limit"].as_u64().map(|l| l as usize).unwrap_or(GREP_DEFAULT_LIMIT).max(1);
@@ -200,14 +188,12 @@ impl Tool for Grep {
             out.push(line);
             true
         };
-        for file in &files {
+        let contents = files.chunks(place.together().max(1)).flat_map(|some| some.iter().zip(place.read_some(some, MAX_SEARCHED_FILE)));
+        for (file, raw) in contents {
             if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return ToolOutput::err("Stopped by the user.");
             }
-            if std::fs::metadata(file).map(|m| m.len() > MAX_SEARCHED_FILE).unwrap_or(true) {
-                continue;
-            }
-            let Ok(raw) = std::fs::read(file) else { continue };
+            let Some(raw) = raw else { continue };
             if raw.iter().take(8000).any(|&b| b == 0) {
                 continue;
             }
@@ -277,6 +263,7 @@ impl Tool for Grep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::place::Here;
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -293,19 +280,19 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
 
-        let g = Glob.run(&json!({"pattern": "*.rs"}), &ctx).content;
+        let g = Glob(Arc::new(Here)).run(&json!({"pattern": "*.rs"}), &ctx).content;
         assert!(g.contains("src/a.rs") && g.contains("src/deep/b.rs") && !g.contains("target"), "{g}");
-        assert!(!Glob.run(&json!({"pattern": "src/*.rs"}), &ctx).content.contains("deep"));
+        assert!(!Glob(Arc::new(Here)).run(&json!({"pattern": "src/*.rs"}), &ctx).content.contains("deep"));
 
-        let files = Grep.run(&json!({"pattern": "fn alpha"}), &ctx).content;
+        let files = Grep(Arc::new(Here)).run(&json!({"pattern": "fn alpha"}), &ctx).content;
         assert_eq!(files, "src/a.rs");
-        let content = Grep.run(&json!({"pattern": "fn \\w+\\(", "glob": "*.rs", "output_mode": "content", "path": "src/a.rs"}), &ctx).content;
+        let content = Grep(Arc::new(Here)).run(&json!({"pattern": "fn \\w+\\(", "glob": "*.rs", "output_mode": "content", "path": "src/a.rs"}), &ctx).content;
         assert_eq!(content, "src/a.rs:1:fn alpha() {}\nsrc/a.rs:3:fn beta() {}");
-        let around = Grep.run(&json!({"pattern": "beta", "output_mode": "content", "context": 1}), &ctx).content;
+        let around = Grep(Arc::new(Here)).run(&json!({"pattern": "beta", "output_mode": "content", "context": 1}), &ctx).content;
         assert_eq!(around, "src/a.rs-2-let x = 1;\nsrc/a.rs:3:fn beta() {}");
-        assert_eq!(Grep.run(&json!({"pattern": "fn", "glob": "*.rs", "output_mode": "count", "path": "src/a.rs"}), &ctx).content, "src/a.rs:2");
-        assert!(Grep.run(&json!({"pattern": "fn alpha("}), &ctx).content.contains("Escape"));
-        assert!(Grep.run(&json!({"pattern": "fn", "limit": 1, "glob": "*.rs", "output_mode": "content", "context": 0}), &ctx).content.contains("Cut at"));
+        assert_eq!(Grep(Arc::new(Here)).run(&json!({"pattern": "fn", "glob": "*.rs", "output_mode": "count", "path": "src/a.rs"}), &ctx).content, "src/a.rs:2");
+        assert!(Grep(Arc::new(Here)).run(&json!({"pattern": "fn alpha("}), &ctx).content.contains("Escape"));
+        assert!(Grep(Arc::new(Here)).run(&json!({"pattern": "fn", "limit": 1, "glob": "*.rs", "output_mode": "content", "context": 0}), &ctx).content.contains("Cut at"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

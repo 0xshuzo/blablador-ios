@@ -30,6 +30,8 @@ pub struct Session {
     pub id: String,
     /// The project root: permissions, settings, the system prompt and the resume metadata stay anchored here.
     pub cwd: PathBuf,
+    /// The machine the project is on, as ssh takes it, when it is another one.
+    pub host: Option<String>,
     /// The shell's current directory, changed by a successful bash `cd`; tools resolve relative paths against it.
     pub shell_cwd: PathBuf,
     pub messages: Vec<Message>,
@@ -169,6 +171,14 @@ pub fn first_line(text: &str) -> Option<String> {
 }
 
 impl Session {
+    /// Which project this is about: its folder, and the machine when it is another one.
+    pub fn project(&self) -> String {
+        match &self.host {
+            Some(host) => format!("{host}:{}", self.cwd.display()),
+            None => self.cwd.display().to_string(),
+        }
+    }
+
     pub fn title(&self) -> String {
         // A name that is the title helper's refusal ("I'm sorry, I can't help with that") gives way to the first line.
         let real = |t: &String| !blablador_models::title::is_refusal(t);
@@ -207,6 +217,7 @@ impl Session {
             messages: Vec::new(),
             file: None,
             model: model.into(),
+            host: crate::ssh::active().map(|far| far.host.clone()),
             app_chat: None,
             app_title: None,
             usage: None,
@@ -252,6 +263,7 @@ impl Session {
             match entry["type"].as_str() {
                 Some("meta") => {
                     session.cwd = PathBuf::from(entry["cwd"].as_str().unwrap_or("."));
+                    session.host = entry["host"].as_str().map(String::from);
                     session.app_title = entry["app_title"].as_str().and_then(first_line);
                     session.model = entry["model"].as_str().unwrap_or_default().into();
                 }
@@ -385,8 +397,8 @@ impl Session {
             }
             self.file = options.open(&self.path).ok();
             if fresh {
-                let branch = crate::plugins::context::git_branch(&self.cwd);
-                let meta = json!({"type": "meta", "id": self.id, "cwd": self.cwd, "model": self.model,
+                let branch = if self.host.is_none() { crate::plugins::context::git_branch(&self.cwd) } else { None };
+                let meta = json!({"type": "meta", "id": self.id, "cwd": self.cwd, "host": self.host, "model": self.model,
                                   "branch": branch, "app_title": self.app_title, "created": util::timestamp(), "version": env!("CARGO_PKG_VERSION")});
                 if let Some(f) = self.file.as_mut() {
                     let _ = writeln!(f, "{}", vault::seal_line(&meta.to_string()));
@@ -668,6 +680,9 @@ impl Session {
                         branch = v["branch"].as_str().map(String::from);
                         title = v["app_title"].as_str().and_then(first_line).unwrap_or_default();
                         cwd = v["cwd"].as_str().unwrap_or_default().into();
+                        if let Some(host) = v["host"].as_str() {
+                            cwd = format!("{host}:{cwd}");
+                        }
                     } else if v["type"] == "message" && v["message"]["role"] == "user" {
                         if title.is_empty() {
                             title = v["message"]["content"].as_str().and_then(first_line).unwrap_or_default();
@@ -729,8 +744,9 @@ impl Session {
         found.next().is_none().then_some(first.id)
     }
 
-    pub fn last_in(cwd: &Path) -> Option<String> {
-        Session::list().into_iter().find(|s| Path::new(&s.cwd) == cwd).map(|s| s.id)
+    /// `project`: as [`Session::project`] gives it.
+    pub fn last_in(project: &str) -> Option<String> {
+        Session::list().into_iter().find(|s| Path::new(&s.cwd) == Path::new(project)).map(|s| s.id)
     }
 }
 
@@ -834,7 +850,7 @@ mod tests {
         let before = a.path.metadata().unwrap().modified().unwrap();
         a.rename("  日本語 🥔  ").unwrap();
         b.rename("日本語 🥔").unwrap();
-        assert_eq!(Session::last_in(&cwd).as_deref(), Some(b.id.as_str()));
+        assert_eq!(Session::last_in(&cwd.to_string_lossy()).as_deref(), Some(b.id.as_str()));
         assert_eq!(Session::open(&a.id).unwrap().title(), "日本語 🥔");
         assert_eq!(Session::list().iter().filter(|s| s.cwd == cwd.to_string_lossy() && s.title == "日本語 🥔").count(), 2);
         a.rename("Changed").unwrap();

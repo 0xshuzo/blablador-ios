@@ -143,7 +143,7 @@ impl Hooks {
         for hook in hooks.iter().filter(|h| tool.map(|t| matches(&h.matcher, t)).unwrap_or(true)) {
             let (shell, flag) = util::shell();
             let mut cmd = Command::new(shell);
-            cmd.arg(flag).arg(&hook.command).current_dir(cwd).env("BLA_PROJECT_DIR", cwd).env("CLAUDE_PROJECT_DIR", cwd);
+            cmd.arg(flag).arg(&hook.command).current_dir(crate::ssh::here(cwd)).env("BLA_PROJECT_DIR", cwd).env("CLAUDE_PROJECT_DIR", cwd);
             let done = match util::run(cmd, payload.as_bytes(), Duration::from_secs(hook.timeout), &cancel) {
                 Ok(d) => d,
                 Err(e) => {

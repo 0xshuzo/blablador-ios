@@ -801,6 +801,10 @@ impl State {
 
     /// What the completion menu offers: `@` file mentions, or entries of the path being typed.
     fn completion_choices(&mut self) -> Vec<FileChoice> {
+        // The files on this computer are not the ones a path means.
+        if crate::ssh::active().is_some() {
+            return Vec::new();
+        }
         let files = self.file_matches();
         if !files.is_empty() {
             let cwd = std::env::current_dir().unwrap_or_default();
