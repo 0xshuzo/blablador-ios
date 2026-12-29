@@ -27,6 +27,7 @@ mod panel;
 mod picker;
 mod plugin;
 mod plugins;
+mod question;
 mod price;
 mod recipe;
 mod registry;
@@ -1222,6 +1223,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         Err(e) => fail(&e),
     };
     screen.set_immediate(agent.host.immediate());
+    screen.set_question_wait((settings.question_wait > 0.0).then(|| std::time::Duration::from_secs_f64((settings.question_wait * 60.0).min(1e9))));
     // /btw asked while an answer is being written is answered on a thread of its own, from the conversation up to
     // the question that answer is answering (the Agent keeps it here as each turn starts).
     let mirror = Arc::new(std::sync::Mutex::new((agent.model.clone(), agent.session.messages.clone())));

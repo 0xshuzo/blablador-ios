@@ -106,6 +106,17 @@ set (the model, endpoint, rules, plugins, environment and the files settings com
 `/context` prints its page instead of opening a window, so it can be used in a script without anything
 waiting for a key.
 
+### When bla asks you something
+
+The question appears above the input box. Press the number of an answer, or move with ↑↓ and press Enter. Typing words
+answers in your own. When the question allows several answers, Space or a number picks each and Enter sends them. Esc leaves
+the decision to bla.
+
+If you don't answer within five minutes ([`questionWait`](configuration.md#settings-and-trust)), bla goes on with work that
+does not depend on it. The question stays open, and your answer still reaches bla whenever you give it. bla marks a question
+it must have an answer to: it never guesses that one, and leaves the part that needs it until you reply. Each key you press in
+the box starts the time again. Permission prompts always wait for you.
+
 ### When bla was cut off
 
 If bla crashes or its terminal is closed in the middle of an answer, the conversation is kept. Open it again with `bla -c`
