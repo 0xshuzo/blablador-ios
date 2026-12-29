@@ -10,10 +10,14 @@
 //! the path from that point up to the root, or to the nearest replace entry on it. An entry with no `parent`
 //! follows the one before it, so a log written before the tree reads as one straight line.
 //!
+//! `{"type":"files","node":N,"from":…,"to":…}` says that at entry N bla changed the project's files, from one recorded state
+//! to another (see `snapshots`).
+//!
 //! `{"type":"turn","state":"start","pid":N}` and `"end"` stand around each turn. A log whose last one is a start, from a
 //! process that is gone, belongs to a bla that died at work.
 
 use crate::llm::Message;
+use crate::snapshots::State;
 use crate::util;
 use crate::vault;
 use serde_json::{json, Value};
@@ -53,6 +57,8 @@ pub struct Session {
     next_key: u64,
     /// The node added last, which a line without `parent` follows.
     last: Option<usize>,
+    /// What bla did to the project's files, oldest first: at which node, and the states before and after.
+    pub files: Vec<(usize, State, State)>,
     /// The log ends inside a turn: the bla that wrote it died (a crash, a closed terminal, the power) before the turn
     /// was over.
     pub interrupted: bool,
@@ -149,6 +155,7 @@ pub fn delete(id: &str) -> Result<(), String> {
             return Err(format!("Could not delete the session from the SQLite index: {e}"));
         }
     }
+    crate::snapshots::forget(id);
     match std::fs::remove_file(name_path(id)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -210,6 +217,7 @@ impl Session {
             keys: Default::default(),
             next_key: 0,
             last: None,
+            files: Vec::new(),
             interrupted: false,
             sqlite_synced: 0,
         }
@@ -280,6 +288,12 @@ impl Session {
                                 session.labels.remove(&n);
                             }
                         }
+                    }
+                }
+                Some("files") => {
+                    let node = entry["node"].as_u64().and_then(|k| session.keys.get(&k).copied());
+                    if let (Some(node), Some(from), Some(to)) = (node, entry["from"].as_str(), entry["to"].as_str()) {
+                        session.files.push((node, from.into(), to.into()));
                     }
                 }
                 // Open in another window that is still at work on it: that one has not died.
@@ -395,6 +409,52 @@ impl Session {
         self.add(key, self.leaf, NodeKind::Message(message));
         let seq = self.messages.len() - 1;
         self.sync_sqlite_push(&for_sqlite, seq);
+    }
+
+    /// Notes at the current point what bla did to the project's files.
+    pub fn files_changed(&mut self, from: State, to: State) {
+        let Some(node) = self.leaf else { return };
+        self.append(json!({"type": "files", "node": self.nodes[node].key, "from": from, "to": to}));
+        self.files.push((node, from, to));
+    }
+
+    /// The nodes from a point up to the root, that point first.
+    fn up_from(&self, node: Option<usize>) -> Vec<usize> {
+        std::iter::successors(node, |&n| self.nodes[n].parent).collect()
+    }
+
+    /// What going from the current point to another means for the files: the changes to take back, newest first, and those
+    /// to make again, oldest first.
+    pub fn files_between(&self, to: Option<usize>) -> (Vec<(State, State)>, Vec<(State, State)>) {
+        let (here, there) = (self.up_from(self.leaf), self.up_from(to));
+        let only = |on: &[usize], off: &[usize]| -> Vec<(State, State)> {
+            self.files.iter().filter(|(n, ..)| on.contains(n) && !off.contains(n)).map(|(_, a, b)| (a.clone(), b.clone())).collect()
+        };
+        let mut undo = only(&here, &there);
+        undo.reverse();
+        (undo, only(&there, &here))
+    }
+
+    /// The last message the user typed on the way to the current point: `/undo` goes back to before it.
+    pub fn last_asked(&self) -> Option<usize> {
+        self.up_from(self.leaf).into_iter().find(|&n| matches!(&self.nodes[n].kind, NodeKind::Message(m) if m.role == "user" && !m.note))
+    }
+
+    /// The conversation up to here as a session of its own. This one stays as it is.
+    pub fn fork(&self) -> Session {
+        let mut new = Session::new(&self.cwd, &self.model);
+        let mut path = self.up_from(self.leaf);
+        path.reverse();
+        for old in path {
+            match &self.nodes[old].kind {
+                NodeKind::Message(m) => new.push(m.clone()),
+                NodeKind::Replace(list) => new.replace(list.clone()),
+            }
+            for (_, from, to) in self.files.iter().filter(|(n, ..)| *n == old) {
+                new.files_changed(from.clone(), to.clone());
+            }
+        }
+        new
     }
 
     pub fn turn_started(&mut self) {
@@ -864,6 +924,41 @@ mod tests {
         s.push(Message::user("question"));
         s.replace(vec![Message::user("summary")]);
         assert_eq!(Session::open(&s.id).unwrap().title(), "Work");
+    }
+
+    /// Going to another branch takes back what was done on this one and does again what was done there; a fork keeps what
+    /// led to it.
+    #[test]
+    fn files_follow_the_tree() {
+        let mut s = Session::new(&std::env::temp_dir(), "m");
+        let change = |a: &str, b: &str| (a.to_string(), b.to_string());
+        s.push(Message::user("one"));
+        s.push(Message::assistant_text("did one"));
+        s.files_changed("0".into(), "1".into());
+        let fork = s.leaf;
+        s.push(Message::user("two"));
+        s.push(Message::tool("c", "changed"));
+        s.files_changed("1".into(), "2".into());
+        s.push(Message::note("a job ended"));
+        s.push(Message::assistant_text("did two"));
+        s.files_changed("2".into(), "3".into());
+        let two = s.leaf;
+        assert_eq!(s.last_asked().map(|n| s.nodes[n].parent), Some(fork), "a note is not something the user asked");
+        assert_eq!(s.files_between(fork), (vec![change("2", "3"), change("1", "2")], vec![]));
+        assert_eq!(s.files_between(None).0.len(), 3, "back to the start takes everything back");
+        s.go_to(fork);
+        s.push(Message::user("two, differently"));
+        s.files_changed("1".into(), "4".into());
+
+        let mut again = Session::open(&s.id).unwrap();
+        assert_eq!(again.files_between(two), (vec![change("1", "4")], vec![change("1", "2"), change("2", "3")]));
+        assert_eq!(again.files_between(again.leaf), (vec![], vec![]));
+        let new = again.fork();
+        assert_ne!(new.id, again.id);
+        assert_eq!(new.messages, again.messages);
+        assert_eq!(new.files.iter().map(|(_, a, b)| change(a, b)).collect::<Vec<_>>(), [change("0", "1"), change("1", "4")], "its own way only");
+        again.go_to(None);
+        assert_eq!(Session::open(&new.id).unwrap().messages.len(), 3, "the fork does not follow the original");
     }
 
     /// Only a bla that died leaves a turn open: one that ended, however it ended, closed it, and so did an answer of "not

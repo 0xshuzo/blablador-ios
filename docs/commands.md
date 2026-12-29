@@ -49,7 +49,8 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/decide` | Yes | — | Yes | Yes | CLI asks questions in sequence. The apps open the Clef form. |
 | `/audit` | via bla | via bla | — | — | A GUI starts its own audit and renders its events; one started elsewhere is that one's to show and stop. |
 | `/lean` | — | — | — | — | CLI only: what is installed for Lean's tools; `/lean setup FOLDER` installs Lean and Mathlib there. The apps reach it as `/proof setup`. |
-| `/undo` | File change review | — | — | — | CLI restores checkpoints. Mac can undo recorded file changes. |
+| `/undo` | File change review | — | — | — | CLI goes back one step, in the chat, the files bla changed, or both. Mac can undo recorded file changes. |
+| `/fork` | — | — | — | — | CLI only: carry on in a copy of the conversation. |
 | `/compact` | Automatic | — | Automatic | Automatic | Manual summarization in CLI, threshold-based in Apple and Android. |
 | `/btw` | Yes | Yes | Yes | Yes | A side question, answered from the conversation without being added to it. In the desktop app it opens only addresses the user wrote or a search found; in the phone and Mac apps any other address asks first, under the "Open pages the model chose" permission. The CLI answers it with no tools and keeps neither the question nor the answer in the session; it answers at once, also while an answer is being written. The apps answer it in a chat of their own. |
 | `/jobs` | — | — | — | — | Background shell jobs, agents, timers and teams belong to the CLI. A team starts after `/swarm` (a built-in skill, see `/skills`) and runs in its own process. `/jobs` covers the conversation, the agents it started and the shell jobs, with what each has spent, which models are rate limited, and a view per job showing what it did. |

@@ -66,7 +66,7 @@ in a command or shell history. Use the hidden prompt for manual entry.
 Default mode allows ordinary reads and edits inside the working directory. Many shell commands, including builds
 and tests, can run without a prompt. Careful mode asks before edits and commands other than read-only checks.
 Shift+Tab cycles default, careful and plan, and the line under the input box always shows the mode; yolo is on the
-way round only after `/yolo`. Use `/undo` for checkpointed file edits. It cannot reverse arbitrary shell effects.
+way round only after `/yolo`. Use `/undo` to [take back a step](terminal.md#going-back) and what it did to the project's files. Other effects of a command stay.
 
 After the chat has read something from outside, that text may be trying to steer the model. Outside means a web page,
 a search, an MCP server's answer, a download such as `curl`, or the `AGENTS.md` or `CLAUDE.md` of a project you have
@@ -133,7 +133,7 @@ Other safeguards:
 
 - **Read before change:** files have to be read before they are changed. If the content changed on disk since, a
   whole-file write is refused, and an edit goes ahead only when its old text still matches. Writes go through a temporary file and a rename, so a file is never half-written.
-- **`/undo`:** puts back the files the last turn changed (the checkpoints plugin).
+- **`/undo` and `/tree`:** put back [what bla changed in the project's files](terminal.md#going-back).
 - **Secrets:** the API key and the Telegram bot tokens never reach commands, hooks or plugins (they are removed
   from their environment) and the key is never sent over plain http except to this computer. Reading a file that
   holds credentials asks in every mode but yolo: the usual places (`.ssh`, `.aws`, `.netrc`, `.env`, `*.pem`,
@@ -200,7 +200,7 @@ the settings below that are lists rather than choices, are edited by hand.
 CLI settings and sessions live in `~/.bla` (or `BLA_HOME`): `settings.json`, `sessions/`, `agents/`, `jobs/`,
 `skills/` (skills and [your recipes](plugins.md#recipes)), `memory/`, `plugins/`, `agent-types/` ([your agent
 types](plugins.md#agent-types)), `work/` (a folder per piece of work: teams, audits, recipes such as `/proof`), `recipes/` (recipe
-files from before), `AGENTS.md` (instructions for every project), `history`, `stats.jsonl` and `tokens.json`. A
+files from before), `AGENTS.md` (instructions for every project), `snapshots/` (earlier versions of files bla changed), `history`, `stats.jsonl` and `tokens.json`. A
 trusted project can add its own in `.bla/skills/`, `.bla/agent-types/` and `.bla/recipes/`. See [what each holds](../../docs/architecture/storage.md#agents-mailboxes-and-jobs).
 
 ## Running without internet

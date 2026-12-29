@@ -33,6 +33,7 @@ mod recipe;
 mod registry;
 mod secret;
 mod session;
+mod snapshots;
 mod sqlite_sessions;
 mod speed;
 mod stats;
@@ -1135,6 +1136,98 @@ fn shown_title(agent: &Agent) -> String {
     }
 }
 
+/// Goes on from another point of the conversation, with the files as they were there if the user wants that. `draft`: a
+/// message of theirs to edit and send again.
+fn go_back(agent: &mut Agent, screen: &mut tui::Screen, node: Option<usize>, draft: &str) {
+    use crate::ui::Ui;
+    let (undo, redo) = agent.session.files_between(node);
+    let plan = match agent.files.as_mut().map(|f| f.plan(&undo, &redo)) {
+        Some(Ok(plan)) => plan,
+        Some(Err(e)) => {
+            screen.error(&format!("The files stay as they are: {e}."));
+            Default::default()
+        }
+        None => Default::default(),
+    };
+    let (mut chat, mut files) = (true, false);
+    if !plan.is_empty() {
+        const BOTH: &str = "The chat and the files";
+        const CHAT: &str = "Only the chat";
+        const FILES: &str = "Only the files";
+        let names = plan.names();
+        let mut question = format!("bla changed {} since then: {}.", if names.len() == 1 { "a file".into() } else { format!("{} files", names.len()) }, some_of(&names));
+        if !plan.changed_since.is_empty() {
+            let lost: Vec<&str> = plan.changed_since.iter().map(String::as_str).collect();
+            question.push_str(&format!("\nChanged again after bla, and that would be lost: {}.", some_of(&lost)));
+        }
+        question.push_str("\nWhat should go back?");
+        let options = [BOTH, CHAT, FILES, "Nothing"].map(String::from);
+        (chat, files) = match screen.choose(&question, &options).as_deref() {
+            Some(BOTH) => (true, true),
+            Some(CHAT) => (true, false),
+            Some(FILES) => (false, true),
+            _ => (false, false),
+        };
+        if !chat && !files {
+            screen.notice("Nothing was changed.");
+            return;
+        }
+    }
+    let mut done = None;
+    if files {
+        match agent.files.as_mut().expect("there is a plan").apply(&plan) {
+            Ok(change) => done = change,
+            // The chat stays with the files it matches.
+            Err(e) => return screen.error(&format!("{e}.")),
+        }
+    }
+    if chat {
+        agent.session.go_to(node);
+        screen.clear();
+        replay(screen, agent);
+        screen.set_session(&shown_title(agent));
+        let (sent, got) = session_totals(&agent.session.id);
+        screen.set_usage(sent, got);
+        screen.draft(draft);
+    }
+    let names = some_of(&plan.names());
+    let about = match (chat, files) {
+        (true, true) => format!("The files are as they were too: {names}. "),
+        (true, false) if !plan.is_empty() => {
+            // The history from here on would have the model believe the files are as they were.
+            agent.session.push(llm::Message::note(format!("The user went back to this point of the conversation. The files were not put back: {names} still have changes made after it. Read them again before you rely on what they held.")));
+            "The files stay as they are. ".into()
+        }
+        (false, _) => {
+            // Going back later takes this as one more change made here.
+            if let Some((from, to)) = done {
+                agent.session.files_changed(from, to);
+            }
+            agent.session.push(llm::Message::note(format!("The user put files back to how they were earlier: {names}. Read them again before you change them.")));
+            return screen.notice(&format!("The files are as they were: {names}. The chat goes on."));
+        }
+        _ => String::new(),
+    };
+    screen.notice(&format!(
+        "{about}{}",
+        if draft.is_empty() {
+            "Carrying on from here. The other branch is kept: /tree shows it."
+        } else {
+            "Edit the message and send it to start a new branch. The old one is kept: /tree shows it."
+        }
+    ));
+}
+
+/// The first few of a list of names.
+fn some_of(names: &[&str]) -> String {
+    const SHOWN: usize = 6;
+    let mut text = names.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+    if names.len() > SHOWN {
+        text.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    text
+}
+
 /// What the model is told when the user wants interrupted work carried on.
 const CARRY_ON: &str = "bla stopped in the middle of this work, and has just been started again. Carry on where you left off. A step \
 whose result says it was interrupted may have run in part or in full: look at what is there before you do it again. Background jobs \
@@ -1195,7 +1288,9 @@ const CHAT_HELP: &str = "/help         this list
 /new          start a new session
 /resume [ID|WORDS]  pick or resume a conversation
 /rename [NAME]  name this session (--reset restores the automatic title)
-/tree         every branch of this conversation: go back to any point and carry on from there
+/tree         every branch of this conversation: go back to any point, with the files if you like, and carry on from there
+/undo         go back one step: your last message, and what bla changed in the files since
+/fork [NAME]  carry on in a copy of this conversation; the original stays as it is
 /status       session, model, context and what has been used
 /context      print how full the model's context window is
 /config       see and change settings
@@ -1292,6 +1387,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
     commands.sort();
     screen.set_commands(commands);
 
+    snapshots::tidy();
     offer_to_carry_on(agent, &mut screen);
 
     // `/decide`'s assistant, while it is asking: every line goes to it, empty ones too.
@@ -1430,20 +1526,35 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     }
                     if chosen["go_to"].is_object() {
                         let node = chosen["go_to"]["node"].as_u64().map(|n| n as usize);
-                        agent.session.go_to(node);
-                        screen.clear();
-                        replay(&mut screen, agent);
-                        screen.set_session(&shown_title(agent));
-                        let (sent, got) = session_totals(&agent.session.id);
-                        screen.set_usage(sent, got);
-                        let draft = chosen["draft"].as_str().unwrap_or_default();
-                        screen.draft(draft);
-                        screen.notice(if draft.is_empty() {
-                            "Carrying on from here. The other branch is kept: /tree shows it."
-                        } else {
-                            "Edit the message and send it to start a new branch. The old one is kept: /tree shows it."
-                        });
+                        go_back(agent, &mut screen, node, chosen["draft"].as_str().unwrap_or_default());
                     }
+                }
+                // One step back in the tree. Where files are not recorded (no git), the checkpoints plugin's own /undo below.
+                "undo" if agent.files.as_ref().is_some_and(|f| f.off().is_none()) => match agent.session.last_asked() {
+                    Some(asked) => {
+                        let node = &agent.session.nodes[asked];
+                        let (before, draft) = (node.parent, if let session::NodeKind::Message(m) = &node.kind { m.content.clone() } else { String::new() });
+                        go_back(agent, &mut screen, before, &draft);
+                    }
+                    None => screen.notice("Nothing to undo yet."),
+                },
+                "fork" => {
+                    if agent.session.nodes.is_empty() {
+                        screen.notice("Nothing to fork yet.");
+                        continue;
+                    }
+                    let (old, title) = (agent.session.id.clone(), agent.session.title());
+                    let mut new = agent.session.fork();
+                    if let Some(files) = &agent.files {
+                        files.share(&new.id);
+                    }
+                    let name = if args.is_empty() { format!("{} (fork)", util::clip(&title, 100)) } else { args.to_string() };
+                    if let Err(e) = new.rename(&name) {
+                        screen.error(&e);
+                    }
+                    agent.switch(new);
+                    screen.set_session(&shown_title(agent));
+                    screen.notice(&format!("This is now {}, a conversation of its own. The one it came from is unchanged: /resume {old}", agent.session.title()));
                 }
                 "rename" => {
                     let name = if args.is_empty() {

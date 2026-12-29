@@ -109,8 +109,10 @@ in a file the model can read. The list of skills has a budget too: every name, a
 [`/tree`](../../cli/src/tree.rs) and typing something else starts a branch, and nothing is deleted. The model is sent the
 path from the current point up to the root, or up to the last summary on it.
 
-Changes to files are not part of the tree. [Checkpoints](../../cli/src/plugins/checkpoints.rs) keep what bla's own edit
-tools changed, for `/undo`, until bla closes.
+Changes to files hang on the same tree. [`snapshots`](../../cli/src/snapshots.rs) records the project's files before and after
+each step whose tools may have changed them. When they differ, the log notes the two states at that point. Going to another
+point takes back the changes on the way up and makes those on the way down again. `/undo` is one step back, and `/fork` copies
+the path into a new session.
 
 ## Changing the core
 
