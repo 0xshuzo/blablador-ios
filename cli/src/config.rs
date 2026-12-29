@@ -97,6 +97,9 @@ pub struct Settings {
     /// How often a request refused over the rate limit is sent again, each time after the wait the server names. 0: never,
     /// the turn ends there. `rateLimitRetries` in settings.json.
     pub rate_limit_retries: usize,
+    /// How many minutes a question the model asks may hold up its work. After that it goes on with something else, and the
+    /// question stays open. 0: until it is answered. `questionWait` in settings.json.
+    pub question_wait: f64,
     /// How much of the model's window the list of skills in the system prompt may take, in percent. Every name is listed;
     /// long descriptions are cut to fit. The model reads the whole skill when it loads one. `skillList` in settings.json.
     pub skill_list: f64,
@@ -158,6 +161,7 @@ impl Default for Settings {
             team_start: "user".into(),
             tool_groups: Vec::new(),
             rate_limit_retries: RATE_LIMIT_RETRIES,
+            question_wait: 5.0,
             skill_list: SKILL_LIST_PERCENT,
             per_model: 0,
             team_budget: 0,

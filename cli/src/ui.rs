@@ -7,7 +7,7 @@ use crate::util::Style;
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Write};
 
-pub use blablador_engine::turn::Approval;
+pub use blablador_engine::turn::{Answer, Approval, Question};
 
 pub trait Ui {
     fn text(&mut self, text: &str);
@@ -36,16 +36,30 @@ pub trait Ui {
     fn discard_reply(&mut self) {}
     /// A new model reply starts streaming; hosts that track per-reply state reset it here.
     fn start_reply(&mut self) {}
-    /// Puts a question with a few options to the user and waits. None where there is nobody to ask — a `--json`
-    /// run, a Telegram chat, a subagent — so the model is told to decide for itself instead of hanging.
+    /// bla's own question with a few options, waited for however long it takes. None where there is nobody to ask.
     fn choose(&mut self, _question: &str, _options: &[String]) -> Option<String> {
         None
+    }
+    /// The model's question. `Nobody` where there is no one to ask — a `--json` run, a Telegram chat, a subagent — so the
+    /// model is told to decide for itself instead of hanging.
+    fn ask_user(&mut self, _question: &Question) -> Answer {
+        Answer::Nobody
     }
 }
 
 /// Text safe to print on one line of the terminal: no escape codes, no control characters, no line breaks.
 pub(crate) fn one_line(text: &str) -> String {
     crate::tui::clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A typed line as an answer: the options its numbers name, or the words themselves.
+fn picked(typed: &str, q: &Question) -> String {
+    let numbers: Option<Vec<usize>> = typed.split([',', ' ']).filter(|p| !p.is_empty()).map(|p| p.parse().ok()).collect();
+    let named: Option<Vec<String>> = numbers.and_then(|ns| ns.iter().map(|n| n.checked_sub(1).and_then(|i| q.options.get(i)).cloned()).collect());
+    match named {
+        Some(list) if list.len() == 1 || (q.several && !list.is_empty()) => list.join("; "),
+        _ => typed.to_string(),
+    }
 }
 
 pub struct Terminal {
@@ -209,6 +223,30 @@ impl Ui for Terminal {
             .filter(|n| *n >= 1 && *n <= options.len())
             .map(|n| options[n - 1].clone())
             .or_else(|| options.iter().find(|o| o.to_lowercase().starts_with(&typed)).cloned())
+    }
+
+    fn ask_user(&mut self, q: &Question) -> Answer {
+        self.close_line();
+        // The question comes from the model, so it must not be able to hide or redraw this prompt.
+        let s = Style::stderr();
+        eprintln!("{} {}", s.yellow("?"), s.bold(&one_line(&q.text)));
+        for (i, option) in q.options.iter().enumerate() {
+            eprintln!("  {}. {}", i + 1, one_line(option));
+        }
+        let how = match (q.options.is_empty(), q.several) {
+            (true, _) => "Your answer",
+            (false, false) => "A number, or your own words",
+            (false, true) => "Numbers (1,3), or your own words",
+        };
+        eprint!("\x1b[0m\r\x1b[K");
+        eprint!("  {how} › ");
+        let _ = std::io::stderr().flush();
+        let typed = read_answer();
+        if typed.trim().is_empty() {
+            eprintln!("(no one to answer)");
+            return Answer::Nobody;
+        }
+        Answer::Said(picked(typed.trim(), q))
     }
 
     fn notice(&mut self, text: &str) {

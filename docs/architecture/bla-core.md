@@ -98,6 +98,8 @@ in a file the model can read. The list of skills has a budget too: every name, a
   [job engine](../../cli/src/engine.rs) moves the job to another model.
 - **A slow command.** One the model set no limit for goes on as a [background job](agent-engine.md#inside-a-terminal-turn)
   after ten minutes, and its result arrives as a message.
+- **Nobody answers a question.** [The box](../../cli/src/question.rs) lets the loop go after a while with `Answer::Later`, and
+  the model is told to do something else. The box stays, and an answer that comes later joins the history as a message.
 - **bla dies.** The log marks where each turn starts and ends. A log that ends inside a turn belongs to a bla that died, and
   opening it offers to carry on. A tool call without a result gets one that says it was interrupted.
 

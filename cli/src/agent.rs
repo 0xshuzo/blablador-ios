@@ -6,7 +6,7 @@ use crate::llm::{Message, Provider};
 use crate::plugin::{Ctx, Decision, Event, Host, Kind, Session as PluginSession, Tool, ToolCtx, ToolOutput};
 use crate::session::Session;
 use crate::ui::{Approval, Ui};
-use blablador_engine::turn::{Events, Harness, RequestDone};
+use blablador_engine::turn::{Answer, Events, Harness, Question, RequestDone};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -658,8 +658,8 @@ impl Harness for Seat<'_> {
         // folder and a cancel flag, not the terminal, and only the loop has somewhere to ask.
         match crate::plugins::ask::wanted(tool.name(), args) {
             Some(Ok(question)) => {
-                let chosen = ui.choose(&question.text, &question.options);
-                crate::plugins::ask::answer(&question, chosen)
+                let answer = ui.ask_user(&question);
+                crate::plugins::ask::answer(&question, answer)
             }
             Some(Err(why)) => ToolOutput::err(why),
             None => tool.run(args, ctx),
@@ -726,8 +726,8 @@ impl Events for UiEvents<'_> {
     fn start_reply(&mut self) {
         self.0.start_reply()
     }
-    fn choose(&mut self, question: &str, options: &[String]) -> Option<String> {
-        self.0.choose(question, options)
+    fn ask_user(&mut self, question: &Question) -> Answer {
+        self.0.ask_user(question)
     }
 }
 

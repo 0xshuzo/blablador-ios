@@ -11,7 +11,8 @@
 use crate::llm::Usage;
 use crate::plugin::ToolOutput;
 use crate::price;
-use crate::ui::{Approval, Ui};
+use crate::question::{Asked, Step};
+use crate::ui::{Answer, Approval, Question as Wanted, Ui};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, Event, KeyCode,
     KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
@@ -28,7 +29,7 @@ use ratatui::Frame;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -414,12 +415,6 @@ struct Running {
 
 /// A question the model put to the user, with its own options rather than the approval prompt's fixed three.
 /// Separate from `Question` because that one answers "may this tool run"; this one answers "which of these".
-struct Choice {
-    text: String,
-    options: Vec<String>,
-    answer: Sender<Option<String>>,
-}
-
 /// Where things were drawn, for the mouse.
 #[derive(Default)]
 struct Hits {
@@ -574,7 +569,11 @@ struct State {
     /// previous answer when discarded).
     reply_streamed: bool,
     question: Option<Question>,
-    choice: Option<Choice>,
+    choice: Option<Asked>,
+    /// Questions that went on without an answer when a newer one came, newest last: they come back after it.
+    choices_open: Vec<Asked>,
+    /// How long the model's question may hold up the work (`questionWait`). None: until it is answered.
+    question_wait: Option<Duration>,
     /// First question line shown in the choice box when a long question needs scrolling.
     choice_scroll: usize,
     /// How many question lines the choice box shows at once, and how far it can scroll (set by draw).
@@ -682,6 +681,8 @@ impl State {
             reply_streamed: false,
             question: None,
             choice: None,
+            choices_open: Vec::new(),
+            question_wait: None,
             choice_scroll: 0,
             choice_visible: 0,
             choice_max_scroll: 0,
@@ -1047,6 +1048,8 @@ impl Screen {
             reply_streamed: false,
             question: None,
             choice: None,
+            choices_open: Vec::new(),
+            question_wait: None,
             choice_scroll: 0,
             choice_visible: 0,
             choice_max_scroll: 0,
@@ -1196,6 +1199,11 @@ impl Screen {
         let _ = out.flush();
     }
 
+    /// How long the model's question may hold up the work.
+    pub fn set_question_wait(&self, wait: Option<Duration>) {
+        self.state.lock().unwrap().question_wait = wait;
+    }
+
     /// The commands that run at once, also while an answer is being written.
     pub fn set_immediate(&self, now: crate::plugin::Immediate) {
         self.state.lock().unwrap().now = Some(now);
@@ -1335,6 +1343,9 @@ impl Screen {
             s.viewing = None;
             s.agent_row = 0;
             s.delivering.clear();
+            // Its open questions were the old conversation's.
+            s.choice = None;
+            s.choices_open.clear();
             s.silent.clear();
             s.inbox_for.clear();
             s.inbox_at = 0;
@@ -1697,18 +1708,39 @@ impl Ui for Screen {
 
     fn choose(&mut self, question: &str, options: &[String]) -> Option<String> {
         let (send, receive) = channel();
-        let options = options.to_vec();
-        self.with(|s| {
-            s.choice = Some(Choice { text: question.to_string(), options, answer: send });
-            s.choice_scroll = 0;
-            s.choice_visible = 0;
-            s.choice_max_scroll = 0;
-            s.selected_button = 0;
-            s.top = None;
-        });
+        self.with(|s| put_question(s, Asked::plain(question, options.to_vec(), send)));
         // Blocks this turn until the user answers, exactly as the approval prompt does. A closed channel means
         // the screen went away, which is the same as nobody answering.
-        receive.recv().unwrap_or(None)
+        match receive.recv() {
+            Ok(Answer::Said(option)) => Some(option),
+            _ => None,
+        }
+    }
+
+    fn ask_user(&mut self, question: &Wanted) -> Answer {
+        let (send, receive) = channel();
+        self.with(|s| {
+            let asked = Asked::new(question, s.question_wait, send);
+            put_question(s, asked)
+        });
+        loop {
+            match receive.recv_timeout(Duration::from_millis(200)) {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Disconnected) => return Answer::Nobody,
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut over = false;
+                    self.with(|s| {
+                        over = s.choice.as_mut().is_some_and(Asked::give_up);
+                        if over {
+                            s.push(Item::new(Kind::Notice, "No answer yet, so bla goes on with other work. The question stays open."));
+                        }
+                    });
+                    if over {
+                        return Answer::Later;
+                    }
+                }
+            }
+        }
     }
 
     fn approve(&mut self, name: &str, summary: &str, reason: &str) -> Approval {
@@ -2479,7 +2511,7 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         .as_ref()
         .map(|c| wrap_question(&c.text, choice_width))
         .unwrap_or_default();
-    let choice_options = s.choice.as_ref().map(|c| c.options.len()).unwrap_or(0);
+    let choice_options = s.choice.as_ref().map(|c| c.rows().len()).unwrap_or(0);
     let queue_h = (s.queued.len() + s.steering.len()).min(3) as u16;
     // main, plus whatever agents are working right now. Nothing is shown when nothing is running: a strip that
     // is always there is furniture, and the point is to notice when something else is going on.
@@ -2880,16 +2912,17 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         let r = Rect { x: 0, y, width: area.width, height: choice_h };
         let inner = block_inner(r);
         let lines = wrap_question(&c.text, inner.width.max(10) as usize);
-        let shown = (inner.height.saturating_sub(c.options.len() as u16 + 1)).max(1) as usize;
+        let rows = c.rows();
+        let shown = (inner.height.saturating_sub(rows.len() as u16 + 1)).max(1) as usize;
         let max_scroll = lines.len().saturating_sub(shown);
         let scroll = s.choice_scroll.min(max_scroll);
         s.choice_scroll = scroll;
         s.choice_visible = shown;
         s.choice_max_scroll = max_scroll;
         let title = if max_scroll > 0 {
-            format!(" Which? ({}-{} of {}, PgUp/PgDn) ", scroll + 1, scroll + shown, lines.len())
+            format!("{}({}-{} of {}, PgUp/PgDn) ", c.title(), scroll + 1, scroll + shown, lines.len())
         } else {
-            " Which? ".to_string()
+            c.title()
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -2903,12 +2936,16 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             frame.render_widget(Paragraph::new(Span::styled(line.clone(), Style::default().add_modifier(Modifier::BOLD))), rect);
         }
         let options_y = inner.y + shown as u16 + 1;
-        for (i, option) in c.options.iter().enumerate() {
-            let style = if i == s.selected_button { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
+        for (i, option) in rows.iter().enumerate() {
+            let style = if i == c.at { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
             let row = Rect { y: options_y + i as u16, height: 1, ..inner };
             if row.y < inner.bottom() {
-                let label = format!(" {}. {} ", i + 1, clean(option));
-                frame.buffer_mut().set_string(row.x, row.y, &label, style);
+                let mut label = clean(option);
+                // One's own words can be longer than the row: their end is what is being typed.
+                while i == c.at && i + 1 == rows.len() && label.width() > inner.width as usize {
+                    label.remove(0);
+                }
+                frame.buffer_mut().set_stringn(row.x, row.y, &label, inner.width as usize, style);
                 hits.choices.push((Rect { width: label.width() as u16, ..row }, i));
             }
         }
@@ -3600,16 +3637,44 @@ fn answer(s: &mut State, a: Approval) {
     }
 }
 
-/// Answers an open question, by the index of an option or not at all.
-fn chose(s: &mut State, which: Option<usize>) {
+/// Puts a question on the screen. One that is still open there, unanswered, waits behind it.
+fn put_question(s: &mut State, asked: Asked) {
     s.choice_scroll = 0;
     s.choice_visible = 0;
     s.choice_max_scroll = 0;
-    if let Some(c) = s.choice.take() {
-        let picked = which.and_then(|i| c.options.get(i).cloned());
-        let said = picked.clone().unwrap_or_else(|| "left to the model".to_string());
-        let _ = c.answer.send(picked);
-        s.push(Item::new(Kind::Notice, format!("{} — {said}", clean(&c.text))));
+    s.top = None;
+    if let Some(open) = s.choice.replace(asked) {
+        s.choices_open.push(open);
+    }
+}
+
+/// Whether the question box takes the keys. One the work went on without gives way to a permission prompt, which holds it
+/// up now.
+fn asks_first(s: &State) -> bool {
+    s.question.is_none() || s.choice.as_ref().is_some_and(|c| !c.is_late())
+}
+
+/// Answers the open question.
+fn chose(s: &mut State, answer: Answer) {
+    s.choice_scroll = 0;
+    s.choice_visible = 0;
+    s.choice_max_scroll = 0;
+    let Some(c) = s.choice.take() else { return };
+    s.choice = s.choices_open.pop();
+    let text = c.text.clone();
+    let said = match &answer {
+        Answer::Said(said) => clean(said),
+        _ => "left to the model".to_string(),
+    };
+    s.push(Item::new(Kind::Notice, format!("{} — {said}", clean(&text))));
+    // The model went on without it: the answer reaches it as a message, in the middle of its work if it is at it.
+    if let Some(answer) = c.deliver(answer) {
+        let message = crate::question::late(&text, &answer);
+        if s.busy {
+            s.steering.push(message);
+        } else {
+            s.delivering.push(message);
+        }
     }
 }
 
@@ -3638,19 +3703,17 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<UserInput>>, cancel: &A
     if !(ctrl && k.code == KeyCode::Char('c')) {
         s.quit_armed = None;
     }
-    if let Some(c) = &s.choice {
-        let most = c.options.len().saturating_sub(1);
-        match k.code {
-            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => s.selected_button = s.selected_button.saturating_sub(1),
-            KeyCode::Down | KeyCode::Right | KeyCode::Tab => s.selected_button = (s.selected_button + 1).min(most),
-            // The number of an option, so a question with three answers takes 1, 2 or 3.
-            KeyCode::Char(d) if d.is_ascii_digit() && d != '0' => {
-                let i = d as usize - '1' as usize;
-                if i <= most {
-                    s.selected_button = i;
-                    chose(s, Some(i));
-                }
+    let asked = asks_first(s);
+    if let Some(c) = s.choice.as_mut().filter(|_| asked) {
+        match c.key(k) {
+            Step::Done(answer) => {
+                chose(s, answer);
+                return;
             }
+            Step::Stay => return,
+            Step::Other => {}
+        }
+        match k.code {
             KeyCode::PageUp if s.choice_max_scroll > 0 => {
                 s.choice_scroll = s.choice_scroll.min(s.choice_max_scroll).saturating_sub(s.choice_visible.max(1))
             }
@@ -3659,13 +3722,6 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<UserInput>>, cancel: &A
             }
             KeyCode::PageUp => scroll(s, -(s.hits.transcript.height as isize - 2)),
             KeyCode::PageDown => scroll(s, s.hits.transcript.height as isize - 2),
-            KeyCode::Enter => {
-                let i = s.selected_button.min(most);
-                chose(s, Some(i))
-            }
-            // Declining is an answer too: the model is told to decide for itself rather than left waiting.
-            KeyCode::Esc => chose(s, None),
-            KeyCode::Char('c') if ctrl => chose(s, None),
             _ => {}
         }
         return;
@@ -4550,7 +4606,7 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<UserInput>>, cancel: Arc<A
             // Mail that arrived goes to the model, but only while this conversation is free: never into the
             // middle of an answer, a question waiting to be answered, or anything else holding the loop. It
             // waits here until then rather than being dropped.
-            if !s.delivering.is_empty() && !s.busy && s.question.is_none() && s.choice.is_none() && s.sessions.is_none() {
+            if !s.delivering.is_empty() && !s.busy && s.question.is_none() && s.choice.as_ref().is_none_or(Asked::is_late) && s.sessions.is_none() {
                 for message in std::mem::take(&mut s.delivering) {
                     let _ = lines.send(Some(UserInput::keyboard(message)));
                 }
@@ -4623,8 +4679,12 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<UserInput>>, cancel: Arc<A
                 Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => key(&mut s, k, &lines, &cancel),
                 Ok(Event::Mouse(m)) => mouse(&mut s, m, &lines),
                 Ok(Event::Paste(text)) => {
+                    let asked = asks_first(&s);
                     if let Some((picker, _)) = &mut s.sessions {
                         picker.paste(&text);
+                    } else if let Some(c) = s.choice.as_mut().filter(|_| asked) {
+                        c.paste(&text);
+                        s.changed();
                     } else if s.question.is_none() {
                         delete_input_selection(&mut s);
                         insert(&mut s, &text);
@@ -4782,7 +4842,7 @@ mod tests {
         let question = "Should I file sanitized issues and push fixes publicly to the repository for audit \
             20261222-181826-4aaf, or keep the report local? This is the last sentence marker.";
         let mut s = State::empty();
-        s.choice = Some(Choice { text: question.into(), options: vec!["Yes, publish".into(), "No, keep local".into()], answer: tx });
+        s.choice = Some(Asked::plain(question, vec!["Yes, publish".into(), "No, keep local".into()], tx));
         let (w, h) = (60u16, 24u16);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         terminal.draw(|f| draw(f, &mut s, 0)).unwrap();
@@ -4877,11 +4937,7 @@ mod tests {
     fn a_long_question_scrolls_while_options_stay_on_screen() {
         let (tx, _rx) = channel();
         let mut s = State::empty();
-        s.choice = Some(Choice {
-            text: format!("{} FINAL_MARKER", "a long question that keeps going ".repeat(20)),
-            options: vec!["Yes, publish".into(), "No, keep local".into()],
-            answer: tx,
-        });
+        s.choice = Some(Asked::plain(&format!("{} FINAL_MARKER", "a long question that keeps going ".repeat(20)), vec!["Yes, publish".into(), "No, keep local".into()], tx));
         let (w, h) = (40u16, 16u16);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         let screen = |s: &mut State, terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>| -> String {
@@ -4911,7 +4967,7 @@ mod tests {
     fn page_keys_scroll_the_transcript_when_the_question_fits() {
         let (tx, _rx) = channel();
         let mut s = State::empty();
-        s.choice = Some(Choice { text: "Short?".into(), options: vec!["Yes".into(), "No".into()], answer: tx });
+        s.choice = Some(Asked::plain("Short?", vec!["Yes".into(), "No".into()], tx));
         let (w, h) = (40u16, 16u16);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         terminal.draw(|f| draw(f, &mut s, 0)).unwrap();
@@ -4923,6 +4979,38 @@ mod tests {
         key(&mut s, KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), &lines, &cancel);
         assert!(s.top.is_some(), "PageUp still scrolls the conversation behind a short question");
         assert_eq!(s.choice_scroll, 0);
+    }
+
+    /// The work goes on without an answer, and the answer still reaches the model when it comes: in the middle of its
+    /// work, or as the next message when it is done.
+    #[test]
+    fn a_late_answer_is_sent_as_a_message_and_a_permission_prompt_comes_first() {
+        let q = Wanted { text: "Which name?".into(), options: vec!["alpha".into(), "beta".into()], ..Default::default() };
+        let (lines, _rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let press = |s: &mut State, c: char| key(s, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &lines, &cancel);
+        for busy in [true, false] {
+            let mut s = State::empty();
+            s.busy = busy;
+            let (tx, _rx) = channel();
+            put_question(&mut s, Asked::new(&q, Some(Duration::ZERO), tx));
+            assert!(s.choice.as_mut().unwrap().give_up());
+            // A newer question comes on top, and the open one is back after it.
+            let (tx, newer) = channel();
+            put_question(&mut s, Asked::plain("Install?", vec!["Yes".into(), "No".into()], tx));
+            press(&mut s, '1');
+            assert_eq!(newer.try_recv(), Ok(Answer::Said("Yes".into())));
+            assert!(s.choice.as_ref().is_some_and(|c| c.text == "Which name?"));
+            // A command waits for permission: its keys are not taken by the question nobody waits for.
+            let (tx, allowed) = channel();
+            s.question = Some(Question { name: "bash".into(), summary: "make".into(), reason: String::new(), answer: tx, once: false });
+            press(&mut s, 'y');
+            assert_eq!(allowed.try_recv(), Ok(Approval::Once));
+            press(&mut s, '2');
+            let sent = if busy { &s.steering } else { &s.delivering };
+            assert_eq!(sent, &["My answer to your question \"Which name?\": beta"]);
+            assert!(s.choice.is_none());
+        }
     }
 
     #[test]
@@ -4998,11 +5086,7 @@ mod tests {
     fn wide_characters_wrap_by_display_width_in_the_choice_box() {
         let (tx, _rx) = channel();
         let mut s = State::empty();
-        s.choice = Some(Choice {
-            text: format!("{} END", "这是一个很长的问题，用来检查宽字符换行是否按显示列计算。".repeat(3)),
-            options: vec!["Yes".into(), "No".into()],
-            answer: tx,
-        });
+        s.choice = Some(Asked::plain(&format!("{} END", "这是一个很长的问题，用来检查宽字符换行是否按显示列计算。".repeat(3)), vec!["Yes".into(), "No".into()], tx));
         let (w, h) = (30u16, 20u16);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         terminal.draw(|f| draw(f, &mut s, 0)).unwrap();

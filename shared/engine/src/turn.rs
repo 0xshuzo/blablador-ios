@@ -30,6 +30,31 @@ pub enum Approval {
     No,
 }
 
+/// A question the model puts to the user.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Question {
+    pub text: String,
+    /// The answers to pick from; none when only words can answer it.
+    pub options: Vec<String>,
+    /// More than one may be picked.
+    pub several: bool,
+    /// What depends on the answer must not happen without it (it cannot be undone, or only the user can know).
+    pub must_answer: bool,
+}
+
+/// What came of a question.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    /// The options picked, or the user's own words.
+    Said(String),
+    /// The user left it to the model.
+    Yours,
+    /// Nobody answered in time. The question stays open, and an answer arrives as a message.
+    Later,
+    /// There is nobody to ask here.
+    Nobody,
+}
+
 /// What the user sees while a turn runs.
 pub trait Events {
     fn text(&mut self, text: &str);
@@ -54,9 +79,9 @@ pub trait Events {
     fn discard_reply(&mut self) {}
     /// A new model reply is about to start streaming; hosts that track per-reply state reset it here.
     fn start_reply(&mut self) {}
-    /// Puts a question with a few options to the user and waits. None where there is nobody to ask.
-    fn choose(&mut self, _question: &str, _options: &[String]) -> Option<String> {
-        None
+    /// Puts a question to the user and waits, for as long as the host lets it hold up the work.
+    fn ask_user(&mut self, _question: &Question) -> Answer {
+        Answer::Nobody
     }
 }
 
