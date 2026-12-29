@@ -201,24 +201,80 @@ fn read_log_bytes(path: &Path) -> Vec<u8> {
     out
 }
 
-/// Reads a child's output pipe and appends each received chunk as a sealed record; bytes are kept losslessly,
-/// including partial UTF-16 code units and binary output, and the reader concatenates them in order.
-fn pump_log<R: Read + Send + 'static>(mut reader: R, log: Arc<Mutex<std::fs::File>>) {
-    std::thread::spawn(move || {
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let line = sealed_log_line(&chunk[..n]);
-                    if let Ok(mut file) = log.lock() {
-                        let _ = file.write_all(line.as_bytes());
-                        let _ = file.write_all(b"\n");
-                        let _ = file.flush();
-                    }
-                }
-            }
+#[cfg(unix)]
+type PipeEnd = std::os::fd::OwnedFd;
+#[cfg(windows)]
+type PipeEnd = std::os::windows::io::OwnedHandle;
+
+/// The argument that makes bla the process that goes on writing a job's log once the bla that started the job is gone.
+pub const LOG_ARG: &str = "__log";
+
+#[cfg(unix)]
+fn second_end(pipe: &impl std::os::fd::AsFd) -> Option<PipeEnd> {
+    pipe.as_fd().try_clone_to_owned().ok()
+}
+#[cfg(windows)]
+fn second_end(pipe: &impl std::os::windows::io::AsHandle) -> Option<PipeEnd> {
+    pipe.as_handle().try_clone_to_owned().ok()
+}
+
+/// A second hold on a child's output pipe, to hand to another process. The child is killed by what it prints next once
+/// nobody holds the reading end.
+#[derive(Default)]
+struct Pipe {
+    end: Option<PipeEnd>,
+    /// Another process reads it now.
+    handed: bool,
+}
+
+impl Pipe {
+    /// Gives the pipe to a bla that only writes the log, until the job closes it.
+    fn hand_over(&mut self, log: &Path) {
+        let (Some(end), Some(exe)) = (self.end.take(), util::own_exe()) else { return };
+        let mut cmd = Command::new(exe);
+        cmd.arg(LOG_ARG).arg(log).current_dir(log_dir()).stdin(Stdio::from(end)).stdout(Stdio::null()).stderr(Stdio::null());
+        util::strip_identity(&mut cmd);
+        // Not in bla's own group: what ends that must not end this.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        self.handed = cmd.spawn().is_ok();
+    }
+}
+
+/// Appends each chunk that arrives as a sealed record; bytes are kept losslessly, including partial UTF-16 code units and
+/// binary output, and the reader concatenates them in order. `keep` writes one and says whether to go on.
+fn copy_log(mut reader: impl Read, mut keep: impl FnMut(&str) -> bool) {
+    let mut chunk = [0u8; 64 * 1024];
+    while let Ok(n) = reader.read(&mut chunk) {
+        if n == 0 || !keep(&format!("{}\n", sealed_log_line(&chunk[..n]))) {
+            break;
         }
+    }
+}
+
+/// Reads a child's output pipe into its log, until it ends or another process has taken over.
+fn pump_log(reader: impl Read + Send + 'static, log: Arc<Mutex<std::fs::File>>, pipe: Arc<Mutex<Pipe>>) {
+    std::thread::spawn(move || {
+        copy_log(reader, |line| {
+            if let Ok(mut file) = log.lock() {
+                let _ = file.write_all(line.as_bytes());
+                let _ = file.flush();
+            }
+            !pipe.lock().unwrap().handed
+        });
+        pipe.lock().unwrap().end = None;
+    });
+}
+
+/// `bla __log FILE`: writes what comes in on standard input to a job's log.
+pub fn keep_log(path: &Path) {
+    // Opened each time: another bla may have put a sealed copy in its place meanwhile. A log that cannot be written is no
+    // reason to stop reading, which would end the job.
+    copy_log(std::io::stdin(), |line| {
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
+            let _ = file.write_all(line.as_bytes());
+        }
+        true
     });
 }
 
@@ -324,6 +380,8 @@ struct Job {
     tell: Option<String>,
     /// Where its output is kept, so a result outlives the session that started it.
     log: Option<PathBuf>,
+    /// Its output pipes, to hand on if it is left running.
+    pipes: Vec<Arc<Mutex<Pipe>>>,
     /// Left running on purpose when this session ended, so it is not stopped with the rest.
     detached: bool,
     code: Option<Option<i32>>,
@@ -751,6 +809,7 @@ impl Jobs {
             agent,
             tell: None,
             log: None,
+            pipes: Vec::new(),
             code: None,
             detached: false,
             dir: None,
@@ -780,13 +839,10 @@ impl Jobs {
     }
 
     fn start_shell_inner(&self, command: &str, shown: &str, name: Option<&str>, cwd: &Path, sort: Sort) -> Result<usize, String> {
-        // Its output goes straight to a file, not down a pipe to bla.
-        //
-        // This is what makes "leave it running" true. With pipes, the moment bla exits the read ends close,
-        // and the next thing the job prints kills it with SIGPIPE — so the jobs the feature exists for, dev
-        // servers and watchers and test runs, were exactly the ones that died. Writing to a file, the job
-        // depends on nothing of ours, and the file is also the record: a result outlives the session that
-        // asked for it, which is the other half of letting something run on its own.
+        // Its output goes down a pipe to bla, which seals it into a file: the record, which outlives the session that
+        // asked for it. A job left running at the end needs somebody else to read that pipe: the moment nobody does, the
+        // next thing it prints kills it with SIGPIPE, and dev servers, watchers and test runs are what this is for. So the
+        // pipe is then handed to a small bla of its own ([`Pipe::hand_over`]).
         let root = crate::registry::root().unwrap_or_else(|| "local".into());
         let (y, mo, d, h, mi, sec) = crate::util::utc_now();
         // Named so two jobs started in the same second cannot share a file and report each other's output.
@@ -823,11 +879,16 @@ impl Jobs {
             cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|e| format!("could not start the shell: {e}"))?;
+        let mut pipes = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            pump_log(stdout, writing.clone());
+            let pipe = Arc::new(Mutex::new(Pipe { end: second_end(&stdout), handed: false }));
+            pipes.push(pipe.clone());
+            pump_log(stdout, writing.clone(), pipe);
         }
         if let Some(stderr) = child.stderr.take() {
-            pump_log(stderr, writing.clone());
+            let pipe = Arc::new(Mutex::new(Pipe { end: second_end(&stderr), handed: false }));
+            pipes.push(pipe.clone());
+            pump_log(stderr, writing.clone(), pipe);
         }
         #[cfg(not(windows))]
         if let Some(mut stdin) = child.stdin.take() {
@@ -836,6 +897,7 @@ impl Jobs {
         let id = self.add(name, shown, sort, Body::Child(child), Arc::new(Mutex::new(Buffer::default())), None);
         if let Some(job) = self.list.lock().unwrap().iter_mut().find(|j| j.id == id) {
             job.log = Some(log);
+            job.pipes = pipes;
         }
         Ok(id)
     }
@@ -1088,6 +1150,9 @@ impl Jobs {
         for job in self.list.lock().unwrap().iter_mut() {
             if job.running() && job.sort == Sort::Shell {
                 job.detached = true;
+                if let Some(log) = &job.log {
+                    job.pipes.iter().for_each(|p| p.lock().unwrap().hand_over(log));
+                }
                 let pid = match &job.body {
                     Body::Child(child) => Some(child.id()),
                     Body::Work(_) => None,
@@ -1514,6 +1579,37 @@ mod tests {
         assert!(jobs.all().iter().any(|j| j.id == shell && j.running), "the command the user kept is still going");
         let _ = settle(&jobs, agent);
         let _ = jobs.kill(shell);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a job prints lands in its log also when another process reads the pipe, and a pipe that ended is let go.
+    #[test]
+    fn a_pipe_handed_on_is_read_by_the_other_and_let_go_at_the_end() {
+        if cfg!(windows) {
+            return;
+        }
+        let jobs = Jobs::default();
+        let dir = std::env::temp_dir().join(format!("bla-jobs-pipe-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = jobs.start_shell("echo first; while [ ! -e go ]; do sleep 0.05; done; echo second; echo third", None, &dir).unwrap();
+        let wait = |ok: &dyn Fn() -> bool| (0..200).any(|_| ok() || { std::thread::sleep(Duration::from_millis(20)); false });
+        assert!(wait(&|| jobs.peek(id, 9).is_some_and(|t| t.contains("first"))));
+        // As at the end of a session, with this process standing in for the one that takes over.
+        let (end, log) = {
+            let list = jobs.list.lock().unwrap();
+            let job = list.iter().find(|j| j.id == id).unwrap();
+            let mut pipe = job.pipes[0].lock().unwrap();
+            pipe.handed = true;
+            (pipe.end.take().unwrap(), job.log.clone().unwrap())
+        };
+        std::fs::write(dir.join("go"), "").unwrap();
+        let mut said = String::new();
+        let _ = std::fs::File::from(end).read_to_string(&mut said);
+        let kept = String::from_utf8_lossy(&read_log_bytes(&log)).to_string();
+        for word in ["second", "third"] {
+            assert_eq!(said.lines().chain(kept.lines()).filter(|l| *l == word).count(), 1, "{word}, once: {said:?} {kept:?}");
+        }
+        assert!(wait(&|| jobs.list.lock().unwrap()[0].pipes.iter().all(|p| p.lock().unwrap().end.is_none())), "both are let go");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

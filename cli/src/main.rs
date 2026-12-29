@@ -234,6 +234,12 @@ fn main() {
     if take_no_keyring(&mut argv) {
         std::env::set_var("BLABLADOR_NO_KEYRING", "1");
     }
+    // Started by a bla that is closing, for a command it leaves running.
+    if let [first, log] = argv.as_slice() {
+        if first == jobs::LOG_ARG {
+            return jobs::keep_log(std::path::Path::new(log));
+        }
+    }
     // The old Swift bla was started with --cli; accept and ignore it.
     let mut argv: Vec<String> = argv.into_iter().filter(|a| a != "--cli").collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
