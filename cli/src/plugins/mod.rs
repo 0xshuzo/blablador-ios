@@ -57,7 +57,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("processes", "/jobs, the page of everything running, and /audit"),
     ("lean", "Lean 4 tools: compile against Mathlib, try tactics, search Mathlib, print axioms; /lean setup installs Lean and Mathlib"),
     ("mcp", "MCP servers from ~/.bla/mcp.json and a trusted project's .mcp.json, as tools"),
-    ("checkpoints", "Keeps files as they were before each turn; /undo restores them"),
+    ("checkpoints", "Keeps what bla changes in the project's files, so /tree and /undo can put them back"),
     ("tools", "Sends only the core tools; enable_tools and /tools turn on the rest: images, Lean, timers, tasks, MCP servers and more"),
     ("compaction", "Summarises long conversations so they fit the model's context"),
 ];

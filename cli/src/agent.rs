@@ -47,6 +47,8 @@ pub struct Agent {
     /// This conversation's own entry in the agent registry, so its spending is counted beside its children's.
     /// A bridge that is not a registered agent leaves it unset.
     pub registered: Option<Arc<Mutex<crate::registry::Handle>>>,
+    /// Records what bla does to the project's files, for `/tree` and `/undo`. Only in a conversation somebody can go back in.
+    pub files: Option<crate::snapshots::Files>,
     system: Option<String>,
     always: HashSet<String>,
     turn: usize,
@@ -135,6 +137,7 @@ impl Agent {
             name_model: true,
             naming: None,
             registered: None,
+            files: None,
             system: None,
             always: HashSet::new(),
             turn: 0,
@@ -149,6 +152,8 @@ impl Agent {
         if let Some(groups) = self.host.groups() {
             groups.on_for_history(&self.session.messages);
         }
+        self.files = (self.interactive && self.host.plugins.iter().any(|p| p.name() == "checkpoints"))
+            .then(|| crate::snapshots::Files::open(&self.session.cwd, &self.session.id));
         let ps = self.plugin_session();
         self.host.session_start(&ps);
         self.build_system();
@@ -321,6 +326,7 @@ impl Agent {
             spoken: self.spoken,
             voice_off: &mut self.voice_off,
             registered: self.registered.as_ref(),
+            files: self.files.as_mut(),
             provider: provider.as_ref(),
             model: &model,
             meter: &mut meter,
@@ -328,6 +334,10 @@ impl Agent {
         };
         let mut events = UiEvents(ui);
         let result = blablador_engine::turn::run(&settings, &mut seat, &mut events);
+        seat.note_files();
+        if let Some(files) = seat.files {
+            files.turn_over();
+        }
         let ui = events.0;
         // Written however the turn ended, also when the user stopped it: only a bla that died leaves it out.
         self.session.turn_ended();
@@ -479,6 +489,7 @@ struct Seat<'a> {
     spoken: bool,
     voice_off: &'a mut bool,
     registered: Option<&'a Arc<Mutex<crate::registry::Handle>>>,
+    files: Option<&'a mut crate::snapshots::Files>,
     provider: &'a dyn Provider,
     model: &'a str,
     meter: &'a mut crate::speed::Meter,
@@ -495,6 +506,13 @@ impl Seat<'_> {
             measured: self.session.anchor(self.model).0,
             measured_at: self.session.usage_at,
             window: None,
+        }
+    }
+
+    /// Notes what the tools since the last step did to the project's files, at the point of the conversation where they did.
+    fn note_files(&mut self) {
+        if let Some((from, to)) = self.files.as_mut().and_then(|f| f.after()) {
+            self.session.files_changed(from, to);
         }
     }
 
@@ -575,6 +593,7 @@ impl Harness for Seat<'_> {
     }
 
     fn before_request(&mut self) {
+        self.note_files();
         // Anything said to this agent since the last step. An agent that never looks at its mailbox is
         // one you cannot talk to: a message sent to a running worker sat there until it exited, while the
         // sender was told it "reads its messages between turns". Now it does.
@@ -649,6 +668,10 @@ impl Harness for Seat<'_> {
     }
 
     fn tool_started(&mut self, tool: &dyn Tool, args: &Value) {
+        if let (Some(files), kind @ (Kind::Write | Kind::Exec)) = (self.files.as_mut(), tool.kind(args)) {
+            let writes = tool.subject(args).filter(|_| kind == Kind::Write).map(|s| crate::util::resolve(&self.session.shell_cwd, &s));
+            files.before(writes.as_deref());
+        }
         let ps = self.plugin_session();
         self.host.event(&ps, &Event::ToolStart { name: tool.name(), args });
     }

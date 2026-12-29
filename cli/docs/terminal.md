@@ -62,7 +62,7 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | --- | --- |
 | Start fresh or return to a conversation | `/new`, `/resume` (a picker, or `/resume ID`); `bla sessions` prints the list for scripts, `bla sessions --delete ID…` or `--delete-all` removes saved sessions |
 | Name the session | A new chat is named from its first message by a fast model (`titleModel`, `alias-fast` on Blablador), shown on the input box at once. `/rename NAME` names it yourself, `/rename --reset` goes back to the first message |
-| Go back and try another way | `/tree` shows every branch of the session, the current one first. ↑/↓ move, ←/→ page, Ctrl+←/→ (or Alt+←/→, Option+←/→ on a Mac) step through your messages and branch starts and fold a branch, Enter carries on from the chosen point (a message of yours comes back into the message box to edit and send as a new branch), Ctrl+X copies, Shift+L labels a point, Shift+T shows when, typing searches, Ctrl+D/T/U/L/A filter (default, no tools, your messages, labelled, everything) and Ctrl+O cycles them. Nothing is deleted: every branch stays in the session's log |
+| Go back and try another way | `/tree` shows every branch of the session, the current one first. ↑/↓ move, ←/→ page, Ctrl+←/→ (or Alt+←/→, Option+←/→ on a Mac) step through your messages and branch starts and fold a branch, Enter carries on from the chosen point (a message of yours comes back into the message box to edit and send as a new branch), Ctrl+X copies, Shift+L labels a point, Shift+T shows when, typing searches, Ctrl+D/T/U/L/A filter (default, no tools, your messages, labelled, everything) and Ctrl+O cycles them. Nothing is deleted: every branch stays in the session's log. When bla changed files since that point, it asks [what should go back](#going-back): the chat, the files or both |
 | See where the session stands | `/status` (session ID, agent ID, model, context and permissions, and on Blablador's own endpoint the account's group, such as internal or external, which sets each model's requests a minute), `/context` (how full the window is) |
 | See or change settings | `/config` — each setting and which file it came from; `/autocompact` opens the window size directly |
 | See what has been spent | `/usage` (this session, and the rate limits bla has run into), `/stats` (a calendar of active days, and tokens a day by model) |
@@ -75,7 +75,8 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | Start a task and check its plan | `/goal TEXT`, `/plan`, `/tasks`, `/goal clear` |
 | Put a team or a recipe on a task | `/skills` lists skills and recipes; `/NAME TASK` runs one, `/a /b TASK` several; add `/swarm` to ask for a team (`/swarm TASK`, `/review /swarm TASK`); `/jobs` shows a team and `k` stops it; `/agents` lists the agent types. See [teams](plugins.md#teams) and [recipes](plugins.md#recipes) |
 | Ask the Clef decision model | `/decide`, then follow the prompts. Press Enter on an empty line to finish. |
-| Restore files changed by the last turn | `/undo` for checkpointed edits |
+| Go back one step | `/undo` takes back your last message and, if you like, [what bla changed in the files](#going-back) since |
+| Try something else without losing this | `/fork [NAME]` carries on in a copy of the conversation. The original stays as it is, under `/resume` |
 | Summarize older messages | `/compact` |
 | Ask something on the side | `/btw QUESTION` — answered from the conversation, and kept out of it, so it costs nothing later |
 | Report a problem or suggest something | `/feedback` opens a GitHub issue with your version and platform filled in |
@@ -105,6 +106,20 @@ set (the model, endpoint, rules, plugins, environment and the files settings com
 
 `/context` prints its page instead of opening a window, so it can be used in a script without anything
 waiting for a key.
+
+### Going back
+
+`/tree` and `/undo` go back in the conversation. When bla changed files after that point, it lists them and asks whether to
+put back the chat and the files, only the chat, or only the files. Going forward again in `/tree` brings the changes back.
+
+- In a Git project this covers whatever bla's tools and commands did to files that Git does not ignore. Elsewhere it covers
+  the files bla's own `write` and `edit` changed.
+- What you changed yourself stays. When you changed a file after bla did, bla names it before you decide.
+- Not covered: files over 10 MB, files outside the project, and what helpers and teams changed. Effects outside the files,
+  such as a sent request or a pushed commit, cannot be taken back.
+- It works after a restart too. bla keeps the earlier versions in `~/.bla/snapshots/`, not in your repository, and drops them
+  30 days after the last change or when you delete the session. Without `git`, `/undo` puts back only the last edits made
+  with bla's own tools, and only until bla closes.
 
 ### When bla asks you something
 

@@ -92,9 +92,10 @@ test executable. A missing file falls back to normal discovery.
 
 [Session files](../../cli/src/session.rs) are append-only logs in `BLA_HOME/sessions/<id>.jsonl`. The header
 records the folder, the model and, for new sessions, the Git branch. Older logs have no branch, and the CLI
-shows none rather than guessing. Five kinds of line are not messages: `replace` (a compaction), `usage`
+shows none rather than guessing. Six kinds of line are not messages: `replace` (a compaction), `usage`
 (the model and prompt size of the last request, which a `replace` clears), `leaf`, `label`, and `turn`, which marks where
-each turn starts and ends, so that a log cut off inside one shows that bla died at work. The log is a
+each turn starts and ends, so that a log cut off inside one shows that bla died at work, and `files`, which
+notes a change bla made to the project's files (see `snapshots/` below). The log is a
 tree: each message and `replace` has an `id` and a `parent`, `leaf` records where `/tree` moved the
 conversation to, and `label` names a point. The model gets the path from that point back to the root or the
 nearest `replace`; abandoned branches stay in the file. A line without `parent` follows the one before it, so
@@ -131,6 +132,7 @@ same id. What `BLA_HOME/agents/` adds is everything *about* it.
 | `agents/<id>/inbox.jsonl` | Its mailbox. [Messages](../../cli/src/plugins/messages.rs) are appended by whoever sends one, including the completion of a job or an agent it started; `inbox.read` beside it is the byte cursor, so a restart does not replay what was already delivered and a torn last line is not half-read. |
 | `agents/<id>/output.txt` | A helper's whole report when it is longer than 1,500 characters. The mailbox message has its first lines and this path. |
 | `agents/<id>/artifacts/` | [Results too long to say](../../cli/docs/plugins.md#results-too-long-to-say). Writing is narrow, reading is broad. |
+| `snapshots/<project key>/` | [Earlier versions](../../cli/src/snapshots.rs) of the files bla changed in a project: a Git repository of bla's own, one `refs/bla/<session>` for each session. File contents are **not sealed**, unlike the session log; only this user can open the folder. Files that look like credentials are left out unless bla's own tools change them. Dropped after 30 days or with the session. |
 | `jobs/<root>-<when>-<hex>.log` | A command's output. bla reads it from a pipe and seals it piece by piece with the storage key. So the output needs a living bla: a job left running after bla exits has nobody to read it, and is ended by its next write. Named per tree and second with a random tail, so two jobs cannot report each other's output. |
 | `left-running.jsonl` | What an earlier session was asked to leave running, so the next one in that folder can say so. A record only — those processes belong to no session now. |
 | `work/audit/<id>/`, before that `audits/<id>/` | An [audit](../../cli/src/audit.rs): `state.json`, `running` (the pid while it runs), `owner` (the chat that started it, which alone follows it), `events`, `outputs.jsonl`, the model jobs' logs and the report. Both apps read both places. |
