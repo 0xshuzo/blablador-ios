@@ -140,18 +140,21 @@ Other safeguards:
   `*.key`…), bla's and the apps' own (`~/.bla/.apikey`, `telegram.json`, `mcp.json`, the desktop's `.apiKey` and
   `.storageKey`) and shell history, which holds every key ever typed at a prompt. A symlink is judged by where it
   leads, not by its name.
+- **Writing outside the project:** a shell redirection (`>`, `>>`) or `tee` to a file outside the project and the
+  temporary folder asks first.
 - **Private files:** `~/.bla` (or `BLA_HOME`) is narrowed to `0700` at every start, so nothing in it is readable
   by other users, whatever its own mode. Sessions, the prompt history, `voice.log`, `telegram.json`, `mcp.json`
   and the key file are created `0600`, and an existing file is narrowed before it is written to (no effect on
   Windows, where the files inherit your profile's permissions). Sessions, the prompt history and the names `/rename` saves
-  are sealed with AES-256-GCM in the desktop app's `BLA1` format, under the same key (keyring entry `storageKey`, else `~/.bla/.storageKey`), so a file written by one is read by the other; session logs are sealed line by line. Without a usable key they are written as plain text rather than not at all. `bla sessions --delete ID…` or `--delete-all` removes them.
+  are sealed with AES-256-GCM in the desktop app's `BLA1` format, under the same key (keyring entry `storageKey`, else `~/.bla/.storageKey`), so a file written by one is read by the other; session logs and the logs of background jobs are sealed line by line. Without a usable key they are written as plain text rather than not at all. `bla sessions --delete ID…` or `--delete-all` removes them.
 - **Voice log:** with `BLA_VOICE_LOG=1`, `/voice` writes what was heard and said to `~/.bla/voice.log`, for
   looking into a turn that went wrong. It is off by default and starts again after 1 MB, keeping the previous
   one as `voice.log.1`.
 
 ## Settings and trust
 
-`~/.bla/settings.json`, then the project's `.bla/settings.json`. A repository you cloned shouldn't be able to run
+`~/.bla/settings.json`, then the project's `.bla/settings.json`. The environment variables `BLABLADOR_MODEL` and
+`BLABLADOR_ENDPOINT` win over both files, and `-m` wins over `BLABLADOR_MODEL`. A repository you cloned shouldn't be able to run
 code on your machine, so until you run `bla trust` in it, only its `model`, `effort` and its `deny`/`ask` rules
 are read. Its hooks, plugins, skills, agent types, recipes, allow rules and endpoint are ignored.
 Its `AGENTS.md` and `CLAUDE.md` reach the model as notes about the project, not as instructions.
@@ -171,13 +174,13 @@ the settings below that are lists rather than choices, are edited by hand.
 | `goalMaxSteps` | model requests for one message that works on a `/goal`, which settles it with `goal_status` rather than running out (1000) |
 | `autoCompact` | summarise the conversation before it outgrows the window (`true`) |
 | `autoCompactWindow` | the budget it may fill, in **tokens**, or `"auto"` to follow whichever model is in use (`"auto"`) |
-| `autoCompactRatio` | what `auto` means: this share of the model's own window, the rest being room for the system prompt, the tools and the reply (`0.75`). Old tool outputs are cleared first; the conversation is summarised only if that is not enough |
+| `autoCompactRatio` | what `auto` means: this share of the model's own window, the rest being room for the system prompt, the tools and the reply (`0.75`). The limit is lower when the model needs more room for its reply. Old tool outputs are cleared first; the conversation is summarised only if that is not enough |
 | `modelInPrompt` | tell the model which model it is, in the system prompt, again after each `/model` (`true`; `false` leaves the prompt as it was before) |
 | `onModelSwitch` | when a switch leaves the conversation too big for the new model: `"trunc"` drops the oldest messages, `"compact"` summarises them into one. Both say what they did, and the session log keeps everything either way (`"trunc"`) |
 | `maxAgents` | agents alive at once, this conversation included (8). The real governor is requests a minute, which is why this is a setting: many small fast workers and a couple of strong ones draw on different models' limits |
 | `maxAgentDepth` | how far agents may nest (3). 1 lets only this conversation start agents; 2 lets those start their own. `maxAgents` still caps how many are alive at once, however deep |
 | `teamStart` | who starts a team: `user` (only a typed `/swarm`, one team each time) or `auto` (the model may also start one team by itself for each message; the permission mode still asks first unless it is yolo) |
-| `toolGroups` | tool groups sent from the start of every session: `images`, `audio`, `models`, `lean`, `timers`, `messages`, `teams`, `artifacts`, `chats`, or `all`. Empty, the default: only the core tools; the rest come on when you type `/tools on NAME`, use a command that needs them (`/cron`, `/lean`, `/swarm`) or the model calls `enable_tools` |
+| `toolGroups` | tool groups sent from the start of every session: `images`, `audio`, `models`, `lean`, `timers`, `messages`, `teams`, `artifacts`, `chats`, `codemode`, `verify`, or `all`. Empty, the default: only the core tools; the rest come on when you type `/tools on NAME`, use a command that needs them (`/cron`, `/lean`, `/swarm`) or the model calls `enable_tools` |
 | `perModel` | how many requests a team (across its whole tree of sub-teams) sends to one model at once (`0`, no limit of bla's own). A rate limit (HTTP 429) still drops that model to one at a time until it answers again, so your account's limit decides. An audit sends 2 to each model unless this is set. More agents at once also need `maxAgents` raised. Read when a team or audit starts |
 | `teamBudget` | the most requests one team may spend, its sub-teams included (`0`, no limit: it runs until its work is done or you stop it in `/jobs`). A recipe's own `budget` counts too, and the smaller applies. Read when a team starts |
 | `teamVoters` | how many reviewers must accept a team's unit that no program can check, a vote (2; at least 1). They run on the unit's models, as its worker does, one model again when its list is shorter. A recipe's `voters` or a unit's `vote:N` may ask for more, never fewer, so a package cannot lower it. Read when a team starts |
@@ -186,6 +189,7 @@ the settings below that are lists rather than choices, are edited by hand.
 | `previewLines` | how many lines of something long are shown before the rest is folded away — a tool's output, an agent's answer, a message from another session (3). Raise it when you would rather see more without clicking |
 | `compactAt` | **superseded** by `autoCompactWindow`. It counted bytes and ignored the model, so the same number meant "never compact" on a small model and "compact constantly" on a large one. Still read, and converted as the bytes it was |
 | `permissions` | above |
+| `trustedProjects` | the projects `bla trust` has trusted. Remove a folder to stop trusting it; a project's own settings cannot set it |
 | `hooks` | [Hook events](plugins.md#hooks) |
 | `plugins` | `{"disabled": ["memory"], "external": [{"name": "x", "command": ["python3", "x.py"]}]}` |
 | `packages`, `skills`, `agentTypes`, `mcpServers` | `{"disabled": ["name"]}`: what `/plugins` has turned off. Built-in skills, recipes and agent types stay on |
@@ -269,6 +273,8 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
   `BLA_REPEAT_GUARD_OBSERVE=1` only logs what it would do.
 - `BLA_ANOMALY_OBSERVE=1` and `BLA_REPEAT_GUARD_OBSERVE=1` only log what those guards would do (tag and preview on
   standard error) and leave the reply and the calls alone, for checking for false positives.
+- `BLA_VERIFY_TIMEOUT_MS` (default 45 minutes) and `BLA_VERIFY_MAX_TURNS` (default 100 model requests) limit the
+  reviewer that the `verify` tool group's `AuditSpec` starts.
 - Harness reminders (such as the plan reminder) are sent as mid-history `system` messages; a server that refuses
   that role automatically gets them wrapped in `<system-reminder>` as a user message instead, remembered per model.
 

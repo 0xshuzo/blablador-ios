@@ -11,9 +11,9 @@ description: Choose and run Blablador checks for a change, including the distinc
 2. Select a test that exercises the changed behavior. Verify prerequisites for that target. For Apple source
    work, include the simulator baseline and distinguish `BlabladorCore` tests from compiling the app entry
    point and extension.
-3. For `shared/src` changes, test the library itself plus its affected consumers. For `shared/skills`, check
-   the Swift copy, Android asset link and CLI inclusion. A green `make test-all` alone misses the Rust
-   library's own tests.
+3. For `shared/src`, `shared/engine` and `shared/vault` changes, test that crate itself plus its affected consumers. For `shared/skills`, check
+   the Swift copy, Android asset link and CLI inclusion. A green `make test-all` alone misses the shared
+   crates' own tests.
 4. Use temporary data and fake services. Keep opt-in live tests, installers and publishing out of routine
    checks. If a target is unavailable, run independent checks and report the gap.
 5. For app-to-CLI changes, verify which executable actually runs. A passing CLI test does not refresh

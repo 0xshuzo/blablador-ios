@@ -10,16 +10,20 @@
 | `-e, --effort LEVEL` | thinking: off, low, medium, high, max |
 | `-s, --system TEXT` | extra instructions |
 | `-t, --thinking` | show the thinking in one-shot mode (a chat always shows it, dimmed) |
-| `-c` / `-r [ID, name or search terms]` | Continue the last session here, or resume by ID or exact name. `bla -r` opens a picker of this project's sessions; `--all` shows every project. In the picker Ctrl+A toggles all projects, Ctrl+B filters by Git branch, Ctrl+P previews, Ctrl+R renames and Ctrl+D deletes after a second Ctrl+D. On Mac it also lists [app chats](../../docs/architecture/storage.md#interactive-cli-history-on-mac). |
+| `-c, --continue` / `-r, --resume [ID, name or search terms]` | Continue the last session here, or resume by ID (its first 8 characters are enough) or exact name. `bla -r` opens a picker of this project's sessions; `--all` shows every project. In the picker Ctrl+A toggles all projects, Ctrl+B filters by Git branch, Ctrl+P previews, Ctrl+R renames and Ctrl+D deletes after a second Ctrl+D. On Mac it also lists [app chats](../../docs/architecture/storage.md#interactive-cli-history-on-mac). |
 | `--mode MODE` | default, careful, plan, yolo |
 | `-y, --yes` | approve everything that would ask |
 | `--no-tools` | just answer |
 | `--no-plugin NAME` | turn a plugin off for this run |
 | `--json` | events as JSON lines: text, thinking, tool_start, tool_end, usage, error. With nobody to ask, a command that needs approval is refused (`denied`); with `BLA_JSON_APPROVALS=1` bla sends `approval` and reads one line on stdin: `yes`, `always` or `no` (how the apps' remaining `--json` jobs ask the user) |
 | `--quiet` | no update of bla at the start of a chat |
+| `--no-keyring` | never ask the system keyring; [what that means for the key](configuration.md#the-api-key-and-where-it-lives) |
 | `-l, --models` | list the models |
-| `-v, --version` | the version, and whether a newer one is out (fast: it uses an answer less than six hours old) |
+| `-v, --version` | the version, and whether a newer one is out (fast: a newer version it found is remembered for six hours, "you have the latest" for five minutes) |
 | `--update` | install a newer bla now (same as `bla update`) |
+| `-h, --help` | the options and shell commands |
+
+Formulas the model writes in LaTeX are shown as readable text: `\frac{a}{b}` as a fraction, `\alpha` as α.
 
 In one-shot mode only the answer goes to stdout; tool lines and questions go to stderr, so `bla … > file` works.
 
@@ -30,7 +34,8 @@ In one-shot mode only the answer goes to stdout; tool lines and questions go to 
 | Move through the transcript | Mouse wheel, scroll bar or Page Up and Page Down |
 | Select and copy | Drag over text |
 | Expand a tool call or thinking | Click it, or use Ctrl-O for all |
-| Complete a path | Type `@` and part of the path, then Tab |
+| Complete a path | Type `@` and part of the path, or any path with a `/`, then Tab |
+| Open a web link | Click it, in an answer or in a tool's output |
 | Insert a newline | Shift-Enter or a backslash followed by Enter |
 | Recall an earlier message | Up or Down |
 | Move by a word | Option-Left/Right, Ctrl-Left/Right or Alt-b/f |
@@ -67,7 +72,7 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | View or change approval settings | Shift+Tab cycles the mode, shown under the input box; `/yolo` asks nothing. See [permissions](configuration.md#permissions). |
 | Inspect the agent | `/tools`, `/plugins` (packages, plugins, skills and recipes, agent types, MCP servers, hooks; `/skills`, `/agents` and `/mcp` open their tab), `/memory` |
 | Install and remove | `/plugins install SOURCE` (a GitHub owner/repo, a git URL or a folder; shown and asked first), `/plugins uninstall NAME`, `/plugins update NAME` (its new commits and what they add are shown and asked first) |
-| Start a task and check its plan | `/goal TEXT`, `/plan`, `/goal clear` |
+| Start a task and check its plan | `/goal TEXT`, `/plan`, `/tasks`, `/goal clear` |
 | Put a team or a recipe on a task | `/skills` lists skills and recipes; `/NAME TASK` runs one, `/a /b TASK` several; add `/swarm` to ask for a team (`/swarm TASK`, `/review /swarm TASK`); `/jobs` shows a team and `k` stops it; `/agents` lists the agent types. See [teams](plugins.md#teams) and [recipes](plugins.md#recipes) |
 | Ask the Clef decision model | `/decide`, then follow the prompts. Press Enter on an empty line to finish. |
 | Restore files changed by the last turn | `/undo` for checkpointed edits |

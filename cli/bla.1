@@ -1,4 +1,4 @@
-.TH BLA 1 "December 2026" "bla 3.17" "User Commands"
+.TH BLA 1 "December 2026" "bla 4.2" "User Commands"
 .SH NAME
 bla \- command-line coding agent for the Helmholtz Blablador AI service
 .SH SYNOPSIS
@@ -12,6 +12,12 @@ bla \- command-line coding agent for the Helmholtz Blablador AI service
 .B bla swarm
 .RI [ task ]
 .br
+.B bla telegram
+.RI [ command ]
+.br
+.B bla acp
+.RI [ options ]
+.br
 .B bla audit
 .RI [ PATH ]
 .RI [ options ]
@@ -24,7 +30,10 @@ bla \- command-line coding agent for the Helmholtz Blablador AI service
 asks Helmholtz Blablador, the AI inference service of the J\[:u]lich
 Supercomputing Centre, or any OpenAI\-compatible endpoint, and lets the model
 work in the current folder: it reads, searches, edits and writes files and runs
-commands, asking before it changes anything.
+commands. By default it edits files in that folder without asking, and asks before
+what cannot be undone;
+.B \-\-mode careful
+asks before every change.
 .PP
 With a
 .I question
@@ -77,7 +86,9 @@ hooks, plugins, skills and
 are used.
 .TP
 .B update
-Looks for a newer release. A
+Installs a newer release if there is one;
+.B update \-\-check
+only looks. A
 .B bla
 installed by the system's package manager is never replaced; this only says
 which version is the latest.
@@ -95,6 +106,18 @@ in the chat shows the team and stops it.
 Runs a read\-only security audit of a code base with several models at once:
 map, hunt, verify, judge and report. See
 .BR "bla audit \-\-help" .
+.TP
+.B telegram
+Sets up a Telegram bot and its background service;
+.BR status ,
+.BR start ,
+.B stop
+and
+.B off
+control it.
+.TP
+.B acp
+Speaks the Agent Client Protocol on standard input and output, for apps and editors.
 .TP
 .B serve \-\-telegram
 Answers in a Telegram chat. The chats that may talk to it must be listed with
@@ -117,9 +140,14 @@ Shows the model's thinking.
 .BR \-c ", " \-\-continue
 Continues the last session in this folder.
 .TP
-.BR \-r ", " \-\-resume " \fIID\fR"
-Resumes a session (see
-.BR "bla sessions" ).
+.BR \-r ", " \-\-resume " [\fIID\fR|\fIWORDS\fR]"
+Resumes a session by its ID or exact name. Alone, or with other words, opens a
+picker that searches what was said.
+.TP
+.B \-\-all
+With
+.BR \-\-resume :
+includes every project.
 .TP
 .BI \-\-mode " MODE"
 Permissions:
@@ -154,6 +182,9 @@ or
 A Telegram chat that may talk to it; can be repeated, and at least one is
 required.
 .TP
+.B \-\-telegram\-groups
+Also allows group chats, where everyone in the group can then give orders.
+.TP
 .B \-\-speak
 With
 .BR serve :
@@ -162,11 +193,20 @@ reads the answers aloud as voice notes.
 .B \-\-quiet
 No update check at the start of a chat.
 .TP
+.B \-\-no\-keyring
+Never asks the system keyring: the API key and the key that seals sessions are
+kept in files under
+.IR ~/.bla .
+.TP
 .BR \-l ", " \-\-models
 Lists the models.
 .TP
 .BR \-v ", " \-\-version
-Shows the version.
+Shows the version, and whether a newer one is out.
+.TP
+.B \-\-update
+The same as
+.BR "bla update" .
 .TP
 .BR \-h ", " \-\-help
 Shows a short help.
@@ -185,6 +225,15 @@ runs.
 .TP
 .B BLABLADOR_ENDPOINT
 An OpenAI\-compatible endpoint other than Blablador's.
+.TP
+.B BLABLADOR_MODEL
+The model to use, unless
+.B \-\-model
+names one.
+.TP
+.B BLA_HOME
+A folder to use instead of
+.IR ~/.bla .
 .TP
 .BR BLA_NO_AUTO_UPDATE ", " BLA_NO_UPDATE_CHECK
 Turn off the update check of a

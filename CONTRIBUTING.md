@@ -61,7 +61,7 @@ and `make check` reports tools for several platforms. You only need the tools fo
 | [Android](android/README.md#building) | JDK 17, Android SDK 35, Gradle wrapper | `make apk` | `make test-android` |
 | [bla](cli/README.md#building) | Stable Rust and Cargo, ALSA and D-Bus development headers and pkg-config on Linux | `cargo build --manifest-path cli/Cargo.toml` | `make test-cli` |
 | [Rust desktop](desktop/README.md#building) | Stable Rust and [native libraries](desktop/README.md#building) | `cargo run --manifest-path desktop/Cargo.toml` | `make test-desktop` |
-| Shared Rust library | Stable Rust and Cargo | `cargo check --manifest-path shared/Cargo.toml` | `cargo test --manifest-path shared/Cargo.toml` and affected consumers |
+| Shared Rust [library](shared/AGENTS.md), `engine` and `vault` | Stable Rust and Cargo | `cargo check --manifest-path shared/Cargo.toml` | `cargo test --manifest-path shared/Cargo.toml`, the same for `shared/engine` and `shared/vault`, and affected consumers |
 | [Xbox](xbox/AGENTS.md) | Windows, nightly Rust and `rust-src` | Follow the [UWP build job](.github/workflows/xbox.yml) | Check package launch, controller and keyboard on the target |
 
 ### Apple builds
@@ -100,7 +100,7 @@ first three commands suffice.
 
 - [PR tests](.github/workflows/pr-tests.yml) run Swift unit tests on macOS, Android unit tests and a debug APK
   build, and the shared, CLI and desktop Rust suites on Linux. They also run on pushes to `main`.
-  `make test-all` runs Swift, Android, CLI and desktop tests locally. Run the shared Rust suite separately.
+  `make test-all` runs Swift, Android, CLI and desktop tests locally. Run the three shared Rust suites separately.
 - Prefer fixtures and mock servers. Keep opt-in network checks separate. For example,
   `BLABLADOR_NETWORK_TESTS=1 swift test --filter PythonTests` loads the real Pyodide runtime. Ignored tests
   can call live services. Use isolated data and test credentials.
@@ -129,8 +129,8 @@ Use [build and test](.agents/skills/build-and-test/SKILL.md) to choose checks,
 
 [The bla context plugin](cli/src/plugins/context.rs) walks from the project root to the working directory,
 chooses one instruction file per level and clips each at 40 KiB. [Project skills](cli/src/plugins/skills.rs)
-require a trusted project and are deduplicated by name. Check `/skills` **inside an interactive chat**. A
-one-shot `bla "/skills"` can run before the session has discovered skills.
+require a trusted project and are deduplicated by name. `bla "/skills"` lists what was found, and what was not
+loaded and why.
 
 If your checkout represents symlinks as plain files, open the canonical guides and skills directly. On Windows
 check Git's `core.symlinks` setting and symlink support before cloning.

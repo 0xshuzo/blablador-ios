@@ -1,0 +1,107 @@
+# Inside bla: one message, start to finish
+
+[System map](README.md) · [Commands and processes](agent-engine.md) · [CLI user guide](../../cli/README.md)
+
+bla is a small loop with plugins around it. The loop asks the model, runs the tools it calls and repeats until the
+model answers without a tool. Everything else, including files, the shell, permissions and compaction, is a plugin
+or a tool the loop calls through a trait.
+
+```mermaid
+flowchart TB
+    you["Your message"] --> agent["Agent::turn<br/>cli/src/agent.rs"]
+    agent --> loop["turn::run<br/>shared/engine/src/turn.rs"]
+    loop -->|"system prompt, history, tool schemas"| model["Model endpoint"]
+    model -->|"text or tool calls"| check["Repair or retry<br/>a broken reply"]
+    check --> judge["Every plugin judges<br/>each call"]
+    judge --> tools["Run the tools"]
+    tools -->|"results join the history"| loop
+    check -->|"no tool calls"| done["Turn end: a plugin<br/>may ask for more"]
+    done --> you
+```
+
+The desktop app runs the same loop with its own tools and screen. A change to
+[the loop](../../shared/engine/src/turn.rs) reaches both.
+
+## What one step does
+
+1. **Before the request.** Messages from other agents join the history. Plugins may rewrite it, which is how
+   [compaction](#staying-inside-the-context) works.
+2. **The request.** The system prompt, the history and the tool schemas go to the
+   [provider](../../shared/engine/src/openai.rs). The answer streams to the screen.
+3. **The reply is checked.** Open models sometimes write a tool call as text, stop in the middle, repeat themselves or
+   send nothing. [The guard](../../shared/engine/src/anomaly.rs) repairs the reply or asks for it again with a hint. A
+   discarded reply never enters the history.
+4. **Each call is judged.** Every plugin says allow, ask or deny, and the strictest answer wins. A plugin that rewrites
+   the arguments makes all of them judge again.
+5. **The tools run.** Calls that only read run in parallel. Anything else runs alone, in order, and is judged right
+   before it runs, because a `cd` in an earlier call can change what a path means.
+6. **Every call gets a result**, also when it was refused or cancelled: the next request is invalid without one.
+7. **Steering.** What you typed with `/steer` joins the history between steps.
+
+A turn ends when the model answers without a tool and no plugin wants it to go on. At the step limit (`maxSteps`), one
+last request without tools says where things stand.
+
+## What goes out with each request
+
+| Part | Where it comes from | When it changes |
+| --- | --- | --- |
+| Base instructions | [agent.rs](../../cli/src/agent.rs) and [prompt.rs](../../shared/engine/src/prompt.rs) | A model switch, or voice mode |
+| Plugin sections: project instructions, skills, memory, Git state | `system_prompt` of each [plugin](../../cli/src/plugin.rs) | Built once per session, so a server can reuse its cache |
+| Tool schemas | Core tools, plus the [tool groups](#tools-and-tool-groups) that are on | When a group is turned on or off |
+| History | [The session](#the-session-is-a-tree) | Every step |
+
+All of it is sent again with every step. Text added to the system prompt, a tool schema or a tool's output is paid for
+many times, so keep each of them short.
+
+## Plugins
+
+[The `Plugin` trait](../../cli/src/plugin.rs) is the seam. A plugin implements only the hooks it needs:
+
+| Hook | What it can do | Example |
+| --- | --- | --- |
+| `tools`, `commands`, `providers` | Add tools, slash commands or a model provider | core-tools, web, openai |
+| `session_start`, `system_prompt` | Prepare, and add a section to the prompt | skills, memory |
+| `user_prompt` | Rewrite or refuse what you typed | context (`@file`), hooks |
+| `before_request` | Rewrite the history | compaction, tasks |
+| `pre_tool`, `post_tool` | Judge a call, or change its result | permissions, hooks |
+| `turn_end` | Keep a finished turn going | plan (`/goal`) |
+
+[The registry](../../cli/src/plugins/mod.rs) lists the built-in plugins and loads those that are on. Order matters: when
+two plugins offer the same tool, the first keeps it and the second gets a warning. A program in another language can be a
+plugin through [JSON-RPC](../../cli/PLUGINS.md), in its own process and without the API key.
+
+## Tools and tool groups
+
+A [tool](../../shared/engine/src/tool.rs) has a name, a schema and a **kind**: `Read`, `Write`, `Exec` or `Internal`.
+The kind decides whether it may run in parallel and what each permission mode does with it.
+
+Core tools are always sent. The rest are in groups such as `images`, `lean` or `timers`
+([`TOOL_GROUPS`](../../cli/src/plugin.rs)), and a group is sent only once it is on: from the `toolGroups` setting, with
+`/tools on NAME`, by a command that needs it, or when the model calls `enable_tools`. The part of the prompt that explains a
+group is held back with it.
+
+## Staying inside the context
+
+[Compaction](../../shared/engine/src/compaction.rs) runs before a request that would pass the budget. Old tool outputs are
+cleared first. If that is not enough, older messages are summarised, and your task and corrections are kept word for word.
+bla has no tokeniser: it takes the endpoint's own count and estimates only what came after it
+([tokens.rs](../../cli/src/tokens.rs)). Long command output keeps its start and end in the history, and the whole of it is
+in a file the model can read.
+
+## The session is a tree
+
+[A session](../../cli/src/session.rs) is an append-only log. Every message knows its parent, so going back with
+[`/tree`](../../cli/src/tree.rs) and typing something else starts a branch, and nothing is deleted. The model is sent the
+path from the current point up to the root, or up to the last summary on it.
+
+Changes to files are not part of the tree. [Checkpoints](../../cli/src/plugins/checkpoints.rs) keep what bla's own edit
+tools changed, for `/undo`, until bla closes.
+
+## Changing the core
+
+- Put a feature in a plugin when a hook allows it. Change the loop only for something every host needs, and give the new
+  [`Harness`](../../shared/engine/src/turn.rs) or `Events` method a default so the desktop app keeps working.
+- Test the loop with a scripted provider, as the tests in `turn.rs` do, and run the
+  [desktop tests](../../CONTRIBUTING.md#building-and-testing) too.
+- For prompts, tools or the loop itself, compare [the eval set](../../cli/evals/bench/README.md) before and after.
+- Helpers, teams and background jobs are described in [inside a terminal turn](agent-engine.md#inside-a-terminal-turn).
