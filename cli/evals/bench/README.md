@@ -2,8 +2,8 @@
 
 [Back to the evals](../README.md)
 
-Graded tasks for measuring the harness (prompts, tools, the agent loop) by outcome. Run them before and after a
-change. Each task in [tasks/](tasks) has:
+33 graded tasks for measuring the harness (prompts, tools, the agent loop) by outcome, with one agent. Run them before
+and after a change. Each task in [tasks/](tasks) has:
 
 - `prompt.txt`: what bla is asked
 - `fixture/`: the folder it works in (a small repository or data set)

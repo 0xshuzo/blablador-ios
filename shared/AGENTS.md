@@ -2,7 +2,7 @@
 
 [blablador-models](src/lib.rs) is a path dependency of [bla](../cli/Cargo.toml),
 [desktop](../desktop/Cargo.toml) and [Xbox](../xbox/Cargo.toml). Check which exports each caller uses. Run
-`cargo test` here and the affected clients' tests. `make test-all` omits this crate's own tests.
+`cargo test` here and the affected clients' tests. `make test-all` omits the tests of this crate, `engine/` and `vault/`.
 
 - Keep model aliases, `kind`, `is_chat_capable`, image choices and helper selection aligned with Swift and
   Kotlin. Specialized job models must stay out of the chat picker. Check [audit::ROSTER](src/audit.rs) when

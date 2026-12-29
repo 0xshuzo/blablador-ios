@@ -40,7 +40,7 @@ response). Lines that aren't JSON, or responses to other ids, are ignored. An er
 ### initialize (request, once)
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocol": 1, "bla": "3.8.0", "cwd": "/work/project"}}
+{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocol": 1, "bla": "4.2.5", "cwd": "/work/project"}}
 ```
 
 The result declares what the plugin does; every field is optional:

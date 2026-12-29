@@ -43,8 +43,9 @@ release title's tagline and a **Download** link.
 - **Connected tools (MCP).** Open **Connected tools** in the side panel or type `/connect`. Add a service by its
   HTTPS address, with an access token if it needs one, or a program on this computer by its command. The first
   call to a server asks: allow it for this session, always, or not. Servers are saved encrypted.
-- **Working in a folder.** The app can run shell commands subject to the selected approval mode. Use the
-  [CLI](../cli/README.md) for the full coding agent.
+- **Working in a folder.** Choose **Agent mode** in the toolbar or type `/folder`. The model can then read, search, edit
+  and write files in that folder, and run commands subject to the selected approval mode. It uses the same engine as
+  [bla](../cli/README.md), which adds sessions, helpers, skills and plugins.
 - **Audits and proofs.** Choose **Security audit** in the side panel or type `/audit`. The report goes into
   chat history. `/proof STATEMENT` opens a chat backed by a resumable `bla` session. Lean and Mathlib install
   only on `/proof setup`. See [process integration](../docs/architecture/agent-engine.md).
@@ -52,8 +53,8 @@ release title's tagline and a **Download** link.
   molecular jobs while open, stores results locally and shows queue order without promising a finish time.
   Remote results expire after 48 hours.
 
-Desktop does not currently offer the Apple app's scanned-PDF OCR, voice cloning, agent file tools, skills or
-scheduled tasks.
+Desktop does not currently offer the Apple app's scanned-PDF OCR, voice cloning, skills or scheduled
+tasks.
 
 ## Building
 

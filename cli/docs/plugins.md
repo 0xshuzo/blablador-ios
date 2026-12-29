@@ -23,14 +23,14 @@ in a new chat; `--yes` installs without asking, for a script that means it.
 | Plugin | Responsibility |
 |---|---|
 | openai | the model provider: streaming chat completions with tools, for any OpenAI-compatible endpoint |
-| core-tools | read (a PNG, JPEG, GIF or WebP up to 5 MB goes into the conversation for the model to see, and stays for later questions; a model that refuses pictures gets a note to use `look_at_image` instead), write, edit, bash, glob, grep; `bash_output`/`bash_kill` for whatever bash leaves running, and `job_status` for all of this conversation's background work |
-| context | `~/.bla/AGENTS.md`, then `AGENTS.md` or `CLAUDE.md` per directory from the project root to the working folder (40 KiB per file), the git branch and `@file` |
+| core-tools | read (a PNG, JPEG, GIF or WebP up to 5 MB goes into the conversation for the model to see, and stays for later questions; a model that refuses pictures gets a note to use `look_at_image` instead), write, edit, bash, glob, grep; `bash_output`/`bash_kill` for whatever bash leaves running, and `job_status` for all of this conversation's background work. On Unix a successful `cd` lasts for later commands. A command in front of you is stopped after 600 s unless the model gives another `timeout`; one in the background has no limit unless given one. At most 32 shell jobs run in the background at once |
+| context | `~/.bla/AGENTS.md`, then `AGENTS.md` or `CLAUDE.md` per directory from the project root to the working folder (40 KiB per file), and that of a deeper folder the first time a file there is read; the git branch, a short `git status` and the last five commits, taken once when the session starts; and `@file` |
 | permissions | rules and modes (Shift+Tab, `/yolo`, `/safe`) |
 | hooks | shell hooks in the common agent hook format |
-| skills | `SKILL.md` skills and [recipes](#recipes) from `~/.bla/skills`, `~/.claude/skills` and `~/.agents/skills` plus the corresponding project folders when trusted, and the built-in ones (the recipes `review`, `proof`, `proof-paper` and `paper`, and the skills `swarm` and `extend-bla`); the agent saves new ones; `/skills`, `/NAME task`, several stacked as `/a /b task` |
-| memory | the long-term memory shared with the Blablador apps (on the Mac through the app, `Blablador --memory`, for the bla built into the app; on Linux and Windows the desktop app's encrypted `memories.json`), frozen into each session's prompt; `/memory` opens them in a window, where `k` forgets one, or all of them, in the apps too (asked twice). Facts in the old `~/.bla/memory` are moved over once |
+| skills | `SKILL.md` skills and [recipes](#recipes) from `~/.bla/skills`, `~/.claude/skills` and `~/.agents/skills` plus the corresponding project folders when trusted, and the built-in ones (the recipes `review`, `proof`, `proof-paper` and `paper`, and the skills `swarm` and `extend-bla`); the agent saves new ones; `/skills`, `/NAME task`, several stacked as `/a /b task`. The name and description of every skill go out with each request, so a large skill folder costs context: turn off what you don't use in `/skills` |
+| memory | the long-term memory shared with the Blablador apps (on the Mac through the app, `Blablador --memory`, for the bla built into the app, once **Allow the command-line bla to use chats and memory** is on in the app's Settings; on Linux and Windows the desktop app's encrypted `memories.json`), frozen into each session's prompt; `/memory` opens them in a window, where `k` forgets one, or all of them, in the apps too (asked twice). Facts in the old `~/.bla/memory` are moved over once. Its `search_chats` tool (tool group `chats`) finds earlier conversations, bla's and the app's, by what was said in them |
 | checkpoints | `/undo` |
-| compaction | summarises long conversations; `/compact` |
+| compaction | keeps a long conversation inside the model's window: old tool outputs are cleared first, then older messages are summarised, in parts when they are too many for one request. Your task and corrections are kept word for word, and room is left for the next reply; `/compact` does it now |
 | blablador | Blablador's other models: `look_at_image` (vision), `ocr_image`, `generate_image`, `transcribe_audio`, and `blablador_models`, a catalog of every served model in `~/.bla/models.json` (new ones are looked up on Hugging Face or the web and described) |
 | web | `web_search` on Blablador's SearXNG and `read_page` for public pages, PDFs and shared Google Docs; local and private addresses are refused |
 | swarm | `agent` starts [one helper](#agents) of an [agent type](#agent-types); `team_start` starts a [team](#teams) after you type `/swarm`; `/agents` |
@@ -39,8 +39,13 @@ in a new chat; `--yes` installs without asking, for a script that means it.
 | timer | `timer_set`, and `/cron` for you: [something to come back later](#later-and-again), once or over and over; `/jobs` lists what is set |
 | lean | [Lean 4 tools](tasks.md#proofs-in-lean), shaped after lean-lsp-mcp's: `lean_run_code`, `lean_diagnostic_messages`, `lean_multi_attempt`, `lean_local_search`, `lean_verify`, and `lean_setup` (what is installed, and installing it where you say); `/lean` and `/lean setup FOLDER`. Lean runs sandboxed where it can. Tools only: the steps are the built-in `proof` and `proof-paper` [recipes](#recipes), which need no plugin. A `proof` turned off in settings from before turns this off |
 | processes | `/jobs`, the page of everything running, and [`/audit`](tasks.md#security-audits) |
+| tasks | `task_create`, `task_get`, `task_update` and `task_list`: a task list with owners and dependencies, for longer work than a plan. It comes back on resume and with the branch you pick in `/tree`; `/tasks` shows it |
+| ask | `ask_user`: a question with two to four answers to pick from. Where nobody can answer (a one-shot run, an agent), the model is told to decide and say what it picked |
+| artifacts | `artifact_write`, `artifact_read` and `artifact_list`: [results too long to say](#results-too-long-to-say) |
+| verify | `AuditSpec`: an independent agent reviews the change against your request, and bla re-runs the tests and commands its report cites. Off until its tool group is on (`/tools on verify`), and it asks every time |
+| codemode | `run_code`: [a short JavaScript snippet](configuration.md#restricted-code-and-sqlite-sessions) in a temporary folder. Off until its tool group is on |
 | plan | `update_plan` checklists; `/goal TEXT` keeps bla working until the goal is reached and verified (`/goal clear` ends it), with `goalMaxSteps` model requests rather than `maxSteps`. A goal can carry a check, as `/proof` does: then `goal_status done` runs it, and a failed check keeps the goal open |
-| tools | which tools the model is sent: a core set for coding (files, search, shell, plan, web, agents, skills, memory) always, and the other groups (`images`, `audio`, `models`, `lean`, `timers`, `messages`, `teams`, `artifacts`, `chats`) only once asked for, by the model through `enable_tools`, by you with `/tools on NAME` (`/tools off NAME`, `/tools` lists them), by the `toolGroups` setting, or by a command that needs one (`/lean`, `/cron`, `/swarm`). `--no-plugin tools` sends every tool |
+| tools | which tools the model is sent: a core set for coding (files, search, shell, plan, web, agents, skills, memory) always, and the other groups (`images`, `audio`, `models`, `lean`, `timers`, `messages`, `teams`, `artifacts`, `chats`, `codemode`, `verify`) only once asked for, by the model through `enable_tools`, by you with `/tools on NAME` (`/tools off NAME`, `/tools` lists them), by the `toolGroups` setting, or by a command that needs one (`/lean`, `/cron`, `/swarm`). `--no-plugin tools` sends every tool |
 | mcp | [Connected servers](#connected-servers) and their `server__tool` names |
 
 Anything else is an external plugin: a program in any language that speaks JSON-RPC over stdin and stdout. It
@@ -70,7 +75,8 @@ model, such as `alias-large` for a review. Several agents on one job with a plan
 [team](#teams), which the `agent` tool does not start.
 
 **An agent always runs in the background.** The call returns a job id at once, so the conversation is yours again
-while it works, and there is no flag to make it wait: when it finishes, its answer arrives as a message. The same
+while it works, and there is no flag to make it wait: when it finishes, its answer arrives as a message (a long one as its first lines and the path of the whole
+report). The same
 is true of every other asynchronous thing — a background command, a timer — so there is one path back and nothing
 has to be polled. `job_status` lists everything this conversation has running or finished (commands, timers,
 agents, teams, audits) and reads one: an agent's last steps, a team's plan and board, an audit's phase and findings
@@ -165,9 +171,13 @@ A command you asked for runs in front of you with its output live. **Ctrl-B** (o
 multiplexer has taken Ctrl-B, or a click on the hint) moves it to the background: the turn then *ends*, because
 the point of detaching is to get the conversation back, and the model is told the job's number and pid instead of
 being left to watch it. Its output keeps going to a file in `BLA_HOME/jobs/`, so it is all still there afterwards,
-and when it exits a message says so.
+and when it exits a message says so. A job that writes more than 256 MB is stopped, and logs older than 72 hours are
+removed when bla starts. A command that exits but leaves a program behind (`server &`) shows as **lingering**: it counts
+as running until that program ends, and stopping it stops that program too.
 
-Quitting stops agents and timers. A shell command still running is asked about: stop it or leave it. Left running, it is written to
+Quitting stops agents and timers. A shell command still running is asked about: stop it or leave it. One you leave ends
+when it next prints something, because nobody reads its output any more. For a server that should outlive bla, have its
+output go to a file (`server > server.log 2>&1`). A command left running is written to
 `left-running.jsonl` and the next session in that folder says what it found — offering to keep a dev server and
 then never mentioning it again is how a port stays held for a day.
 
@@ -346,11 +356,11 @@ them.
 A recipe is a [skill](#plugins) that is a whole worked workflow. A skill is a recipe when its header has any of
 the recipe lines under `metadata:` or its body has an `## As a team` section. `/skills` lists skills and recipes
 together, and `/NAME TASK` runs either. Several stack at the start of a message, at most six: `/review /swarm
-TASK` loads both. Three recipes ship with bla: `review` (one reader that cites every finding and keeps its report in
+TASK` loads both. Four recipes ship with bla: `review` (one reader that cites every finding and keeps its report in
 a work folder; as a team, readers by area that cannot edit, each finding checked with `evidence`, then one unit that
 merges them), `proof` ([`/proof`](tasks.md#proofs-in-lean): steps only, with whatever Lean tools the model has; its
-files in a work folder) and `proof-paper`. `swarm` ships too, as
-a plain skill, and `extend-bla`, a guide the model follows to make a skill, a recipe, an agent type, an MCP server, a
+files in a work folder), `proof-paper`, and `paper` (a research paper with checked sources, every claim matched to its
+citation, and two referees on other models). `swarm` ships too, as a plain skill, and `extend-bla`, a guide the model follows to make a skill, a recipe, an agent type, an MCP server, a
 hook or a plugin program in the right place and format: ask for one in your own words, or type `/extend-bla` with what
 it should do. Two of Claude Code's header fields work as there: `argument-hint` (what goes after `/NAME`; typed alone
 in a new chat, such a skill shows its usage instead of running) and `disable-model-invocation: true` (only you start
@@ -439,8 +449,9 @@ Hooks use the common agent hook format, so existing hook scripts work as they ar
 }
 ```
 
-The events are SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop, SessionEnd, and around an agent,
-SubagentStart, SubagentStop and SubagentRetire.
+The events are SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact, Stop, SessionEnd, and around an
+agent, SubagentStart, SubagentStop and SubagentRetire. `PreCompact` fires before a conversation is summarised and can
+refuse it.
 
 `SubagentStart` gets the agent's id, name, kind, model and brief, and can refuse it the way `PreToolUse` refuses
 a tool. `SubagentStop` gets the same, plus how it ended, the tokens and tool calls it spent, and its answer —

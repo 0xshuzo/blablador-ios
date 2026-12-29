@@ -180,7 +180,8 @@ def run(spec: str, args) -> dict:
         # No web: a model once searched for the published solution of an IMO problem instead of proving it. Its own
         # settings, in the run's own home, turn the web plugin off for every agent of the run.
         (home / "settings.json").write_text(json.dumps({"plugins": {"disabled": ["web"]}}))
-    env = dict(os.environ, BLA_HOME=str(home), BLA_NO_UPDATE_CHECK="1", BLA_PROOF_HOME=str(proof))
+    env = dict(os.environ, BLA_HOME=str(home), BLA_NO_UPDATE_CHECK="1", BLA_PROOF_HOME=str(proof),
+               BLABLADOR_DATA_DIR=str(base / "data"))  # BLA_HOME does not move the memory shared with the apps
     start = time.time()
     out = subprocess.run([binary, "-y", command(kind, task, arm)], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
     answer, plan = out.stdout[-20000:], None
@@ -227,6 +228,9 @@ def main() -> None:
     p.add_argument("--proof-home", default=str(Path.home() / ".bla" / "proof"), help="where Lean's Mathlib project is installed (its base is reused, read only)")
     p.add_argument("runs", nargs="+", help="code:ARM, docs:ARM or proof:PROBLEM:ARM")
     args = p.parse_args()
+    # Each bla runs in its task's folder, where a path relative to this one means something else.
+    args.out, args.proof_home = os.path.abspath(args.out), os.path.abspath(args.proof_home)
+    args.bla, args.baseline = (os.path.abspath(b) if b and os.sep in b else b for b in (args.bla, args.baseline))
     Path(args.out).mkdir(parents=True, exist_ok=True)
     for spec in args.runs:
         try:
