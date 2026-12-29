@@ -53,6 +53,8 @@ pub struct CommandSpec {
 pub enum CommandResult {
     /// Shown to the user.
     Output(String),
+    /// Shown to the user as an answer is: markdown, with code and changes in colour.
+    Markdown(String),
     /// Sent to the model as the user's message.
     Prompt(String),
 }

@@ -152,6 +152,8 @@ enum Kind {
     Thinking,
     Tool,
     Output,
+    /// A command's output that is markdown (/diff).
+    Markdown,
     Notice,
     Audit,
     /// Something another session said. Folded, like thinking: what matters at a glance is that one arrived
@@ -1326,6 +1328,11 @@ impl Screen {
         self.with(|s| s.push(Item::new(Kind::Output, clean(text))));
     }
 
+    /// A command's output that is markdown.
+    pub fn say_markdown(&self, text: &str) {
+        self.with(|s| s.push(Item::new(Kind::Markdown, clean(text))));
+    }
+
     /// Prints a panel into the transcript instead of opening a window, so a script never waits on a key.
     pub fn show_page(&self, page: crate::picker::Panel) {
         let mut item = Item::new(Kind::Page, String::new());
@@ -2312,6 +2319,7 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             }
         }
         Kind::Output => rows.extend(wrapped(&item.text, width, ("", Style::default()), ("", Style::default()), Style::default())),
+        Kind::Markdown => rows.extend(markdown(item.text.trim_matches('\n'), width, "", Style::default())),
         Kind::Page => {
             if let Some(page) = &item.page {
                 for line in crate::picker::body_lines(page, width, false, None) {

@@ -369,7 +369,7 @@ impl Plugin for Permissions {
         }
         self.switch(name, args).map(|r| {
             r.map(|said| match said {
-                CommandResult::Output(text) | CommandResult::Prompt(text) => text,
+                CommandResult::Output(text) | CommandResult::Markdown(text) | CommandResult::Prompt(text) => text,
             })
         })
     }

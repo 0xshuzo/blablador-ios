@@ -37,6 +37,7 @@ in a new chat; `--yes` installs without asking, for a script that means it.
 | swarm | `agent` starts [one helper](#agents) of an [agent type](#agent-types); `team_start` starts a [team](#teams) after you type `/swarm`; `/agents` |
 | messages | `list_agents`, `send_message` and `read_messages`: [reaching another conversation](#talking-to-another-conversation), and where an agent's answer arrives |
 | aside | `/btw`: a question answered from the conversation without being added to it, and without tools |
+| diff | `/diff`: [what changed in the project](terminal.md#seeing-what-changed) since the last commit. Only you see it; it does not go to the model |
 | timer | `timer_set`, and `/cron` for you: [something to come back later](#later-and-again), once or over and over; `/jobs` lists what is set |
 | lean | [Lean 4 tools](tasks.md#proofs-in-lean), shaped after lean-lsp-mcp's: `lean_run_code`, `lean_diagnostic_messages`, `lean_multi_attempt`, `lean_local_search`, `lean_verify`, and `lean_setup` (what is installed, and installing it where you say); `/lean` and `/lean setup FOLDER`. Lean runs sandboxed where it can. Tools only: the steps are the built-in `proof` and `proof-paper` [recipes](#recipes), which need no plugin. A `proof` turned off in settings from before turns this off |
 | processes | `/jobs`, the page of everything running, and [`/audit`](tasks.md#security-audits) |

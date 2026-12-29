@@ -71,7 +71,7 @@ fn parse(target: &str) -> std::result::Result<(String, String), String> {
 }
 
 /// One shell word, whatever is in it.
-fn word(text: &str) -> String {
+pub(crate) fn word(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
