@@ -50,6 +50,8 @@ pub struct ToolCtx<'a> {
     /// The project root: stays fixed for permissions, settings and identity even after a `cd`.
     pub root: &'a Path,
     pub cancel: &'a AtomicBool,
+    /// Someone is at the keyboard: a chat, not a script, a helper or a one-shot run.
+    pub interactive: bool,
 }
 
 pub trait Tool: Send + Sync {

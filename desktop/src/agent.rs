@@ -566,6 +566,10 @@ impl Seat {
 }
 
 impl Harness for Seat {
+    fn interactive(&self) -> bool {
+        true
+    }
+
     fn messages(&self) -> &[llm::Message] {
         &self.messages
     }

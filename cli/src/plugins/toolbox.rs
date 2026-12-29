@@ -202,7 +202,7 @@ mod tests {
         // The model asks for Lean: its tools are sent from then on, and the guide left out comes with the answer.
         let tool = host.tool("enable_tools").unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: std::path::Path::new("/tmp"), root: std::path::Path::new("/tmp"), cancel: &cancel };
+        let ctx = ToolCtx { cwd: std::path::Path::new("/tmp"), root: std::path::Path::new("/tmp"), cancel: &cancel, interactive: false };
         let out = tool.run(&json!({"groups": ["lean"]}), &ctx);
         assert!(!out.is_error && out.content.contains("lean_run_code") && out.content.contains("LEAN GUIDE"), "{}", out.content);
         assert!(!out.content.contains("TIMER GUIDE"));

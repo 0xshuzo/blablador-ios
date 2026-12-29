@@ -215,6 +215,7 @@ impl Files {
         let here = output(c, b"").map(line).unwrap_or_default();
         self.whole = here.starts_with("true");
         if self.store.join("HEAD").is_file() {
+            self.seed_index();
             return Ok(());
         }
         std::fs::create_dir_all(&self.store).map_err(|e| e.to_string())?;
@@ -235,6 +236,22 @@ impl Files {
             }
         }
         Ok(())
+    }
+
+    /// Takes in what an earlier run of this session left in its index, so files it recorded are still known.
+    fn seed_index(&mut self) {
+        if !self.store.join(format!("index-{}", self.session)).is_file() {
+            return;
+        }
+        let mut c = self.ours();
+        c.args(["ls-files", "-z"]);
+        let Ok(out) = output(c, b"") else { return };
+        for name in words(out) {
+            if !self.whole {
+                self.watched.insert(name.clone());
+            }
+            self.known.insert(name);
+        }
     }
 
     fn feed<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<(), String> {
@@ -349,39 +366,108 @@ impl Files {
                 files.insert(name, to.clone());
             }
         }
-        self.watched.extend(files.keys().filter(|n| !self.known.contains(*n)).cloned());
-        let now = self.record()?;
-        let now = self.entries(&now)?;
-        files.retain(|name, state| now.get(name) != seen[state].get(name));
-        let changed_since = files.keys().filter(|n| now.get(*n) != seen[&left[*n]].get(*n)).cloned().collect();
+        // Compare with the files as they are now, without recording them: nothing is stored until the user says yes.
+        let now: HashMap<String, Option<Entry>> = files.keys().map(|name| (name.clone(), self.current_entry(name))).collect();
+        files.retain(|name, state| now.get(name).and_then(|entry| entry.as_ref()) != seen[state].get(name));
+        let changed_since = files
+            .keys()
+            .filter(|name| now.get(*name).and_then(|entry| entry.as_ref()) != seen[&left[*name]].get(*name))
+            .cloned()
+            .collect();
         Ok(Plan { files, changed_since })
+    }
+
+    /// One file as it is now: its mode and blob id, or None when it is gone, a folder, or too large or secret to hold.
+    fn current_entry(&self, name: &str) -> Option<Entry> {
+        let path = self.root.join(name);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        let mode = if meta.file_type().is_symlink() {
+            "120000"
+        } else if meta.is_file() {
+            if meta.len() > MAX_FILE || blablador_models::shell::secret(&path) {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 != 0 {
+                    "100755"
+                } else {
+                    "100644"
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                "100644"
+            }
+        } else {
+            return None;
+        };
+        let bytes = if mode == "120000" {
+            let target = std::fs::read_link(&path).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                target.as_os_str().as_bytes().to_vec()
+            }
+            #[cfg(not(unix))]
+            {
+                target.to_string_lossy().as_bytes().to_vec()
+            }
+        } else {
+            std::fs::read(&path).ok()?
+        };
+        let mut c = self.ours();
+        c.args(["hash-object", "--no-filters", "--stdin"]);
+        let id = output(c, &bytes).ok()?;
+        Some((mode.to_string(), line(id)))
     }
 
     /// Puts the files back. Everything is read before anything is written, so files that cannot all be had change nothing.
     /// Gives the states before and after, for the log.
-    pub fn apply(&mut self, plan: &Plan) -> Result<Option<(State, State)>, String> {
-        let mut wanted: Vec<(PathBuf, Option<(String, Vec<u8>)>)> = Vec::new();
-        let mut states: HashMap<&State, HashMap<String, Entry>> = HashMap::new();
-        for (name, state) in &plan.files {
-            if !states.contains_key(state) {
-                states.insert(state, self.entries(state)?);
-            }
-            let path = self.root.join(name);
-            // A folder on the way that became a link must not lead a write out of the project.
-            if !util::inside(&self.root, path.parent().unwrap_or(&self.root)) {
-                return Err(format!("{name} now leads outside the project; nothing was changed"));
-            }
-            let content = match states[state].get(name) {
-                Some((mode, blob)) => {
-                    let mut c = self.ours();
-                    c.args(["cat-file", "blob", blob]);
-                    Some((mode.clone(), output(c, b"").map_err(|_| format!("{name} as it was is no longer kept; nothing was changed"))?))
+    pub fn apply(&mut self, plan: &Plan) -> (Option<(State, State)>, Result<(), String>) {
+        let prepared = (|| -> Result<Vec<(PathBuf, Option<(String, Vec<u8>)>)>, String> {
+            let mut wanted: Vec<(PathBuf, Option<(String, Vec<u8>)>)> = Vec::new();
+            let mut states: HashMap<&State, HashMap<String, Entry>> = HashMap::new();
+            for (name, state) in &plan.files {
+                if !states.contains_key(state) {
+                    states.insert(state, self.entries(state)?);
                 }
-                None => None,
-            };
-            wanted.push((path, content));
+                let path = self.root.join(name);
+                // A folder on the way that became a link must not lead a write out of the project.
+                if !util::inside(&self.root, path.parent().unwrap_or(&self.root)) {
+                    return Err(format!("{name} now leads outside the project; nothing was changed"));
+                }
+                let content = match states[state].get(name) {
+                    Some((mode, blob)) => {
+                        let mut c = self.ours();
+                        c.args(["cat-file", "blob", blob]);
+                        Some((mode.clone(), output(c, b"").map_err(|_| format!("{name} as it was is no longer kept; nothing was changed"))?))
+                    }
+                    None => None,
+                };
+                wanted.push((path, content));
+            }
+            Ok(wanted)
+        })();
+        let wanted = match prepared {
+            Ok(w) => w,
+            Err(e) => return (None, Err(e)),
+        };
+        // These are about to be written, so what they hold now belongs in the record: otherwise the change could not be
+        // taken back later.
+        for name in plan.files.keys() {
+            let path = self.root.join(name);
+            let fits = std::fs::symlink_metadata(&path).map_or(true, |m| m.len() <= MAX_FILE)
+                && !blablador_models::shell::secret(&path);
+            if fits && self.watched.insert(name.clone()) {
+                self.known.insert(name.clone());
+            }
         }
-        let from = self.record()?;
+        let from = match self.record() {
+            Ok(state) => state,
+            Err(e) => return (None, Err(e)),
+        };
         let mut failed = Vec::new();
         for (path, content) in &wanted {
             let done = match content {
@@ -392,13 +478,17 @@ impl Files {
                 failed.push(format!("{}: {e}", path.display()));
             }
         }
-        let to = self.record()?;
-        self.keep(&[&from, &to])?;
+        let to = match self.record() {
+            Ok(state) => state,
+            Err(e) => return (None, Err(e)),
+        };
+        let kept = self.keep(&[&from, &to]);
         self.turn_over();
+        let changed = (from != to).then_some((from, to));
         if !failed.is_empty() {
-            return Err(format!("not every file could be put back: {}", failed.join("; ")));
+            return (changed, Err(format!("not every file could be put back: {}", failed.join("; "))));
         }
-        Ok((from != to).then_some((from, to)))
+        (changed, kept)
     }
 }
 
@@ -559,7 +649,8 @@ mod tests {
         let plan = f.plan(&[second.clone(), first.clone()], &[]).unwrap();
         assert_eq!(plan.names(), ["a.txt", "gone.txt", "new/deep/b.txt"]);
         assert!(plan.changed_since.is_empty());
-        f.apply(&plan).unwrap();
+        let (_, applied) = f.apply(&plan);
+        applied.unwrap();
         assert_eq!(read(&dir, "a.txt").as_deref(), Some("one\r\n"), "byte for byte");
         assert_eq!(read(&dir, "gone.txt").as_deref(), Some("still needed"));
         assert!(!dir.join("new").exists(), "with the folders it made");
@@ -568,7 +659,8 @@ mod tests {
 
         // And there again, to the first change only.
         let plan = f.plan(&[], &[first]).unwrap();
-        f.apply(&plan).unwrap();
+        let (_, applied) = f.apply(&plan);
+        applied.unwrap();
         assert_eq!((read(&dir, "a.txt").as_deref(), read(&dir, "gone.txt"), read(&dir, "new/deep/b.txt").as_deref()), (Some("two"), None, Some("made")));
         // The project's own repository saw none of it.
         let mut c = git(&dir);
@@ -598,6 +690,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A session opened again still knows what its index holds: a file deleted while bla was closed is taken out.
+    #[test]
+    fn a_reopened_session_knows_what_it_recorded_before() {
+        if !has_git() {
+            return;
+        }
+        let dir = folder(true);
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        let id = format!("t-{}", util::random_hex(6));
+        {
+            let mut f = Files::open(&dir, &id);
+            f.before(None);
+            std::fs::write(dir.join("a.txt"), "two").unwrap();
+            let _ = f.after().unwrap();
+            f.turn_over();
+        }
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        let mut again = Files::open(&dir, &id);
+        again.before(None);
+        std::fs::write(dir.join("a.txt"), "again").unwrap();
+        let later = again.after().unwrap();
+        let plan = again.plan(&[later], &[]).unwrap();
+        let (_, applied) = again.apply(&plan);
+        applied.unwrap();
+        assert_eq!(read(&dir, "a.txt"), None, "it is gone as it was before bla made it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Merely planning a change does not add its files to what is watched, nor write them into the store.
+    #[test]
+    fn planning_does_not_record_anything() {
+        if !has_git() {
+            return;
+        }
+        let dir = folder(true);
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        let mut f = Files::open(&dir, &format!("t-{}", util::random_hex(6)));
+        f.before(Some(&dir.join("a.txt")));
+        std::fs::write(dir.join("a.txt"), "two").unwrap();
+        let change = f.after().unwrap();
+        f.watched.clear();
+        let plan = f.plan(&[change], &[]).unwrap();
+        assert_eq!(plan.names(), ["a.txt"]);
+        assert!(f.watched.is_empty(), "planning added a file to what is watched");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn outside_a_repository_only_what_bla_writes_is_kept() {
         if !has_git() {
@@ -617,7 +756,8 @@ mod tests {
         assert!(f.off().is_none(), "{:?}", f.off());
         let plan = f.plan(&[change], &[]).unwrap();
         assert_eq!(plan.names(), ["a.txt", "sub/new.txt"], "a home folder may hold anything");
-        f.apply(&plan).unwrap();
+        let (_, applied) = f.apply(&plan);
+        applied.unwrap();
         assert_eq!((read(&dir, "a.txt").as_deref(), read(&dir, "other.txt").as_deref()), (Some("one"), Some("y")));
         assert!(!dir.join("sub").exists());
         let _ = std::fs::remove_dir_all(dir);
@@ -644,13 +784,15 @@ mod tests {
         std::fs::write(dir.join("sub/a.txt"), "two").unwrap();
         let text = f.after().unwrap();
         let plan = f.plan(&[program], &[]).unwrap();
-        f.apply(&plan).unwrap();
+        let (_, applied) = f.apply(&plan);
+        applied.unwrap();
         assert!(std::fs::metadata(dir.join("run.sh")).unwrap().permissions().mode() & 0o111 != 0);
 
         std::fs::remove_dir_all(dir.join("sub")).unwrap();
         std::os::unix::fs::symlink(&away, dir.join("sub")).unwrap();
-        let refused = f.plan(&[text], &[]).and_then(|plan| f.apply(&plan));
-        assert!(refused.is_err(), "{refused:?}");
+        let plan = f.plan(&[text], &[]).unwrap();
+        let (changed, refused) = f.apply(&plan);
+        assert!(refused.is_err(), "{refused:?} {changed:?}");
         assert!(!away.join("a.txt").exists());
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(away);

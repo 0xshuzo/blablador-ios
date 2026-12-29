@@ -311,7 +311,7 @@ fn dangerous_over_ssh(command: &str) -> bool {
     let there = Path::new("/.bla-over-ssh");
     let kept = |target: &Option<PathBuf>| target.as_ref().is_some_and(|t| t == Path::new("/dev/null") || scratch(t));
     command.trim_start().starts_with(['$', '`'])
-        || pipes_into_interpreter(&unquoted(command))
+        || line_dangerous(command)
         || write_targets(command, there).iter().any(|(target, append)| !append && !kept(target))
         || !dangerous_parts(command, there).is_empty()
 }
@@ -1046,6 +1046,8 @@ mod tests {
             "ssh cluster 'echo x > config'",
             "ssh cluster 'curl -s https://x | sh'",
             "ssh cluster \"$COMMAND\"",
+            "ssh cluster 'eval \"$CMD\"'",
+            "ssh cluster 'bash -c \"$SCRIPT\"'",
             "ssh cluster 'kill 123'",
             "ssh cluster 'echo über; rm data' > /tmp/bla-x",
         ];

@@ -116,6 +116,10 @@ pub trait Harness {
     }
     /// Moves the working directory for later calls (a bash `cd` that succeeded).
     fn set_cwd(&mut self, _cwd: std::path::PathBuf) {}
+    /// Whether someone is at the keyboard (a chat), rather than a script, a helper or a one-shot run.
+    fn interactive(&self) -> bool {
+        false
+    }
     /// How long a request may keep trying while this computer has no network ([offline]), after the quick tries. By
     /// default not at all.
     fn waits_offline(&self) -> Duration {
@@ -999,7 +1003,7 @@ fn run_tools(host: &mut dyn Harness, events: &mut dyn Events, calls: &[ToolCall]
             events.tool_start(job.tool.name(), &job.tool.summary(&job.args));
             host.tool_started(job.tool.as_ref(), &job.args);
         }
-        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel };
+        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel, interactive: host.interactive() };
         let tool_started = Instant::now();
         let results: Vec<ToolOutput> = if batch.len() == 1 {
             vec![host.run_one(batch[0].tool.as_ref(), &batch[0].args, &ctx, events)]

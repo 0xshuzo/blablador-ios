@@ -91,7 +91,8 @@ conversation gets back the groups it was using.
 ## Staying inside the context
 
 [Compaction](../../shared/engine/src/compaction.rs) runs before a request that would pass the budget. Old tool outputs are
-cleared first. If that is not enough, older messages are summarised, and your task and corrections are kept word for word.
+cleared first. If that is not enough, older messages are summarised: your first task is kept word for word (up to 8,000
+characters), and the summariser is asked to keep your corrections.
 bla has no tokeniser: it takes the endpoint's own count and estimates only what came after it
 ([tokens.rs](../../cli/src/tokens.rs)). Long command output keeps its start and end in the history, and the whole of it is
 in a file the model can read. The list of skills has a budget too: every name, and descriptions as far as `skillList` allows.

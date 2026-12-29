@@ -81,6 +81,7 @@ def run_one(bla, model, task, timeout, keep):
     except subprocess.TimeoutExpired as e:
         note = f"timed out after {timeout}s"
         said_out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        stopped = True
     took = time.time() - start
     with open(os.path.join(tmp, "bla.jsonl"), "w") as f:
         f.write(said_out)
@@ -104,14 +105,15 @@ def run_one(bla, model, task, timeout, keep):
     if not keep:
         shutil.rmtree(tmp, ignore_errors=True)
     return {"verdict": verdict, "seconds": round(took, 1), "requests": requests, "input": tokens_in, "output": tokens_out,
-            "note": note, "dir": tmp if keep else None}
+            "note": note, "dir": tmp if keep else None, "stopped": stopped}
 
 
 def run_until_answered(bla, model, task, timeout, keep, pauses=(30, 60, 120)):
     """A run the service cut short (a rate limit, an outage) is tried again after a pause."""
     result = run_one(bla, model, task, timeout, keep)
     for pause in pauses:
-        if result["verdict"] != "error":
+        # Only a run the service cut short is tried again; a grader that failed is not the model's fault.
+        if result["verdict"] != "error" or not result.get("stopped"):
             break
         time.sleep(pause)
         result = run_one(bla, model, task, timeout, keep)
@@ -161,7 +163,7 @@ def main():
     a = p.parse_args()
     if a.log and (len(a.log) != len(a.bla or ["bla"]) or not a.model):
         p.error("--log needs one commit for each --bla, and --model, so the line says what was measured")
-    blas = [os.path.abspath(b) if os.sep in b else b for b in (a.bla or ["bla"])]
+    blas = [os.path.abspath(b) if (os.sep in b or (os.altsep and os.altsep in b)) else b for b in (a.bla or ["bla"])]
     names = all_tasks = sorted(os.listdir(os.path.join(HERE, "tasks")))
     if a.tasks:
         wanted = a.tasks.split(",")

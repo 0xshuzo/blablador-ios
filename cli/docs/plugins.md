@@ -23,7 +23,7 @@ in a new chat; `--yes` installs without asking, for a script that means it.
 | Plugin | Responsibility |
 |---|---|
 | openai | the model provider: streaming chat completions with tools, for any OpenAI-compatible endpoint |
-| core-tools | read (a PNG, JPEG, GIF or WebP up to 5 MB goes into the conversation for the model to see, and stays for later questions; a model that refuses pictures gets a note to use `look_at_image` instead), write, edit, bash, glob, grep; `bash_output`/`bash_kill` for whatever bash leaves running, and `job_status` for all of this conversation's background work. On Unix a successful `cd` lasts for later commands. Output longer than 400 lines or 12 KB keeps its start and end in the conversation, and the whole of it goes to a file the model can read. A command still running after 600 s goes on in the background and says when it ends; it is stopped only when the model gave it a `timeout`. At most 32 shell jobs run in the background at once |
+| core-tools | read (a PNG, JPEG, GIF or WebP up to 5 MB goes into the conversation for the model to see, and stays for later questions; a model that refuses pictures gets a note to use `look_at_image` instead), write, edit, bash, glob, grep; `bash_output`/`bash_kill` for whatever bash leaves running, and `job_status` for all of this conversation's background work. On Unix a successful `cd` lasts for later commands. Output longer than 400 lines or 12 KB keeps its start and end in the conversation, and the whole of it goes to a file the model can read. In a chat, a command still running after 600 s goes on in the background and says when it ends; it is stopped only when the model gave it a `timeout`. In a script or helper it is stopped after 600 s. At most 32 shell jobs run in the background at once |
 | context | `~/.bla/AGENTS.md`, then `AGENTS.md` or `CLAUDE.md` per directory from the project root to the working folder (40 KiB per file), and that of a deeper folder the first time a file there is read; the git branch, a short `git status` and the last five commits, taken once when the session starts; and `@file` |
 | permissions | rules and modes (Shift+Tab, `/yolo`, `/safe`) |
 | hooks | shell hooks in the common agent hook format |
@@ -31,7 +31,7 @@ in a new chat; `--yes` installs without asking, for a script that means it.
 | skills | `SKILL.md` skills and [recipes](#recipes) from `~/.bla/skills`, `~/.claude/skills` and `~/.agents/skills` plus the corresponding project folders when trusted, and the built-in ones (the recipes `review`, `proof`, `proof-paper` and `paper`, and the skills `swarm` and `extend-bla`); the agent saves new ones; `/skills`, `/NAME task`, several stacked as `/a /b task`. The name of every skill goes out with each request, and its description as far as [`skillList`](configuration.md#settings-and-trust) allows; the whole skill is read when it is loaded. Turn off what you don't use in `/skills` |
 | memory | the long-term memory shared with the Blablador apps (on the Mac through the app, `Blablador --memory`, for the bla built into the app, once **Allow the command-line bla to use chats and memory** is on in the app's Settings; on Linux and Windows the desktop app's encrypted `memories.json`), frozen into each session's prompt; `/memory` opens them in a window, where `k` forgets one, or all of them, in the apps too (asked twice). Facts in the old `~/.bla/memory` are moved over once. Its `search_chats` tool (tool group `chats`) finds earlier conversations, bla's and the app's, by what was said in them |
 | checkpoints | keeps what bla changes in the project's files, so [`/tree` and `/undo`](terminal.md#going-back) can put them back |
-| compaction | keeps a long conversation inside the model's window: old tool outputs are cleared first, then older messages are summarised, in parts when they are too many for one request. Your task and corrections are kept word for word, and room is left for the next reply; `/compact` does it now |
+| compaction | keeps a long conversation inside the model's window: old tool outputs are cleared first, then older messages are summarised, in parts when they are too many for one request. Your first task is kept word for word (up to 8,000 characters), the summariser is asked to keep your corrections, and room is left for the next reply; `/compact` does it now |
 | blablador | Blablador's other models: `look_at_image` (vision), `ocr_image`, `generate_image`, `transcribe_audio`, and `blablador_models`, a catalog of every served model in `~/.bla/models.json` (new ones are looked up on Hugging Face or the web and described) |
 | web | `web_search` on Blablador's SearXNG and `read_page` for public pages, PDFs and shared Google Docs; local and private addresses are refused |
 | swarm | `agent` starts [one helper](#agents) of an [agent type](#agent-types); `team_start` starts a [team](#teams) after you type `/swarm`; `/agents` |
@@ -80,7 +80,7 @@ model, such as `alias-large` for a review. Several agents on one job with a plan
 [team](#teams), which the `agent` tool does not start.
 
 **An agent always runs in the background.** The call returns a job id at once, so the conversation is yours again
-while it works, and there is no flag to make it wait: when it finishes, its answer arrives as a message (a long one as its first lines and the path of the whole
+while it works, and there is no flag to make it wait: when it finishes, its answer arrives as a message (a long one as a 512-character preview and the path of the whole
 report). The same
 is true of every other asynchronous thing — a background command, a timer — so there is one path back and nothing
 has to be polled. `job_status` lists everything this conversation has running or finished (commands, timers,
@@ -180,9 +180,9 @@ and when it exits a message says so. A job that writes more than 256 MB is stopp
 removed when bla starts. A command that exits but leaves a program behind (`server &`) shows as **lingering**: it counts
 as running until that program ends, and stopping it stops that program too.
 
-Quitting stops agents and timers. A shell command still running is asked about: stop it or leave it. One you leave ends
-when it next prints something, because nobody reads its output any more. For a server that should outlive bla, have its
-output go to a file (`server > server.log 2>&1`). A command left running is written to
+Quitting stops agents and timers. A shell command still running is asked about: stop it or leave it. One you leave keeps
+running: its output pipe is handed to a small bla process that goes on writing the sealed log until the job ends. A
+command left running is written to
 `left-running.jsonl` and the next session in that folder says what it found — offering to keep a dev server and
 then never mentioning it again is how a port stays held for a day.
 
@@ -454,9 +454,9 @@ Hooks use the common agent hook format, so existing hook scripts work as they ar
 }
 ```
 
-The events are SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact, Stop, SessionEnd, and around an
-agent, SubagentStart, SubagentStop and SubagentRetire. `PreCompact` fires before a conversation is summarised and can
-refuse it.
+The events are SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact, PostCompact, Stop, SessionEnd, and
+around an agent, SubagentStart, SubagentStop and SubagentRetire. `PreCompact` fires before a conversation is summarised
+and can refuse it; `PostCompact` fires after it.
 
 `SubagentStart` gets the agent's id, name, kind, model and brief, and can refuse it the way `PreToolUse` refuses
 a tool. `SubagentStop` gets the same, plus how it ended, the tokens and tool calls it spent, and its answer —

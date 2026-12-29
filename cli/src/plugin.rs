@@ -218,7 +218,10 @@ impl ToolGroups {
 
     /// The group a tool belongs to, bla's or a plugin's. None: a core tool.
     fn group_of(&self, tool: &str) -> Option<String> {
-        group_of(tool).map(str::to_string).or_else(|| self.0.lock().unwrap().own.iter().find(|g| g.tools.iter().any(|t| t == tool)).map(|g| g.name.clone()))
+        // A plugin's tools keep their case (an MCP server's `GitHub__createIssue`), while a history lookup may be lowercase.
+        group_of(tool).map(str::to_string).or_else(|| {
+            self.0.lock().unwrap().own.iter().find(|g| g.tools.iter().any(|t| t.eq_ignore_ascii_case(tool))).map(|g| g.name.clone())
+        })
     }
 
     /// Every group: its name, what it is for, and its tools.

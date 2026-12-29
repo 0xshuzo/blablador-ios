@@ -241,7 +241,7 @@ impl Item {
         match self.kind {
             Kind::Thinking => self.done && !self.text.trim().is_empty(),
             // Foldable only when there is something folded away: a short message is simply shown.
-            Kind::Message => self.text.trim_end().lines().count() > preview(),
+            Kind::Message | Kind::Markdown => self.text.trim_end().lines().count() > preview(),
             Kind::Tool => self.output.as_ref().is_some_and(|o| o.content.lines().count() > preview()),
             _ => false,
         }
@@ -1569,9 +1569,19 @@ impl Ui for Screen {
         self.with(|s| {
             let steer = std::mem::take(&mut s.steering);
             for line in &steer {
-                s.history.retain(|h| h != line);
-                s.history.push(line.clone());
-                s.push(Item::new(Kind::User, clean(line)));
+                // A late answer to a question was shown as a notice already; it is not something the user typed.
+                let silent = match s.silent.iter().position(|q| q == line) {
+                    Some(i) => {
+                        s.silent.remove(i);
+                        true
+                    }
+                    None => false,
+                };
+                if !silent {
+                    s.history.retain(|h| h != line);
+                    s.history.push(line.clone());
+                    s.push(Item::new(Kind::User, clean(line)));
+                }
             }
             s.top = None;
             steer
@@ -2323,7 +2333,17 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             }
         }
         Kind::Output => rows.extend(wrapped(&item.text, width, ("", Style::default()), ("", Style::default()), Style::default())),
-        Kind::Markdown => rows.extend(markdown(item.text.trim_matches('\n'), width, "", Style::default())),
+        Kind::Markdown => {
+            let lines: Vec<&str> = item.text.trim_end().lines().collect();
+            let shown = if item.open { lines.len() } else { preview().min(lines.len()) };
+            let text = lines[..shown].join("\n");
+            rows.extend(markdown(&text, width, "", Style::default()));
+            if lines.len() > shown {
+                rows.extend(wrapped(&format!("… {} more lines (click to show)", lines.len() - shown), width, ("    ", dim), ("    ", dim), dim));
+            } else if item.open && lines.len() > preview() {
+                rows.extend(wrapped("(click to hide)", width, ("    ", dim), ("    ", dim), dim));
+            }
+        }
         Kind::Page => {
             if let Some(page) = &item.page {
                 for line in crate::picker::body_lines(page, width, false, None) {
@@ -3686,6 +3706,7 @@ fn chose(s: &mut State, answer: Answer) {
     // The model went on without it: the answer reaches it as a message, in the middle of its work if it is at it.
     if let Some(answer) = c.deliver(answer) {
         let message = crate::question::late(&text, &answer);
+        s.silent.push(message.clone());
         if s.busy {
             s.steering.push(message);
         } else {

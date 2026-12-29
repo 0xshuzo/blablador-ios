@@ -188,7 +188,13 @@ impl Tool for Grep {
             out.push(line);
             true
         };
-        let contents = files.chunks(place.together().max(1)).flat_map(|some| some.iter().zip(place.read_some(some, MAX_SEARCHED_FILE)));
+        let mut contents: Vec<(&PathBuf, Option<Vec<u8>>)> = Vec::new();
+        for some in files.chunks(place.together().max(1)) {
+            match place.read_some(some, MAX_SEARCHED_FILE) {
+                Ok(some_contents) => contents.extend(some.iter().zip(some_contents)),
+                Err(e) => return ToolOutput::err(format!("Could not read files: {e}")),
+            }
+        }
         for (file, raw) in contents {
             if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return ToolOutput::err("Stopped by the user.");
@@ -278,7 +284,7 @@ mod tests {
         std::fs::write(dir.join("src/c.txt"), "fn not_rust\n").unwrap();
         std::fs::write(dir.join("target/x.rs"), "fn alpha() {}\n").unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
 
         let g = Glob(Arc::new(Here)).run(&json!({"pattern": "*.rs"}), &ctx).content;
         assert!(g.contains("src/a.rs") && g.contains("src/deep/b.rs") && !g.contains("target"), "{g}");

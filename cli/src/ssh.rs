@@ -204,8 +204,8 @@ impl Place for Remote {
     }
 
     fn list(&self, path: &Path) -> Result<Vec<(String, bool)>> {
-        // `-L`: a link to a folder is a folder, as it is here.
-        let out = self.script(&format!("cd {} && ls -1ApL 2>/dev/null || ls -1Ap", path_word(path)), b"")?;
+        // `-L`: a link to a folder is a folder, as it is here. A missing folder is an error, not the home folder's list.
+        let out = self.script(&format!("cd {} || exit 1; ls -1ApL 2>/dev/null || ls -1Ap", path_word(path)), b"")?;
         Ok(String::from_utf8_lossy(&out).lines().map(|l| l.strip_suffix('/').map_or((l.to_string(), false), |d| (d.to_string(), true))).collect())
     }
 
@@ -213,9 +213,13 @@ impl Place for Remote {
         let dir = path.parent().unwrap_or(root);
         let tmp = path.with_file_name(format!(".bla-{}", util::random_hex(8)));
         // The permission check here saw only the name. Only there can it be seen that a folder on the way is a link, and a
-        // path that says it is in the project must be.
+        // path that says it is in the project must be. The deepest existing folder is checked before anything is made.
         let inside = if path.starts_with(root) {
-            format!("r=$(cd {} && pwd -P); d=$(pwd -P); case \"$d/\" in \"$r\"/*) ;; *) echo \"it leads out of the project, to $d\" >&2; exit 1;; esac; ", path_word(root))
+            format!(
+                "r=$(cd {} && pwd -P) || exit 1; [ -n \"$r\" ] || exit 1; a={}; while [ ! -d \"$a\" ] && [ \"$a\" != / ]; do a=$(dirname \"$a\"); done; d=$(cd \"$a\" && pwd -P) || exit 1; case \"$d/\" in \"$r\"/*) ;; *) echo \"it leads out of the project, to $d\" >&2; exit 1;; esac; ",
+                path_word(root),
+                path_word(dir)
+            )
         } else {
             String::new()
         };
@@ -224,7 +228,7 @@ impl Place for Remote {
         // connection that breaks looks like the end of the file.
         self.script(
             &format!(
-                "mkdir -p {d} && cd {d} || exit 1; {inside}if [ -f {p} ]; then cp -p {p} {t} || exit 1; fi; cat > {t} && [ $(wc -c < {t}) -eq {len} ] && mv -f {t} {p} || {{ rm -f {t}; exit 1; }}",
+                "{inside}mkdir -p {d} && cd {d} || exit 1; if [ -f {p} ]; then cp -p {p} {t} || exit 1; fi; cat > {t} && [ $(wc -c < {t}) -eq {len} ] && mv -f {t} {p} || {{ rm -f {t}; exit 1; }}",
                 d = path_word(dir),
                 len = contents.len()
             ),
@@ -256,8 +260,10 @@ impl Place for Remote {
     /// grep there says which files are worth sending over. It reads the pattern as Perl does, close to Rust; where it cannot,
     /// every file is looked at here.
     fn narrow(&self, files: Vec<PathBuf>, pattern: &str, ignore_case: bool) -> Vec<PathBuf> {
-        // A pattern across lines, or one grep reads differently, would lose files.
-        if files.len() < 2 || pattern.contains("\\n") || pattern.contains("(?") || pattern.contains("\\p") {
+        // A pattern across lines, or one whose meaning grep (PCRE, ASCII by default) reads differently from the Rust
+        // regex that filters afterwards, would lose files: look at all of them here instead.
+        let unicode = ["\\w", "\\W", "\\d", "\\D", "\\s", "\\S", "\\b", "\\B", "\\p", "\\P"];
+        if files.len() < 2 || pattern.contains("\\n") || pattern.contains("(?") || unicode.iter().any(|c| pattern.contains(c)) {
             return files;
         }
         let mut input = Vec::new();
@@ -265,26 +271,33 @@ impl Place for Remote {
             input.extend_from_slice(f.to_string_lossy().as_bytes());
             input.push(0);
         }
+        // A grep error (exit 2) must not look like "no file matched": say so with a sentinel, and look at all files here.
+        let mark = format!("bla-narrow-{}", util::random_hex(8));
         let script = format!(
-            "echo a | grep -qP a 2>/dev/null || exit 9; xargs -0 grep -lZP{} -e {} -- /dev/null 2>/dev/null; [ $? -ge 126 ] && exit 9; exit 0",
+            "echo a | grep -qP a 2>/dev/null || exit 9; xargs -0 sh -c 'p=$1; shift; grep -lZP{} -e \"$p\" -- /dev/null \"$@\" || {{ [ $? -eq 1 ] || printf \"\\000%s\\000\" {}; }}' _ {}; exit 0",
             if ignore_case { "i" } else { "" },
+            word(&mark),
             word(pattern)
         );
         let Ok(out) = self.script(&script, &input) else { return files };
+        let bad = format!("\0{mark}\0");
+        if out.windows(bad.len()).any(|w| w == bad.as_bytes()) {
+            return files;
+        }
         let found: std::collections::HashSet<PathBuf> = out.split(|b| *b == 0).filter(|n| !n.is_empty()).map(|n| PathBuf::from(String::from_utf8_lossy(n).to_string())).collect();
         files.into_iter().filter(|f| found.contains(f)).collect()
     }
 
-    fn read_some(&self, files: &[PathBuf], most: u64) -> Vec<Option<Vec<u8>>> {
+    fn read_some(&self, files: &[PathBuf], most: u64) -> Result<Vec<Option<Vec<u8>>>> {
         let list: Vec<String> = files.iter().map(|f| path_word(f)).collect();
         // Each file's length on a line, then its bytes; a dash for one that is left out.
         let script = format!(
             "for f in {}; do n=$(wc -c < \"$f\" 2>/dev/null) && [ \"$n\" -le {most} ] && n=$((n)) && echo \"$n\" && head -c \"$n\" < \"$f\" || echo -; done",
             list.join(" ")
         );
-        let out = self.script(&script, b"").unwrap_or_default();
+        let out = self.script(&script, b"")?;
         let mut rest = out.as_slice();
-        files
+        Ok(files
             .iter()
             .map(|_| {
                 let end = rest.iter().position(|b| *b == b'\n')?;
@@ -295,7 +308,7 @@ impl Place for Remote {
                 rest = after;
                 Some(one.to_vec())
             })
-            .collect()
+            .collect())
     }
 
     fn together(&self) -> usize {
@@ -304,9 +317,43 @@ impl Place for Remote {
 
     /// bla itself, which reads the command from its input and runs it there.
     fn command_line(&self, command: &str, cwd: &Path, left: Option<&Path>) -> Option<String> {
+        let exe = util::own_exe()?;
+        if cfg!(windows) {
+            // cmd.exe has no here-document: the command goes into a file of this user's that bla reads on stdin.
+            let dir = util::bla_home().join("ssh");
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|m| SystemTime::now().duration_since(m).ok());
+                    if e.file_name().to_string_lossy().starts_with("cmd-") && old.is_some_and(|age| age > Duration::from_secs(3600)) {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+            let file = dir.join(format!("cmd-{}.txt", util::random_hex(12)));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            use std::io::Write as _;
+            options.open(&file).ok()?.write_all(command.as_bytes()).ok()?;
+            let q = |text: &str| format!("\"{}\"", text.replace('"', ""));
+            let left = left.map(|p| format!(" {}", q(&p.to_string_lossy()))).unwrap_or_default();
+            return Some(format!(
+                "set \"BLA_SSH_CMD_FILE={}\" && {} {PROCESS_ARG} {} {}{left} < \"{}\"",
+                file.display(),
+                q(&exe.to_string_lossy()),
+                q(&self.host),
+                q(&cwd.to_string_lossy()),
+                file.display()
+            ));
+        }
         let end = format!("BLA_{}", util::random_hex(16));
         let left = left.map(|p| format!(" {}", path_word(p))).unwrap_or_default();
-        Some(format!("exec {} {PROCESS_ARG} {} {}{left} <<'{end}'\n{command}\n{end}\n", path_word(&util::own_exe()?), word(&self.host), path_word(cwd)))
+        Some(format!("exec {} {PROCESS_ARG} {} {}{left} <<'{end}'\n{command}\n{end}\n", path_word(&exe), word(&self.host), path_word(cwd)))
     }
 
     fn resolve(&self, cwd: &Path, path: &str) -> PathBuf {
@@ -479,7 +526,7 @@ mod tests {
         assert_eq!(names(&["**/*.txt"]), ["a b.txt"]);
         let all: Vec<PathBuf> = ["a b.txt", "none", "new/it's.bin"].iter().map(|n| at(n)).collect();
         assert!(far.narrow(all.clone(), r"fn \w+", false).contains(&at("a b.txt")));
-        let some = far.read_some(&all, 1000);
+        let some = far.read_some(&all, 1000).unwrap();
         assert_eq!(some, [Some("fn main() {}\nüber\n".as_bytes().to_vec()), None, None], "too long and missing are left out, in order");
         assert_eq!(far.list(&far.root).unwrap().iter().find(|(n, _)| n == "new"), Some(&("new".into(), true)));
         assert_eq!(far.resolve(&far.root, "~/x"), home.root.join("x"), "its home, not this computer's");

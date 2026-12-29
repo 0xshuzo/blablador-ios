@@ -608,7 +608,7 @@ mod tests {
     }
 
     fn ctx(cancel: &AtomicBool) -> ToolCtx<'_> {
-        ToolCtx { cwd: std::path::Path::new("."), root: std::path::Path::new("."), cancel }
+        ToolCtx { cwd: std::path::Path::new("."), root: std::path::Path::new("."), cancel, interactive: false }
     }
 
     #[test]

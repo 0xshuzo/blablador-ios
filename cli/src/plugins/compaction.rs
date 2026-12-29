@@ -108,7 +108,17 @@ impl Plugin for Compaction {
         if name != "compact" {
             return None;
         }
-        Some(compact(ctx, messages, 0).map(|n| CommandResult::Output(format!("Compacted {n} messages into a summary."))))
+        let before = messages.len();
+        let refused = crate::events::emit("PreCompact", &json!({"trigger": "manual", "model": ctx.model, "messages": before}));
+        if let Some(why) = refused.blocked {
+            return Some(Err(format!("Compaction was refused by a hook: {why}")));
+        }
+        let result = compact(ctx, messages, 0);
+        crate::events::emit(
+            "PostCompact",
+            &json!({"trigger": "manual", "model": ctx.model, "messages_before": before, "messages_after": messages.len()}),
+        );
+        Some(result.map(|n| CommandResult::Output(format!("Compacted {n} messages into a summary."))))
     }
 }
 

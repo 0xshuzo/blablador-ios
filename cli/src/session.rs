@@ -258,6 +258,8 @@ impl Session {
         let mut lines = vault::lines(&path).map_err(|_| format!("no session {id}"))?;
         let mut session = Session::named(id, Path::new("."), "");
         session.path = path;
+        // The last turn marker decides whether a bla died at work; only that pid is asked about, once.
+        let mut last_turn: Option<(bool, Option<u64>)> = None;
         while let Some(line) = lines.next() {
             let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue };
             match entry["type"].as_str() {
@@ -308,11 +310,7 @@ impl Session {
                         session.files.push((node, from.into(), to.into()));
                     }
                 }
-                // Open in another window that is still at work on it: that one has not died.
-                Some("turn") => {
-                    session.interrupted = entry["state"].as_str() == Some("start")
-                        && !entry["pid"].as_u64().is_some_and(|p| p != u64::from(std::process::id()) && crate::audit::alive(p as u32))
-                }
+                Some("turn") => last_turn = Some((entry["state"].as_str() == Some("start"), entry["pid"].as_u64())),
                 Some("usage") => {
                     session.usage = entry["input"].as_u64().map(|n| (entry["model"].as_str().unwrap_or_default().into(), n));
                     // The line sits after the messages that request carried, so the count here is that prompt's.
@@ -326,6 +324,10 @@ impl Session {
         if let Some(problem) = lines.problem() {
             return Err(format!("session {id} is {problem}"));
         }
+        // Open in another window that is still at work on it: that one has not died.
+        session.interrupted = last_turn.is_some_and(|(start, pid)| {
+            start && !pid.is_some_and(|p| p != u64::from(std::process::id()) && crate::audit::alive(p as u32))
+        });
         // Written before bla sealed logs: sealed now, in one step, so the conversation is kept either way.
         vault::seal_log(&session.path);
         session.shell_cwd = session.cwd.clone();

@@ -120,7 +120,13 @@ impl Asked {
 
     pub fn paste(&mut self, text: &str) {
         if let Some(own) = &mut self.own {
-            own.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+            let pasted = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !pasted.is_empty() {
+                if !own.is_empty() && !own.ends_with(' ') {
+                    own.push(' ');
+                }
+                own.push_str(&pasted);
+            }
             self.at = self.options.len();
             self.until = self.wait.map(|w| Instant::now() + w).filter(|_| self.waiting.is_some());
         }
@@ -159,15 +165,20 @@ impl Asked {
             // The number of an option, so a question with three answers takes 1, 2 or 3.
             KeyCode::Char(d) if d.is_ascii_digit() && d != '0' => {
                 let i = d as usize - '1' as usize;
-                if i >= self.options.len() {
-                    return Step::Stay;
+                if i < self.options.len() {
+                    self.at = i;
+                    if self.several {
+                        self.picked[i] = !self.picked[i];
+                        return Step::Stay;
+                    }
+                    return Step::Done(Answer::Said(self.options[i].clone()));
                 }
-                self.at = i;
-                if self.several {
-                    self.picked[i] = !self.picked[i];
-                    return Step::Stay;
+                // Not the number of an option: it is the first character of an answer in one's own words.
+                if let Some(own) = &mut self.own {
+                    self.at = self.options.len();
+                    own.push(d);
                 }
-                Step::Done(Answer::Said(self.options[i].clone()))
+                Step::Stay
             }
             // Typing words is answering in one's own.
             KeyCode::Char(c) if !ctrl && !c.is_whitespace() && self.own.is_some() => {
@@ -265,6 +276,21 @@ mod tests {
         let (tx, _rx) = channel();
         let mut own = Asked::plain("Install?", vec!["Install".into(), "Cancel".into()], tx);
         assert_eq!(press(&mut own, KeyCode::Char('x')), Step::Other, "bla's own yes or no takes no words");
+    }
+
+    #[test]
+    fn a_digit_that_is_not_an_option_is_words_and_paste_keeps_a_space() {
+        let (mut a, _rx) = asked(&["Rebase", "Merge"], false, None);
+        for c in "5 minutes".chars() {
+            press(&mut a, KeyCode::Char(c));
+        }
+        assert_eq!(press(&mut a, KeyCode::Enter), Step::Done(Answer::Said("5 minutes".into())));
+        let (mut b, _rx) = asked(&["a", "b"], false, None);
+        for c in "foo".chars() {
+            press(&mut b, KeyCode::Char(c));
+        }
+        b.paste(" bar\n");
+        assert_eq!(press(&mut b, KeyCode::Enter), Step::Done(Answer::Said("foo bar".into())));
     }
 
     #[test]

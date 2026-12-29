@@ -184,7 +184,7 @@ the settings below that are lists rather than choices, are edited by hand.
 | `toolGroups` | tool groups sent from the start of every session: `images`, `audio`, `models`, `lean`, `timers`, `messages`, `teams`, `artifacts`, `chats`, `tasks`, `codemode`, `verify`, a connected MCP server's name, or `all`. Empty, the default: only the core tools; the rest come on when you type `/tools on NAME`, use a command that needs them (`/cron`, `/lean`, `/swarm`) or the model calls `enable_tools` |
 | `rateLimitRetries` | how often a request is sent again when the server says it is over its rate limit (`10`). bla waits as long as the server says each time, or a minute when it doesn't say. Longer than 45 seconds, and a [backup model](#when-a-model-cannot-answer) takes over instead. Without one, a wait of more than ten minutes ends the turn. `0`: never |
 | `backupModels` | the models that [stand in](#when-a-model-cannot-answer), in this order, when the chosen one cannot answer. Unset: `deepseek-v4.1-flash-at-hzdr`, `alias-code`, `alias-large`, `alias-huge`, `alias-fast` on Blablador, none on another endpoint. `[]`: none, and the error ends the turn |
-| `questionWait` | how many minutes a question from the model may hold up its work (`5`). After that it goes on with something else and the question stays open. `0`: until you answer |
+| `questionWait` | how many minutes a question from the model may hold up its work in the interactive chat (`5`). After that it goes on with something else and the question stays open. `0`: until you answer. A one-shot run waits for the answer when a terminal is there |
 | `skillList` | how much of the model's window the list of skills may take, in percent (`1`). Every name is listed; long descriptions are cut to fit, the longest first. `0` lists only names, `100` cuts nothing |
 | `perModel` | how many requests a team (across its whole tree of sub-teams) sends to one model at once (`0`, no limit of bla's own). A rate limit (HTTP 429) still drops that model to one at a time until it answers again, so your account's limit decides. An audit sends 2 to each model unless this is set. More agents at once also need `maxAgents` raised. Read when a team or audit starts |
 | `teamBudget` | the most requests one team may spend, its sub-teams included (`0`, no limit: it runs until its work is done or you stop it in `/jobs`). A recipe's own `budget` counts too, and the smaller applies. Read when a team starts |
@@ -266,7 +266,7 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
   minutes). At 60% of the limit the helper is sent a mailbox message asking it to finish the step in flight and
   write its report, so a hard stop does not discard what it found. `BLA_SUBAGENT_MAX_TURNS` caps the helper's
   model-request budget (default 200). A report longer than 1500 characters is written in full to
-  `BLA_HOME/agents/<id>/output.txt`; the parent gets a 512-character preview and the path. The limit caps the
+  `BLA_HOME/agents/<id>/output-<stamp>-<hex>.txt`; the parent gets a 512-character preview and the path. The limit caps the
   configured `maxSteps`/`goalMaxSteps` rather than raising them, and `BLA_MAX_STEPS` (the variable it passes to a
   helper) is stripped from processes a helper starts.
 - A degenerate model reply (no visible answer, a tool call written as text, an announced action that never ran,

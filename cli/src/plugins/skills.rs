@@ -639,7 +639,7 @@ mod tests {
         skills.session_start(&Session { id: "s", cwd: &cwd, shell_cwd: &cwd, interactive: false, measured: None, measured_at: 0, window: None });
         let tool = &skills.tools()[0];
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel, interactive: false };
         let view = tool.run(&json!({"action": "view", "name": "deploy"}), &ctx);
         assert!(view.content.contains("Run make.") && view.content.contains("notes.md"));
         assert!(tool.run(&json!({"action": "view", "name": "deploy", "file": "../../x"}), &ctx).is_error);
@@ -761,7 +761,7 @@ mod tests {
         let skills = loaded(&own, &other, &[]);
         let cwd = std::env::temp_dir();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel, interactive: false };
         // /swarm is the user's to type: the model is not shown it and cannot load it.
         let viewed = skills.tools()[0].run(&json!({"action": "view", "name": "swarm"}), &ctx);
         assert!(viewed.is_error && viewed.content.contains("type /swarm"), "{}", viewed.content);

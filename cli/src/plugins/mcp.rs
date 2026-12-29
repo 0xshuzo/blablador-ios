@@ -525,6 +525,7 @@ impl Mcp {
         }
         // The servers answer in any order; the same list each time keeps the prompt the same.
         groups.sort_by(|a: &OwnGroup, b| a.name.cmp(&b.name));
+        tools.sort_by(|a, b| a.name().cmp(b.name()));
         Mcp { tools, groups, status, warnings: Mutex::new(warnings) }
     }
 
@@ -639,7 +640,7 @@ for line in sys.stdin:
         assert_eq!(names, vec!["fake__echo", "fake__look"]);
         assert!(mcp.warnings.lock().unwrap().iter().any(|w| w.contains("broken")));
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let echo = &mcp.tools[0];
         assert_eq!(echo.kind(&json!({})), Kind::Exec);
         assert_eq!(mcp.tools[1].kind(&json!({})), Kind::Read);

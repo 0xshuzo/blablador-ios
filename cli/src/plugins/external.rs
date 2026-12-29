@@ -348,7 +348,7 @@ mod tests {
         let tools = plugin.tools();
         let count = tools.iter().find(|t| t.name() == "word_count").unwrap();
         let cancel = AtomicBool::new(false);
-        let out = count.run(&json!({"text": "one two three"}), &ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel });
+        let out = count.run(&json!({"text": "one two three"}), &ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel, interactive: false });
         assert_eq!(out.content, "3 words");
         let core = CoreTools::new().tools();
         let bash = core.iter().find(|t| t.name() == "bash").unwrap();

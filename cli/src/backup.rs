@@ -97,6 +97,13 @@ impl Backups {
         self.resting.remove(model);
     }
 
+    /// A different conversation starts on its own model, with no resting or standing-in carried over.
+    pub fn reset(&mut self, model: &str) {
+        self.chosen = model.to_string();
+        self.at = model.to_string();
+        self.resting.clear();
+    }
+
     pub fn chosen(&self) -> &str {
         &self.chosen
     }
@@ -118,6 +125,10 @@ impl Backups {
 
     /// The model at work gave up with this error: the one that takes over, or None when no other would do better.
     pub fn after(&mut self, error: &str, provider: &dyn Provider) -> Option<String> {
+        // No network is not a model's fault: the same model answers once the computer is back.
+        if blablador_engine::turn::offline(error) {
+            return None;
+        }
         let next = self.next(trouble(error), provider)?;
         let rest = match trouble(error) {
             Trouble::Busy => crate::pace::held_for(&self.at).unwrap_or_default().max(REST_BUSY),
@@ -146,7 +157,8 @@ impl Backups {
         std::iter::once(&self.chosen)
             .chain(&self.list)
             .filter(|m| **m != self.at && !self.rests(m) && served.contains(m))
-            .filter(|m| crate::pace::held_for(m).is_none_or(worth_waiting))
+            // A model already known to be refusing is not worth sending to now; another one is.
+            .filter(|m| crate::pace::held_for(m).is_none())
             // Another name for the same model is as broken, but has a rate limit of its own.
             .find(|m| trouble == Trouble::Busy || behind(m) != broken)
             .cloned()
@@ -234,6 +246,9 @@ mod tests {
         // A model set in any other way counts as chosen too.
         assert_eq!(b.at_start(&m[2]), m[2]);
         assert_eq!(b.chosen(), m[2]);
+        // Another conversation starts fresh on its own model.
+        b.reset(&m[0]);
+        assert_eq!((b.chosen(), b.at.as_str()), (m[0].as_str(), m[0].as_str()));
     }
 
     #[test]
@@ -243,6 +258,7 @@ mod tests {
         assert_eq!(on(&m).after("HTTP 400: bad messages", &serves(&m)), None);
         assert_eq!(on(&m).after("connection refused", &Serves(None)), None, "the server is gone, not the model");
         assert_eq!(on(&m[..1]).after("HTTP 500: broken", &serves(&m)), None, "no backups");
+        assert_eq!(on(&m).after("io: failed to lookup address information: nodename nor servname", &serves(&m)), None, "no network");
         // The server does not have this model any more.
         assert_eq!(on(&m).after("HTTP 400: no such model", &serves(&m[1..])).as_ref(), Some(&m[1]));
     }

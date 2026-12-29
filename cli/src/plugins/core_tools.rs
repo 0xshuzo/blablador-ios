@@ -62,7 +62,7 @@ impl Tool for Bash {
         "bash"
     }
     fn description(&self) -> &str {
-        "Run a shell command in the working directory and get its output and exit code. On Unix a successful `cd` persists for later calls. Keep the working directory inside the project. Long output keeps its start and end (400 lines or 12 KB in all), and the whole of it is saved to a file whose path the result gives. A command still running after 600 s goes on in the background and says here when it ends; give a timeout to have it stopped instead. Not for interactive programs. To find files or text use glob and grep, to see a file use read, not find, grep, cat or sed."
+        "Run a shell command in the working directory and get its output and exit code. On Unix a successful `cd` persists for later calls. Keep the working directory inside the project. Long output keeps its start and end (400 lines or 12 KB in all), and the whole of it is saved to a file whose path the result gives. In a chat, a command still running after 600 s goes on in the background and says here when it ends; give a timeout to have it stopped instead. In a script it is stopped after 600 s. Not for interactive programs. To find files or text use glob and grep, to see a file use read, not find, grep, cat or sed."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -103,7 +103,6 @@ fn run_command(place: &dyn Place, args: &Value, ctx: &ToolCtx, patience: u64) ->
         ));
     }
     let name = util::clip(command.trim().lines().next().unwrap_or(command), 30).to_string();
-    let background = args["run_in_background"].as_bool().unwrap_or(false);
     // A successful foreground command leaves the session in the directory it ended in: on Unix the command
     // is wrapped so `pwd -P` is written only when it exits 0 (a failed `cd && false` moves nothing). The
     // capture lives in a private 0700 directory created exclusively, and writing it never changes the
@@ -196,7 +195,7 @@ fn run_command(place: &dyn Place, args: &Value, ctx: &ToolCtx, patience: u64) ->
             None if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) => break None,
             // No limit was asked for, so nothing says this command should end now: a long build or test run is not
             // thrown away, it goes on in the background.
-            None if explicit_timeout.is_none() && started.elapsed() > Duration::from_secs(seconds) => {
+            None if ctx.interactive && explicit_timeout.is_none() && started.elapsed() > Duration::from_secs(seconds) => {
                 let pid = leave_running(id, cwd_dir.clone());
                 let so_far = crate::jobs::table().peek(id, usize::MAX).unwrap_or_default();
                 return ToolOutput::ok(format!(
@@ -477,7 +476,7 @@ mod tests {
         }
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let cwd = std::env::temp_dir();
-        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel, interactive: false };
         let list = JobStatus.run(&json!({}), &ctx);
         assert!(list.content.contains(&format!("job {id}")) && list.content.contains("print-twice"), "{}", list.content);
         let one = JobStatus.run(&json!({"id": id.to_string()}), &ctx);
@@ -568,7 +567,7 @@ mod tests {
         let dir = temp();
         std::fs::write(dir.join("f.txt"), &before).unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let tools = CoreTools::new().tools();
         tools[0].run(&json!({"path": "f.txt"}), &ctx);
         let out = tools[2].run(&json!({"path": "f.txt", "old_text": "line 5\n", "new_text": "line five\n"}), &ctx);
@@ -586,7 +585,7 @@ mod tests {
     fn an_edit_after_a_formatter_needs_no_reread() {
         let dir = temp();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let tools = CoreTools::new().tools();
         let (read, write, edit) = (&tools[0], &tools[1], &tools[2]);
         let f = dir.join("f.rs");
@@ -618,7 +617,7 @@ mod tests {
     fn read_before_write_and_edit() {
         let dir = temp();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let plugin = CoreTools::new();
         let tools = plugin.tools();
         let (read, write, edit) = (&tools[0], &tools[1], &tools[2]);
@@ -645,7 +644,7 @@ mod tests {
     fn a_background_job_with_an_explicit_timeout_is_stopped() {
         let cancel = AtomicBool::new(false);
         let dir = temp();
-        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let started = Bash(Arc::new(Here)).run(&json!({"command": "sleep 5", "run_in_background": true, "timeout": 1}), &ctx);
         assert!(!started.is_error, "{}", started.content);
         let id: usize = started.content.split("Started job ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok()).expect("job id in result");
@@ -664,7 +663,7 @@ mod tests {
     fn a_slow_command_goes_on_in_the_background_unless_a_limit_was_asked_for() {
         let dir = std::env::temp_dir();
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: true };
         let out = run_command(&Here, &json!({"command": "echo begun; sleep 2; echo finished"}), &ctx, 1);
         assert!(!out.is_error && !out.timed_out && out.content.starts_with("begun\n"), "{}", out.content);
         let id: usize = out.content.split("as job ").nth(1).and_then(|r| r.split([' ', '.']).next()).and_then(|n| n.parse().ok()).expect("it names the job");
@@ -686,7 +685,7 @@ mod tests {
         }
         let dir = temp();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         // A pause between them: the two streams are read apart, so their order is only sure when they are not written at once.
         let ok = Bash(Arc::new(Here)).run(&json!({"command": "echo hi; sleep 0.3; echo oops >&2"}), &ctx);
         assert_eq!(ok.content, "hi\noops");
@@ -725,7 +724,7 @@ mod tests {
         let dir = temp();
         std::fs::create_dir(dir.join("sub")).unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let moved = Bash(Arc::new(Here)).run(&json!({"command": "cd sub"}), &ctx);
         assert!(!moved.is_error);
         assert_eq!(moved.cwd.as_deref(), Some(dir.join("sub").as_path()), "cd is read back");

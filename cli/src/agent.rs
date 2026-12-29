@@ -240,6 +240,7 @@ impl Agent {
         self.finish();
         self.session = session;
         self.always.clear();
+        self.backups.reset(&self.model);
         // An agent *is* a conversation, so taking up a different one means becoming a different agent. Keeping
         // the old identity left this process answering to the chat it started with: anything sent to the
         // conversation now on screen went to a mailbox nobody was reading, agents started from here were
@@ -647,6 +648,10 @@ impl Harness for Seat<'_> {
         if crate::util::inside(&self.session.cwd, &cwd) {
             self.session.shell_cwd = cwd;
         }
+    }
+
+    fn interactive(&self) -> bool {
+        self.interactive
     }
 
     /// With someone at the keyboard, until they stop it. A script or a helper gives up after a while: whoever started it

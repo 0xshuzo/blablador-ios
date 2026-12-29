@@ -1375,7 +1375,7 @@ mod tests {
         assert!(!worker.prompt.to_lowercase().contains("planner") && !worker.prompt.contains("board"), "{}", worker.prompt);
         // A post to @planner is refused, alone or among others; a fact with its evidence still goes on the board.
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let asked = post.run(&json!({"to": ["planner"], "text": "which file is mine?"}), &ctx);
         assert!(asked.is_error && asked.content.contains("no planner"), "{}", asked.content);
         assert!(post.run(&json!({"to": ["b", "planner"], "text": "handoff: done, see src/a.rs:1"}), &ctx).is_error);

@@ -233,7 +233,7 @@ def main() -> None:
     args = p.parse_args()
     # Each bla runs in its task's folder, where a path relative to this one means something else.
     args.out, args.proof_home = os.path.abspath(args.out), os.path.abspath(args.proof_home)
-    args.bla, args.baseline = (os.path.abspath(b) if b and os.sep in b else b for b in (args.bla, args.baseline))
+    args.bla, args.baseline = (os.path.abspath(b) if b and (os.sep in b or (os.altsep and os.altsep in b)) else b for b in (args.bla, args.baseline))
     Path(args.out).mkdir(parents=True, exist_ok=True)
     for spec in args.runs:
         try:

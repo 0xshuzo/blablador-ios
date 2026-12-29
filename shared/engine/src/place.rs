@@ -31,8 +31,8 @@ pub trait Place: Send + Sync {
         files
     }
     /// The contents of several files, in order: None for one that cannot be read or is longer than `most`.
-    fn read_some(&self, files: &[PathBuf], most: u64) -> Vec<Option<Vec<u8>>> {
-        files.iter().map(|f| self.stat(f).ok().filter(|s| s.len <= most).and_then(|_| self.read(f).ok())).collect()
+    fn read_some(&self, files: &[PathBuf], most: u64) -> Result<Vec<Option<Vec<u8>>>> {
+        Ok(files.iter().map(|f| self.stat(f).ok().filter(|s| s.len <= most).and_then(|_| self.read(f).ok())).collect())
     }
     /// How many files to ask [Place::read_some] for at once.
     fn together(&self) -> usize {

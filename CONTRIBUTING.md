@@ -61,7 +61,7 @@ and `make check` reports tools for several platforms. You only need the tools fo
 | [Android](android/README.md#building) | JDK 17, Android SDK 35, Gradle wrapper | `make apk` | `make test-android` |
 | [bla](cli/README.md#building) | Stable Rust and Cargo, ALSA and D-Bus development headers and pkg-config on Linux | `cargo build --manifest-path cli/Cargo.toml` | `make test-cli` |
 | [Rust desktop](desktop/README.md#building) | Stable Rust and [native libraries](desktop/README.md#building) | `cargo run --manifest-path desktop/Cargo.toml` | `make test-desktop` |
-| Shared Rust [library](shared/AGENTS.md), `engine` and `vault` | Stable Rust and Cargo | `cargo check --manifest-path shared/Cargo.toml` | `cargo test --manifest-path shared/Cargo.toml`, the same for `shared/engine` and `shared/vault`, and affected consumers |
+| Shared Rust [library](shared/AGENTS.md), `engine` and `vault` | Stable Rust and Cargo | `cargo check --manifest-path shared/Cargo.toml`, the same for `shared/engine` and `shared/vault` | `cargo test --manifest-path shared/Cargo.toml`, the same for `shared/engine` and `shared/vault`, and affected consumers |
 | [Xbox](xbox/AGENTS.md) | Windows, nightly Rust and `rust-src` | Follow the [UWP build job](.github/workflows/xbox.yml) | Check package launch, controller and keyboard on the target |
 
 ### Apple builds

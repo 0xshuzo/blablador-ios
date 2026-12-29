@@ -1223,12 +1223,34 @@ fn go_back(agent: &mut Agent, screen: &mut tui::Screen, node: Option<usize>, dra
             return;
         }
     }
+    let mut plan = plan;
     let mut done = None;
     if files {
-        match agent.files.as_mut().expect("there is a plan").apply(&plan) {
-            Ok(change) => done = change,
-            // The chat stays with the files it matches.
-            Err(e) => return screen.error(&format!("{e}.")),
+        // Asked again: files may have changed while the question waited. Never overwrite a change the user was not shown.
+        let (undo, redo) = agent.session.files_between(node);
+        let fresh = match agent.files.as_mut().map(|f| f.plan(&undo, &redo)) {
+            Some(Ok(plan)) => plan,
+            Some(Err(e)) => return screen.error(&format!("The files stay as they are: {e}.")),
+            None => Default::default(),
+        };
+        let new_warn: Vec<String> = fresh.changed_since.iter().filter(|n| !plan.changed_since.contains(n)).cloned().collect();
+        if !new_warn.is_empty() {
+            let lost: Vec<&str> = new_warn.iter().map(String::as_str).collect();
+            return screen.error(&format!("Changed while bla waited, so nothing was changed: {}. Run it again to see what would be lost.", some_of(&lost)));
+        }
+        plan = fresh;
+        if !plan.is_empty() {
+            let (change, result) = agent.files.as_mut().expect("there is a plan").apply(&plan);
+            match result {
+                Ok(()) => done = change,
+                Err(e) => {
+                    // Some files may have been put back before it failed; log that so it can still be taken back.
+                    if let Some((from, to)) = change {
+                        agent.session.files_changed(from, to);
+                    }
+                    return screen.error(&format!("{e}."));
+                }
+            }
         }
     }
     if chat {
@@ -1242,19 +1264,36 @@ fn go_back(agent: &mut Agent, screen: &mut tui::Screen, node: Option<usize>, dra
     }
     let names = some_of(&plan.names());
     let about = match (chat, files) {
-        (true, true) => format!("The files are as they were too: {names}. "),
+        (true, true) => {
+            if plan.is_empty() {
+                "The files already matched. ".into()
+            } else {
+                format!("The files are as they were too: {names}. ")
+            }
+        }
         (true, false) if !plan.is_empty() => {
             // The history from here on would have the model believe the files are as they were.
             agent.session.push(llm::Message::note(format!("The user went back to this point of the conversation. The files were not put back: {names} still have changes made after it. Read them again before you rely on what they held.")));
             "The files stay as they are. ".into()
         }
         (false, _) => {
+            // A note first: going back to the start leaves no node to hang the change on.
+            let said = if plan.is_empty() {
+                "The files were already as they were.".to_string()
+            } else {
+                format!("The user put files back to how they were earlier: {names}. Read them again before you change them.")
+            };
+            agent.session.push(llm::Message::note(said));
             // Going back later takes this as one more change made here.
             if let Some((from, to)) = done {
                 agent.session.files_changed(from, to);
             }
-            agent.session.push(llm::Message::note(format!("The user put files back to how they were earlier: {names}. Read them again before you change them.")));
-            return screen.notice(&format!("The files are as they were: {names}. The chat goes on."));
+            let notice = if plan.is_empty() {
+                "The files were already as they were. The chat goes on.".to_string()
+            } else {
+                format!("The files are as they were: {names}. The chat goes on.")
+            };
+            return screen.notice(&notice);
         }
         _ => String::new(),
     };
@@ -1507,7 +1546,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 Some(bash) => {
                     let args = serde_json::json!({"command": command});
                     screen.tool_start("bash", command);
-                    let out = bash.run(&args, &plugin::ToolCtx { cwd: &agent.session.shell_cwd, root: &agent.session.cwd, cancel: &agent.cancel });
+                    let out = bash.run(&args, &plugin::ToolCtx { cwd: &agent.session.shell_cwd, root: &agent.session.cwd, cancel: &agent.cancel, interactive: agent.interactive });
                     if let Some(cwd) = out.cwd.clone() {
                         if crate::util::inside(&agent.session.cwd, &cwd) {
                             agent.session.shell_cwd = cwd;

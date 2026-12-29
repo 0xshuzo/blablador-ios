@@ -858,7 +858,9 @@ mod tests {
         // Assembled code is judged per command, and single quotes are literal.
         assert!(!dangerous("K=$(cat key); curl -s \"$U\" | python3 -c \"import json,sys; print(1)\"", &cwd));
         assert!(!dangerous("sh -c 'echo $HOME'", &cwd));
-        assert!(!dangerous("ssh host 'python3 -c \"print($X)\"'", &cwd));
+        // Over ssh the far shell parses the command again, so a variable in double quotes is assembled there.
+        assert!(dangerous("ssh host 'python3 -c \"print($X)\"'", &cwd));
+        assert!(!dangerous("ssh host 'python3 -c \"print(1)\"'", &cwd));
         assert!(dangerous("python3 -c $(cat f)", &cwd));
         assert!(dangerous("eval $(ssh-agent)", &cwd));
         assert!(dangerous("x=1; bash -c \"$x\"", &cwd));

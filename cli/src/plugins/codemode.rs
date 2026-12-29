@@ -249,7 +249,7 @@ mod tests {
             return;
         }
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: Path::new("/tmp"), root: Path::new("/tmp"), cancel: &cancel };
+        let ctx = ToolCtx { cwd: Path::new("/tmp"), root: Path::new("/tmp"), cancel: &cancel, interactive: false };
         let out = RunCode.run(&json!({"code": "console.log(6 * 7)"}), &ctx);
         assert!(!out.is_error, "{}", out.content);
         assert_eq!(out.content.trim(), "42");
