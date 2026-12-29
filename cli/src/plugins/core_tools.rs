@@ -5,6 +5,7 @@ pub use blablador_engine::files::{forget_outputs, shorten, Edit, Read, Seen, Wri
 #[cfg(test)]
 use blablador_engine::files::{apply_edits, diff, Change};
 use blablador_engine::files::{BASH_BYTES, BASH_LINES};
+use blablador_engine::place::{Here, Place};
 use crate::jobs;
 use crate::plugin::{Kind, Plugin, Tool, ToolCtx, ToolOutput};
 use crate::util;
@@ -53,7 +54,8 @@ fn interpret_exit_code(command: &str, code: i32, out: &str) -> Option<&'static s
     }
 }
 
-pub struct Bash;
+/// Commands, run where the project is.
+pub struct Bash(pub Arc<dyn Place>);
 
 impl Tool for Bash {
     fn name(&self) -> &str {
@@ -82,12 +84,12 @@ impl Tool for Bash {
     /// while it runs instead of a blank wait and then everything at once, and what lets the user push it into
     /// the background and get on with something else, with an id to come back by.
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
-        run_command(args, ctx, DEFAULT_TIMEOUT)
+        run_command(self.0.as_ref(), args, ctx, DEFAULT_TIMEOUT)
     }
 }
 
 /// `patience`: the seconds a foreground command may take when the call names no timeout.
-fn run_command(args: &Value, ctx: &ToolCtx, patience: u64) -> ToolOutput {
+fn run_command(place: &dyn Place, args: &Value, ctx: &ToolCtx, patience: u64) -> ToolOutput {
     let Some(command) = args["command"].as_str().filter(|c| !c.trim().is_empty()) else { return ToolOutput::err("Give a command.") };
     let seconds = bash_timeout(args, patience);
     let background = args["run_in_background"].as_bool().unwrap_or(false);
@@ -127,7 +129,13 @@ fn run_command(args: &Value, ctx: &ToolCtx, patience: u64) -> ToolOutput {
     } else {
         command.to_string()
     };
-    let id = match crate::jobs::table().start_shell_with(&exec_command, command, Some(&name), ctx.cwd) {
+    // At another place the wrapping is done there: here runs only what takes the command over.
+    let away = place.command_line(command, ctx.cwd, cwd_dir.as_ref().map(|d| d.join("cwd")).as_deref());
+    let (exec_command, start_in) = match &away {
+        Some(line) => (line.as_str(), crate::ssh::here(ctx.cwd)),
+        None => (exec_command.as_str(), ctx.cwd.to_path_buf()),
+    };
+    let id = match crate::jobs::table().start_shell_with(exec_command, command, Some(&name), &start_in) {
         Ok(id) => id,
         Err(e) => {
             if let Some(dir) = &cwd_dir {
@@ -212,7 +220,7 @@ fn run_command(args: &Value, ctx: &ToolCtx, patience: u64) -> ToolOutput {
     // Read back the directory a successful foreground command ended in; a failure moves nothing.
     let new_cwd = cwd_dir.as_ref().and_then(|dir| {
         let read = if outcome == Some(Some(0)) {
-            std::fs::read_to_string(dir.join("cwd")).ok().map(|t| std::path::PathBuf::from(t.trim())).filter(|p| p.is_dir())
+            std::fs::read_to_string(dir.join("cwd")).ok().map(|t| std::path::PathBuf::from(t.trim())).filter(|p| away.is_some() || p.is_dir())
         } else {
             None
         };
@@ -259,11 +267,18 @@ fn leave_running(id: usize, cwd_dir: Option<std::path::PathBuf>) -> String {
 
 pub struct CoreTools {
     seen: Arc<Seen>,
+    place: Arc<dyn Place>,
 }
 
 impl CoreTools {
+    /// The tools for this computer.
     pub fn new() -> CoreTools {
-        CoreTools { seen: Arc::new(Seen::default()) }
+        CoreTools::at(Arc::new(Here))
+    }
+
+    /// The tools for files and commands at `place`.
+    pub fn at(place: Arc<dyn Place>) -> CoreTools {
+        CoreTools { seen: Arc::new(Seen::at(place.clone())), place }
     }
 }
 
@@ -279,12 +294,12 @@ impl Plugin for CoreTools {
             Arc::new(Read { seen: self.seen.clone() }),
             Arc::new(Write { seen: self.seen.clone() }),
             Arc::new(Edit { seen: self.seen.clone() }),
-            Arc::new(Bash),
+            Arc::new(Bash(self.place.clone())),
             Arc::new(Output),
             Arc::new(Kill),
             Arc::new(JobStatus),
-            Arc::new(super::search::Glob),
-            Arc::new(super::search::Grep),
+            Arc::new(super::search::Glob(self.place.clone())),
+            Arc::new(super::search::Grep(self.place.clone())),
         ]
     }
 }
@@ -631,7 +646,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let dir = temp();
         let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
-        let started = Bash.run(&json!({"command": "sleep 5", "run_in_background": true, "timeout": 1}), &ctx);
+        let started = Bash(Arc::new(Here)).run(&json!({"command": "sleep 5", "run_in_background": true, "timeout": 1}), &ctx);
         assert!(!started.is_error, "{}", started.content);
         let id: usize = started.content.split("Started job ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok()).expect("job id in result");
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
@@ -650,7 +665,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
-        let out = run_command(&json!({"command": "echo begun; sleep 2; echo finished"}), &ctx, 1);
+        let out = run_command(&Here, &json!({"command": "echo begun; sleep 2; echo finished"}), &ctx, 1);
         assert!(!out.is_error && !out.timed_out && out.content.starts_with("begun\n"), "{}", out.content);
         let id: usize = out.content.split("as job ").nth(1).and_then(|r| r.split([' ', '.']).next()).and_then(|n| n.parse().ok()).expect("it names the job");
         while crate::jobs::table().finished(id).is_none() {
@@ -659,7 +674,7 @@ mod tests {
         assert_eq!(crate::jobs::table().finished(id), Some(Some(0)), "it ran to its end");
         assert!(crate::jobs::table().peek(id, 1000).unwrap().contains("finished"));
 
-        let limited = run_command(&json!({"command": "sleep 5", "timeout": 1}), &ctx, 600);
+        let limited = run_command(&Here, &json!({"command": "sleep 5", "timeout": 1}), &ctx, 600);
         assert!(limited.is_error && limited.timed_out && limited.content.contains("stopped after 1 s"), "{}", limited.content);
     }
 
@@ -673,24 +688,24 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
         // A pause between them: the two streams are read apart, so their order is only sure when they are not written at once.
-        let ok = Bash.run(&json!({"command": "echo hi; sleep 0.3; echo oops >&2"}), &ctx);
+        let ok = Bash(Arc::new(Here)).run(&json!({"command": "echo hi; sleep 0.3; echo oops >&2"}), &ctx);
         assert_eq!(ok.content, "hi\noops");
-        let failed = Bash.run(&json!({"command": "exit 3"}), &ctx);
+        let failed = Bash(Arc::new(Here)).run(&json!({"command": "exit 3"}), &ctx);
         assert!(failed.is_error && failed.content.contains("exit code 3"));
         std::env::set_var("BLABLADOR_API_KEY", "secret-test");
-        let env = Bash.run(&json!({"command": "echo \"[$BLABLADOR_API_KEY]\""}), &ctx);
+        let env = Bash(Arc::new(Here)).run(&json!({"command": "echo \"[$BLABLADOR_API_KEY]\""}), &ctx);
         assert_eq!(env.content, "[]");
         // Long output keeps its first and last lines, and the whole of it is in the file the result names.
-        let long = Bash.run(&json!({"command": "seq 1 5000"}), &ctx);
+        let long = Bash(Arc::new(Here)).run(&json!({"command": "seq 1 5000"}), &ctx);
         assert!(long.content.starts_with("1\n2\n") && long.content.contains("\n5000\n[Output cut"), "{}", util::clip(&long.content, 200));
         let saved = long.content.rsplit(" are in ").next().unwrap().split(": read").next().unwrap();
         assert_eq!(std::fs::read_to_string(saved).unwrap().lines().count(), 5000);
         let _ = std::fs::remove_file(saved);
-        let slow = Bash.run(&json!({"command": "sleep 5", "timeout": 1}), &ctx);
+        let slow = Bash(Arc::new(Here)).run(&json!({"command": "sleep 5", "timeout": 1}), &ctx);
         assert!(slow.content.contains("stopped after 1 s"));
         // A background job holding the pipes doesn't keep the call waiting.
         let started = std::time::Instant::now();
-        let background = Bash.run(&json!({"command": "sleep 30 & echo started"}), &ctx);
+        let background = Bash(Arc::new(Here)).run(&json!({"command": "sleep 30 & echo started"}), &ctx);
         assert!(background.content.contains("started"), "{}", background.content);
         assert!(started.elapsed() < Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
@@ -711,10 +726,10 @@ mod tests {
         std::fs::create_dir(dir.join("sub")).unwrap();
         let cancel = AtomicBool::new(false);
         let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel };
-        let moved = Bash.run(&json!({"command": "cd sub"}), &ctx);
+        let moved = Bash(Arc::new(Here)).run(&json!({"command": "cd sub"}), &ctx);
         assert!(!moved.is_error);
         assert_eq!(moved.cwd.as_deref(), Some(dir.join("sub").as_path()), "cd is read back");
-        let failed = Bash.run(&json!({"command": "cd .. && false"}), &ctx);
+        let failed = Bash(Arc::new(Here)).run(&json!({"command": "cd .. && false"}), &ctx);
         assert!(failed.is_error);
         assert_eq!(failed.cwd, None, "a failed command leaves the cwd alone");
         let _ = std::fs::remove_dir_all(dir);

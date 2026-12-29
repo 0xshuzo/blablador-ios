@@ -4,6 +4,7 @@
 //! never overwrites work it hasn't seen. Writes go to a temporary file first and are renamed into place.
 
 use crate::tool::{Kind, Tool, ToolCtx, ToolOutput};
+use crate::place::{Here, Place};
 use crate::util;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -24,51 +25,50 @@ const MAX_FILE: u64 = 20 * 1024 * 1024;
 /// A hash of each file's content when it was last read or written by a tool, so a change can check what happened
 /// in between. Content rather than modification time: a formatter that rewrites a file unchanged, or a touch, is no
 /// change.
-#[derive(Default)]
-pub struct Seen(Mutex<HashMap<PathBuf, Option<u64>>>);
+pub struct Seen {
+    hashes: Mutex<HashMap<PathBuf, Option<u64>>>,
+    /// Where the files are, for every tool that shares this.
+    place: Arc<dyn Place>,
+}
 
-fn content_hash(path: &Path) -> Option<u64> {
+impl Default for Seen {
+    fn default() -> Seen {
+        Seen::at(Arc::new(Here))
+    }
+}
+
+fn content_hash(place: &dyn Place, path: &Path) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = place.read(path).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     Some(h.finish())
 }
 
 impl Seen {
+    /// The files are at `place` rather than on this computer.
+    pub fn at(place: Arc<dyn Place>) -> Seen {
+        Seen { hashes: Default::default(), place }
+    }
+
     fn record(&self, path: &Path) {
-        self.0.lock().unwrap().insert(path.to_path_buf(), content_hash(path));
+        self.hashes.lock().unwrap().insert(path.to_path_buf(), content_hash(self.place.as_ref(), path));
     }
 
     /// An error when an existing file wasn't read first; otherwise whether its content changed since.
     fn check(&self, path: &Path, shown: &str) -> Result<bool, String> {
-        if !path.exists() {
+        if !self.place.exists(path) {
             return Ok(false);
         }
-        match self.0.lock().unwrap().get(path) {
+        match self.hashes.lock().unwrap().get(path) {
             None => Err(format!("{shown} exists and you haven't read it yet. Read it first, then change it.")),
-            Some(hash) => Ok(*hash != content_hash(path)),
+            Some(hash) => Ok(*hash != content_hash(self.place.as_ref(), path)),
         }
     }
 }
 
 fn path_arg(args: &Value) -> Option<&str> {
     args["path"].as_str().or(args["file_path"].as_str()).filter(|p| !p.trim().is_empty())
-}
-
-/// Writes through a temporary file in the same folder, keeping the file's permissions.
-fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_file_name(format!(".{}.bla-{}", path.file_name().and_then(|n| n.to_str()).unwrap_or("file"), util::random_hex(6)));
-    std::fs::write(&tmp, contents)?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
 }
 
 pub struct Read {
@@ -97,23 +97,24 @@ impl Tool for Read {
     }
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
         let Some(given) = path_arg(args) else { return ToolOutput::err("Give a path.") };
-        let path = util::resolve(ctx.cwd, given);
-        if path.is_dir() {
-            let mut names: Vec<String> = match std::fs::read_dir(&path) {
-                Ok(entries) => entries.flatten().map(|e| e.file_name().to_string_lossy().to_string() + if e.path().is_dir() { "/" } else { "" }).collect(),
+        let place = self.seen.place.as_ref();
+        let path = place.resolve(ctx.cwd, given);
+        let stat = match place.stat(&path) {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::err(format!("{given}: {e}")),
+        };
+        if stat.is_dir {
+            let mut names: Vec<String> = match place.list(&path) {
+                Ok(entries) => entries.into_iter().map(|(name, is_dir)| name + if is_dir { "/" } else { "" }).collect(),
                 Err(e) => return ToolOutput::err(format!("{given}: {e}")),
             };
             names.sort();
             return ToolOutput::ok(if names.is_empty() { "(empty folder)".to_string() } else { names.join("\n") });
         }
-        match std::fs::metadata(&path) {
-            Ok(m) if m.len() > MAX_FILE => {
-                return ToolOutput::err(format!("{given} is {} MB; read parts of it with bash (head, sed -n).", m.len() / 1_000_000))
-            }
-            Err(e) => return ToolOutput::err(format!("{given}: {e}")),
-            _ => {}
+        if stat.len > MAX_FILE {
+            return ToolOutput::err(format!("{given} is {} MB; read parts of it with bash (head, sed -n).", stat.len / 1_000_000));
         }
-        let bytes = match std::fs::read(&path) {
+        let bytes = match place.read(&path) {
             Ok(b) => b,
             Err(e) => return ToolOutput::err(format!("{given}: {e}")),
         };
@@ -194,8 +195,9 @@ impl Tool for Write {
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
         let Some(given) = path_arg(args) else { return ToolOutput::err("Give a path.") };
         let Some(content) = args["content"].as_str() else { return ToolOutput::err("Give the content.") };
-        let path = util::resolve(ctx.cwd, given);
-        if path.is_dir() {
+        let place = self.seen.place.as_ref();
+        let path = place.resolve(ctx.cwd, given);
+        if place.is_dir(&path) {
             return ToolOutput::err(format!("{given} is a folder."));
         }
         // Replacing the whole file needs the whole file seen as it is now.
@@ -204,8 +206,8 @@ impl Tool for Write {
             Ok(true) => return ToolOutput::err(format!("{given} changed on disk since you read it. Read it again first.")),
             Ok(false) => {}
         }
-        let existed = path.exists();
-        if let Err(e) = write_atomic(&path, content.as_bytes()) {
+        let existed = place.exists(&path);
+        if let Err(e) = place.write(ctx.root, &path, content.as_bytes()) {
             return ToolOutput::err(format!("{given}: {e}"));
         }
         self.seen.record(&path);
@@ -591,7 +593,8 @@ impl Tool for Edit {
     }
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
         let Some(given) = path_arg(args) else { return ToolOutput::err("Give a path.") };
-        let path = util::resolve(ctx.cwd, given);
+        let place = self.seen.place.as_ref();
+        let path = place.resolve(ctx.cwd, given);
         let change = |e: &Value| -> Option<Change> {
             let old = e["old_text"].as_str().or(e["old_string"].as_str())?;
             let new = e["new_text"].as_str().or(e["new_string"].as_str()).unwrap_or_default();
@@ -607,7 +610,7 @@ impl Tool for Edit {
         if edits.is_empty() {
             return ToolOutput::err("Give old_text and new_text, or edits.");
         }
-        if !path.exists() {
+        if !place.exists(&path) {
             return ToolOutput::err(format!("{given} doesn't exist; use write to create it."));
         }
         // Changed since read (a formatter, a command): the edit still goes ahead when its old text matches in the file
@@ -617,7 +620,7 @@ impl Tool for Edit {
             Ok(stale) => stale,
         };
         // Written back in the file's own encoding: a UTF-16 file stays UTF-16, a byte order mark stays.
-        let bytes = match std::fs::read(&path) {
+        let bytes = match place.read(&path) {
             Ok(b) => b,
             Err(e) => return ToolOutput::err(format!("{given}: {e}")),
         };
@@ -641,7 +644,7 @@ impl Tool for Edit {
         if stale {
             notes.insert(0, format!("{given} had changed on disk since you read it; old_text still matched, so the edit was made."));
         }
-        if let Err(e) = write_atomic(&path, &blablador_models::text::encode(&changed, encoding)) {
+        if let Err(e) = place.write(ctx.root, &path, &blablador_models::text::encode(&changed, encoding)) {
             return ToolOutput::err(format!("{given}: {e}"));
         }
         // After a stale edit the model has seen only its own region, so the file stays unseen for a whole-file write.

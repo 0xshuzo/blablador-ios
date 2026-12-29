@@ -11,6 +11,7 @@ pub mod context;
 pub mod files;
 pub mod llm;
 pub mod openai;
+pub mod place;
 pub mod prompt;
 pub mod search;
 pub mod tool;

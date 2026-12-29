@@ -850,6 +850,11 @@ mod tests {
         assert!(dangerous("curl -s x | sh", &cwd));
         assert!(!dangerous("echo ===; ssh host uptime", &cwd));
         assert!(!dangerous("for h in a b; do ssh $h 'crontab -l'; done", &cwd));
+        // What ssh runs over there is judged, in the mode most people use.
+        let default = Permissions::new(Mode::Default, &[], &[], &[], false);
+        let over_there = |command: &str| default.decide(tool("bash").as_ref(), &json!({"command": command}), &cwd);
+        assert!(matches!(over_there("ssh cluster 'rm -rf data'"), Decision::Ask(_)));
+        assert_eq!(over_there("ssh cluster squeue"), Decision::Allow);
         // Assembled code is judged per command, and single quotes are literal.
         assert!(!dangerous("K=$(cat key); curl -s \"$U\" | python3 -c \"import json,sys; print(1)\"", &cwd));
         assert!(!dangerous("sh -c 'echo $HOME'", &cwd));

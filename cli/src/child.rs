@@ -193,7 +193,7 @@ pub fn run_with(
         command.env(key, value);
     }
     command
-        .current_dir(spec.cwd)
+        .current_dir(crate::ssh::here(spec.cwd))
         // Its own id, so whatever it starts records it as the parent instead of inheriting ours.
         .env(crate::registry::ENV_ID, watching.lock().unwrap().id())
         // The tree it belongs to, so its record is filed with its parent's rather than starting a tree of its

@@ -970,6 +970,9 @@ impl Tool for TeamStart {
         if crate::util::json() {
             return ToolOutput::err("A team runs in the terminal: the user can start one with /swarm in bla there.");
         }
+        if crate::ssh::active().is_some() {
+            return ToolOutput::err("A team works in copies of a project on this computer, not over SSH. Do the task yourself, with helpers if they help.");
+        }
         // The user's typed /swarm is what opens this, not the model's judgment.
         if !crate::team::team_allowed(&crate::plugins::skills::gate_key("")) {
             return ToolOutput::err(if self.auto {

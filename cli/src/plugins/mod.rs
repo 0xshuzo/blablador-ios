@@ -22,6 +22,7 @@ pub mod plan;
 pub mod processes;
 pub use blablador_engine::search;
 pub mod skills;
+pub mod ssh;
 pub mod swarm;
 pub mod tasks;
 pub mod timer;
@@ -40,6 +41,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("context", "AGENTS.md and CLAUDE.md instructions, the git branch, and @file mentions"),
     ("permissions", "Allow, ask and deny rules and the default, careful, plan and yolo modes"),
     ("hooks", "Shell hooks at session start, prompt, tool calls and stop (Claude Code format)"),
+    ("ssh", "Works on another machine over SSH, when started with --ssh HOST:PATH"),
     ("skills", "SKILL.md skills: listed in the prompt, loaded on demand, and written by the agent itself"),
     ("memory", "The long-term memory shared with the Blablador apps, frozen into each session's prompt"),
     ("messages", "Reach the user's other sessions and agents: list_agents, send_message, read_messages"),
@@ -108,6 +110,14 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     let mut plugins: Vec<Arc<dyn Plugin>> = Vec::new();
     let mut warnings = Vec::new();
     let s = o.settings;
+    // Where the core tools work: the plugin that knows another place says so before they are made.
+    let far = crate::ssh::active();
+    if let Some(far) = &far {
+        plugins.push(Arc::new(ssh::Ssh(far.clone())));
+    }
+    let place = plugins.iter().find_map(|p| p.place()).unwrap_or_else(|| Arc::new(blablador_engine::place::Here));
+    // These read and run the project's files on this computer.
+    let on = |name: &str| on(name) && !(far.is_some() && ["checkpoints", "codemode", "verify", "lean"].contains(&name));
     if on("openai") {
         match openai::OpenAi::new(&s.endpoint, o.api_key.clone(), s.allow_insecure_http) {
             Ok(p) => plugins.push(Arc::new(openai::OpenAiPlugin::new(p.with_sampling(s.sampling.clone())))),
@@ -139,7 +149,7 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         let p = &s.permissions;
         let perms = Arc::new(
             permissions::Permissions::new(o.mode, &p.allow, &p.ask, &p.deny, s.project_trusted)
-                .with_foreign_instructions(!s.project_trusted && on("context") && context::project_has_instructions(o.cwd))
+                .with_foreign_instructions(!s.project_trusted && (far.is_some() || on("context") && context::project_has_instructions(o.cwd)))
                 .with_audit_roots(o.audit_roots.clone()),
         );
         permissions = Some(perms.clone());
@@ -154,10 +164,10 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         plugins.push(Arc::new(toolbox::Toolbox::new(&wanted)));
     }
     if on("core-tools") {
-        plugins.push(Arc::new(core_tools::CoreTools::new()));
+        plugins.push(Arc::new(core_tools::CoreTools::at(place.clone())));
     }
     if on("context") {
-        plugins.push(Arc::new(context::Context { trusted: s.project_trusted }));
+        plugins.push(Arc::new(context::Context { trusted: s.project_trusted, place: place.clone(), away: far.is_some() }));
     }
     if on("hooks") {
         // The user's hooks and those of the packages that are on.

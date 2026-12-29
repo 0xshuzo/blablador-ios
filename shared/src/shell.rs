@@ -205,7 +205,8 @@ pub fn simple_commands(command: &str) -> Vec<String> {
                     }
                     unwrapped = true;
                 }
-                "bash" | "sh" | "zsh" | "dash" if words.get(1) == Some(&"-c") => {
+                // `-lc` as well: a login shell is how a command gets a cluster's modules.
+                "bash" | "sh" | "zsh" | "dash" if words.get(1).is_some_and(|w| matches!(*w, "-c" | "-lc" | "-cl" | "-ic")) => {
                     let script = words[2..].join(" ");
                     out.extend(simple_commands(script.trim_matches(['"', '\''])));
                     words.clear();
@@ -247,10 +248,72 @@ pub fn line_dangerous(command: &str) -> bool {
     if pieces.iter().any(|s| s.contains(['$', '`']) && runs_assembled_code(s)) {
         return true;
     }
-    // `curl … | sh`: a pipe, not `||`, that feeds a program which runs what it is given. `echo; ssh host` feeds
-    // nothing.
+    pipes_into_interpreter(&masked)
+}
+
+/// `curl … | sh`: a pipe, not `||`, that feeds a program which runs what it is given. `echo; ssh host` feeds nothing.
+/// `masked`: the line as [`unquoted`] gives it.
+fn pipes_into_interpreter(masked: &str) -> bool {
     let piped = masked.replace("||", "  ");
     piped.split([';', '\n', '&']).any(|pipeline| pipeline.split('|').skip(1).any(|part| part_is_interpreter(part.trim())))
+}
+
+/// ssh's options that take a value, in the same word or the next one.
+const SSH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+
+/// The command `ssh HOST COMMAND` runs on the other machine, as the shell there gets it: its words without this shell's
+/// quotes, joined by spaces. None when the part is no ssh, or only logs in.
+fn command_over_ssh(part: &str) -> Option<String> {
+    // What this shell takes for itself (`ssh host ls > here.txt`) is not sent.
+    let sent = &part[..unquoted_at(part, &['>', '<']).unwrap_or(part.len())];
+    let mut words: Vec<String> = words(sent).into_iter().map(|w| w.text).collect();
+    // `do ssh …` in a loop.
+    while words.first().is_some_and(|w| matches!(w.as_str(), "do" | "then" | "else" | "if" | "while" | "until" | "!")) {
+        words.remove(0);
+    }
+    let at = match program_name(words.first()?) {
+        "ssh" => 0,
+        "timeout" | "gtimeout" | "sshpass" | "stdbuf" | "caffeinate" => words.iter().position(|w| program_name(w) == "ssh")?,
+        _ => return None,
+    };
+    let mut rest = words.into_iter().skip(at + 1).peekable();
+    let mut host = false;
+    while let Some(word) = rest.peek() {
+        if let Some(letters) = word.strip_prefix('-').filter(|l| !l.is_empty()) {
+            // `-p 22` and `-tp 22` take the next word too, `-p22` and `-t` don't.
+            let value = letters.char_indices().find(|(_, c)| SSH_VALUE.contains(*c));
+            let next = value.is_some_and(|(i, c)| i + c.len_utf8() == letters.len());
+            rest.next();
+            if next {
+                rest.next();
+            }
+        } else if !host {
+            host = true;
+            rest.next();
+        } else {
+            break;
+        }
+    }
+    let command = rest.collect::<Vec<_>>().join(" ");
+    (!command.trim().is_empty()).then_some(command)
+}
+
+/// Where the first of these characters stands outside quotes, in bytes of the line itself.
+fn unquoted_at(line: &str, wanted: &[char]) -> Option<usize> {
+    // [`unquoted`] keeps the characters in step, not the bytes.
+    line.char_indices().zip(unquoted(line).chars()).find(|(_, c)| wanted.contains(c)).map(|((i, _), _)| i)
+}
+
+/// Whether a command for another machine can lose work there. The rules are those for a command here, except that no
+/// folder there is the project, where changes are fine, and nothing says whether `> file` would overwrite one.
+fn dangerous_over_ssh(command: &str) -> bool {
+    // A folder that is not on this computer, so that no file here is taken for one there.
+    let there = Path::new("/.bla-over-ssh");
+    let kept = |target: &Option<PathBuf>| target.as_ref().is_some_and(|t| t == Path::new("/dev/null") || scratch(t));
+    command.trim_start().starts_with(['$', '`'])
+        || pipes_into_interpreter(&unquoted(command))
+        || write_targets(command, there).iter().any(|(target, append)| !append && !kept(target))
+        || !dangerous_parts(command, there).is_empty()
 }
 
 /// The simple commands of a line that can lose work, each with the folder it runs in. `cd /tmp/rec && rm -f *.png`
@@ -377,6 +440,11 @@ fn write_targets(command: &str, dir: &Path) -> Vec<(Option<PathBuf>, bool)> {
         if bytes[i] == b'>' {
             let append = bytes.get(i + 1) == Some(&b'>');
             i += if append { 2 } else { 1 };
+            // `2>&1` joins two outputs and writes no file.
+            if bytes.get(i) == Some(&b'&') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit() || *b == b'-') {
+                i += 2;
+                continue;
+            }
             while i < bytes.len() && (bytes[i] == b'|' || bytes[i] == b'&') { i += 1; }
             let rest = command[i..].trim_start();
             let target = rest.split_whitespace().next().unwrap_or("").trim_matches(['"', '\'']);
@@ -420,6 +488,14 @@ fn part_dangerous(command: &str, dir: &Path, project: &Path) -> bool {
         && words.get(1).is_some_and(|w| ["list", "print", "print-disabled", "print-cache", "blame", "version", "help"].contains(&w.as_str()))
     {
         return false;
+    }
+    // `crontab -l` only prints.
+    if program == "crontab" && words[1..].iter().any(|w| w == "-l") {
+        return false;
+    }
+    // `ssh host 'rm -rf data'`: what runs is the command over there.
+    if command_over_ssh(command).is_some_and(|there| dangerous_over_ssh(&there)) {
+        return true;
     }
     if DANGEROUS.contains(&program) {
         if expands {
@@ -944,6 +1020,56 @@ mod tests {
         assert!(!looks_only("cargo build", &here, false));
         assert!(!dangerous("cargo build", &here));
         assert!(dangerous("rm -rf target", &here));
+    }
+
+    /// `ssh host '…'` is judged by what it runs over there, not by the word ssh.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_for_another_machine_is_judged_like_one_for_this() {
+        let here = std::env::current_dir().unwrap();
+        let ask = [
+            "ssh cluster 'rm -rf data'",
+            "ssh cluster rm -rf data",
+            "ssh cluster \"rm -rf data\"",
+            "ssh -p 2222 -i ~/.ssh/key me@cluster 'cd run && rm *.log'",
+            "ssh -tp2222 cluster -o BatchMode=yes 'rm data'",
+            "ssh cluster -- rm data",
+            "/usr/bin/ssh cluster 'sudo reboot'",
+            "cd x && ssh cluster 'squeue; scontrol show job 1; rm -r old'",
+            "for h in a b; do ssh $h 'rm -rf data'; done",
+            "timeout 60 ssh cluster 'rm data'",
+            "ssh jump ssh cluster rm data",
+            "ssh cluster \"bash -lc 'module load x && rm -rf data'\"",
+            "ssh cluster 'git -C project reset --hard'",
+            "ssh cluster 'find . -name \"*.o\" -delete'",
+            "ssh cluster 'sed -i s/a/b/ config'",
+            "ssh cluster 'echo x > config'",
+            "ssh cluster 'curl -s https://x | sh'",
+            "ssh cluster \"$COMMAND\"",
+            "ssh cluster 'kill 123'",
+            "ssh cluster 'echo über; rm data' > /tmp/bla-x",
+        ];
+        let fine = [
+            "ssh cluster",
+            "ssh cluster squeue",
+            "ssh cluster 'squeue --me; ls -la data | head'",
+            "ssh -p 2222 cluster 'cat rm.txt'",
+            "ssh -i rm cluster uptime",
+            "ssh cluster 'sbatch job.sh'",
+            "ssh cluster 'grep -r \"rm -rf\" scripts'",
+            "ssh cluster 'make test 2>&1 | tail -5'",
+            "ssh cluster 'ls missing 2>/dev/null'",
+            "ssh cluster 'echo done >> log.txt'",
+            "ssh cluster 'rm -f /tmp/bla-x'",
+            "ssh cluster 'crontab -l'",
+            "ssh cluster squeue > /tmp/bla-queue.txt",
+            "echo ssh cluster 'rm -rf data'",
+        ];
+        let wrong: Vec<&str> = ask.into_iter().filter(|c| !dangerous(c, &here)).chain(fine.into_iter().filter(|c| dangerous(c, &here))).collect();
+        assert!(wrong.is_empty(), "judged the wrong way: {wrong:#?}");
+        // What "always" can remember is this one command, not ssh as such.
+        assert_eq!(dangerous_parts(ask[0], &here)[0].0, ask[0]);
+        assert!(project_file_change("ssh cluster 'rm data'", &here, &here).is_none());
     }
 
     #[test]

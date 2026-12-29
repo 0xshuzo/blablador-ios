@@ -11,6 +11,7 @@
 | `-s, --system TEXT` | extra instructions |
 | `-t, --thinking` | show the thinking in one-shot mode (a chat always shows it, dimmed) |
 | `-c, --continue` / `-r, --resume [ID, name or search terms]` | Continue the last session here, or resume by ID (its first 8 characters are enough) or exact name. `bla -r` opens a picker of this project's sessions; `--all` shows every project. In the picker Ctrl+A toggles all projects, Ctrl+B filters by Git branch, Ctrl+P previews, Ctrl+R renames and Ctrl+D deletes after a second Ctrl+D. On Mac it also lists [app chats](../../docs/architecture/storage.md#interactive-cli-history-on-mac). |
+| `--ssh HOST[:PATH]` | [work on another machine](#working-on-another-machine): the chat stays here, files and commands are there |
 | `--mode MODE` | default, careful, plan, yolo |
 | `-y, --yes` | approve everything that would ask |
 | `--no-tools` | just answer |
@@ -155,6 +156,29 @@ running, a command carries on after bla closes, its output is kept, and the next
 Ctrl-C all quit the same way, even during a turn: the turn is stopped, and if it has not stopped within 10
 seconds its jobs, agents and teams are stopped and bla exits. A terminal that goes away stops them too, since
 nobody is left to answer. For agents, teams and what else can run asynchronously see [agents](plugins.md#agents).
+
+## Working on another machine
+
+```sh
+bla --ssh me@cluster.example.org:projects/simulation
+```
+
+The chat, your settings and the API key stay on this computer. bla reads, edits and searches files on the other machine, and
+runs commands there. Nothing is installed there: it needs only a POSIX shell. `HOST` is whatever `ssh HOST` accepts, so
+names, keys and jump hosts from `~/.ssh/config` work. `PATH` starts at your home folder there.
+
+- **Signing in.** Your own `ssh` connects before the chat opens, and asks for a password or a one-time code if it needs
+  one. bla never sees it. Later steps share that connection (on Windows, each step signs in again, so use a key). If it is
+  lost, `/ssh` connects again.
+- **Permissions.** It starts in careful mode, because bla cannot see from here whether a command there would overwrite
+  something. `--mode default` changes that. Approvals you give with **Always** count for that machine and folder only. A
+  file inside the project is not written when a link leads it out of the project.
+- **Commands** run in a login shell, so a cluster's `module` works. Stopping one stops it there too, and so does losing the
+  connection. Put long work into the machine's own job scheduler.
+- **Coming back.** `bla --ssh HOST:PATH -c` continues the last conversation there, and `bla -r ID` connects by itself.
+- **Not available:** files in `/tree` and `/undo` (the chat still goes back), teams, audits, the Lean tools, and completing
+  file names. The project's `AGENTS.md` is read as notes. Its `.bla` settings are not used. Hooks and connected servers run
+  on this computer.
 
 ## Voice
 

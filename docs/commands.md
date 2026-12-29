@@ -35,6 +35,7 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/autocompact` | Automatic | Automatic | Automatic | Automatic | CLI only: choose the token budget before the conversation is summarised, or `auto` to follow the model. The apps compact on their own threshold and offer no control. |
 | `/usage` | — | — | — | — | CLI only: what this session has spent, the requests bla sent in the last minute, and the rate limits it was actually refused by. Blablador sends no quota headers, so what is left cannot be shown. |
 | `/stats` | — | — | — | — | CLI only: a calendar of active days and tokens a day per model, from a local ledger. The apps keep no such history. |
+| `/ssh` | — | — | — | — | CLI only: connect again to the machine a chat started with `--ssh` works on. |
 | `/login` | Settings | Settings | Settings | Settings | Authenticate or replace a key. |
 | `/voice` | `/talk` | `/talk` | `/talk` | `/talk` | Live conversation. Audio engines and interruption rules differ. |
 | `/steer` | Steer button | — | Steer button | Steer button | CLI injects a message during the turn. The button stops the reply and sends the queued message. |

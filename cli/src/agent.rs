@@ -58,7 +58,10 @@ pub struct Agent {
 
 pub fn base_prompt(cwd: &std::path::Path) -> String {
     // The shell matters: the `bash` tool runs `cmd /C` on Windows, where the Unix commands don't exist.
-    let shell = if cfg!(windows) {
+    let far = crate::ssh::active();
+    let shell = if far.is_some() {
+        "The bash tool runs commands there, through a login shell (bash where there is one)."
+    } else if cfg!(windows) {
         "The bash tool runs through cmd.exe on this Windows machine, so give it cmd commands: dir, where, copy, \
          del, mkdir; path separators are \\. PowerShell one-liners go through powershell -NoProfile -Command \"...\"."
     } else {
@@ -97,12 +100,12 @@ pub fn base_prompt(cwd: &std::path::Path) -> String {
          back or retell the process.\n\n\
          Today is {}. The system is {}. The working directory is {}.",
         crate::util::today(),
-        std::env::consts::OS,
+        far.as_ref().map_or(std::env::consts::OS.to_string(), |f| format!("{} on {}, reached over SSH", f.system, f.host)),
         cwd.display()
     );
     prompt.push_str("\n\n");
     prompt.push_str(blablador_engine::prompt::EVIDENCE_BOUNDARY);
-    let worktree = blablador_engine::prompt::worktree_note(cwd);
+    let worktree = if far.is_none() { blablador_engine::prompt::worktree_note(cwd) } else { "" };
     if !worktree.is_empty() {
         prompt.push_str("\n\n");
         prompt.push_str(worktree);
@@ -152,7 +155,7 @@ impl Agent {
         if let Some(groups) = self.host.groups() {
             groups.on_for_history(&self.session.messages);
         }
-        self.files = (self.interactive && self.host.plugins.iter().any(|p| p.name() == "checkpoints"))
+        self.files = (self.interactive && self.session.host.is_none() && self.host.plugins.iter().any(|p| p.name() == "checkpoints"))
             .then(|| crate::snapshots::Files::open(&self.session.cwd, &self.session.id));
         let ps = self.plugin_session();
         self.host.session_start(&ps);
@@ -459,16 +462,16 @@ impl Agent {
     /// "Always" answers given earlier in this project.
     fn load_always(&mut self) {
         let all: serde_json::Map<String, Value> = std::fs::read(Self::approvals_file()).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
-        let here = self.session.cwd.display().to_string();
+        let here = self.session.project();
         self.always = all.get(&here).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect();
     }
 
-    fn save_always(cwd: &std::path::Path, always: &HashSet<String>) {
+    fn save_always(project: String, always: &HashSet<String>) {
         let file = Self::approvals_file();
         let mut all: serde_json::Map<String, Value> = std::fs::read(&file).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
         let mut keys: Vec<&String> = always.iter().collect();
         keys.sort();
-        all.insert(cwd.display().to_string(), Value::from(keys.into_iter().cloned().collect::<Vec<_>>()));
+        all.insert(project, Value::from(keys.into_iter().cloned().collect::<Vec<_>>()));
         if let Some(dir) = file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -659,7 +662,7 @@ impl Harness for Seat<'_> {
             Approval::Always => {
                 self.always.extend(keys);
                 if self.persist_approvals {
-                    Agent::save_always(&self.session.cwd, self.always);
+                    Agent::save_always(self.session.project(), self.always);
                 }
                 true
             }

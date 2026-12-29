@@ -273,8 +273,8 @@ pub fn folder_suggestion(path: Option<&str>, last: Option<&Path>) -> Option<Path
 /// The tools agent mode adds: bla's file tools and a shell, in the folder.
 pub fn workspace_tools(handle: &Handle) -> Vec<Arc<dyn Tool>> {
     let mut tools: Vec<Arc<dyn Tool>> = blablador_engine::files::file_tools(Arc::new(blablador_engine::files::Seen::default()));
-    tools.push(Arc::new(blablador_engine::search::Glob));
-    tools.push(Arc::new(blablador_engine::search::Grep));
+    tools.push(Arc::new(blablador_engine::search::Glob(Arc::new(blablador_engine::place::Here))));
+    tools.push(Arc::new(blablador_engine::search::Grep(Arc::new(blablador_engine::place::Here))));
     tools.push(Arc::new(DesktopBash { handle: handle.clone() }));
     tools
 }

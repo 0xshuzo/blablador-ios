@@ -142,6 +142,7 @@ Other safeguards:
   leads, not by its name.
 - **Writing outside the project:** a shell redirection (`>`, `>>`) or `tee` to a file outside the project and the
   temporary folder asks first.
+- **Commands over `ssh`:** `ssh HOST 'COMMAND'` is judged by the command it runs there. `squeue` runs, `rm -rf data` asks.
 - **Private files:** `~/.bla` (or `BLA_HOME`) is narrowed to `0700` at every start, so nothing in it is readable
   by other users, whatever its own mode. Sessions, the prompt history, `voice.log`, `telegram.json`, `mcp.json`
   and the key file are created `0600`, and an existing file is narrowed before it is written to (no effect on

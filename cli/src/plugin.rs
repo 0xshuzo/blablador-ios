@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use blablador_engine::place::Place;
 pub use blablador_engine::tool::{Decision, Kind, Tool, ToolCtx, ToolOutput};
 
 /// Plugins get what they need from these; not every built-in plugin reads every field.
@@ -113,6 +114,10 @@ pub trait Plugin: Send + Sync {
     fn session_end(&self, _session: &Session) {}
     /// The tool groups this plugin keeps, if it is the one that does. The host sends only the tools of groups that are on.
     fn tool_groups(&self) -> Option<ToolGroups> {
+        None
+    }
+    /// Where the files and commands are that the core tools work on, when it is not this computer.
+    fn place(&self) -> Option<Arc<dyn Place>> {
         None
     }
     /// Groups this plugin puts its own tools in, held back like bla's until one is on (an MCP server's tools).

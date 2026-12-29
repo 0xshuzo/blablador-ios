@@ -64,6 +64,7 @@ many times, so keep each of them short.
 | `user_prompt` | Rewrite or refuse what you typed | context (`@file`), hooks |
 | `before_request` | Rewrite the history | compaction, tasks |
 | `pre_tool`, `post_tool` | Judge a call, or change its result | permissions, hooks |
+| `place` | Say where files and commands are | ssh |
 | `turn_end` | Keep a finished turn going | plan (`/goal`) |
 
 [The registry](../../cli/src/plugins/mod.rs) lists the built-in plugins and loads those that are on. Order matters: when
@@ -74,6 +75,12 @@ plugin through [JSON-RPC](../../cli/PLUGINS.md), in its own process and without 
 
 A [tool](../../shared/engine/src/tool.rs) has a name, a schema and a **kind**: `Read`, `Write`, `Exec` or `Internal`.
 The kind decides whether it may run in parallel and what each permission mode does with it.
+
+The file, search and shell tools work at a [`Place`](../../shared/engine/src/place.rs): this computer, unless a plugin's
+`place` hook names another. The [`ssh`](../../cli/src/plugins/ssh.rs) plugin does, so the model uses the same tools on a
+remote machine. Its [connection](../../cli/src/ssh.rs) is the user's own `ssh`. A command there goes through a small process
+of bla's own (`bla __ssh`), a [job](agent-engine.md#inside-a-terminal-turn) like any other. The far side stops the command
+when the connection closes. A tool that opens files itself, instead of through `Place`, works on this computer only.
 
 Core tools are always sent. The rest are in groups such as `images`, `lean` or `timers`
 ([`TOOL_GROUPS`](../../cli/src/plugin.rs)), and a group is sent only once it is on: from the `toolGroups` setting, with

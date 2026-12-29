@@ -1382,6 +1382,7 @@ pub const RESERVED: &[&str] = &[
     "speech",
     "stats",
     "status",
+    "ssh",
     "steer",
     "swarm",
     "system",

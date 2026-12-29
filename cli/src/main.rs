@@ -36,6 +36,7 @@ mod session;
 mod snapshots;
 mod sqlite_sessions;
 mod speed;
+mod ssh;
 mod stats;
 mod team;
 mod telegram;
@@ -85,6 +86,7 @@ Options:
                         with a session's exact name, that session; with other words, the picker
                         searching everything said for them
       --all             with -r, include all projects and Mac app chats
+      --ssh HOST[:PATH] work on another machine: the chat stays here, files and commands are there
       --mode MODE       permissions: default (edits allowed), careful, plan or yolo
   -y, --yes             approve everything that would ask (careful)
       --no-tools        just answer, without tools
@@ -114,6 +116,8 @@ struct Args {
     continue_last: bool,
     resume: Option<String>,
     all: bool,
+    /// The machine and folder to work on, `HOST:PATH`.
+    ssh: Option<String>,
     mode: Option<String>,
     yes: bool,
     no_tools: bool,
@@ -181,6 +185,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                     a.resume = it.next();
                 }
             }
+            "--ssh" => a.ssh = Some(value(&mut it, &arg)?),
             "--mode" => a.mode = Some(value(&mut it, &arg)?),
             "-y" | "--yes" => a.yes = true,
             "--no-tools" => a.no_tools = true,
@@ -253,6 +258,11 @@ fn main() {
             println!("{}", update::report().unwrap_or_else(|| format!("Could not reach GitHub; read {}/latest.", update::RELEASES)));
         }
         return;
+    }
+
+    // What a command on another machine runs through, started by bla itself.
+    if argv.first().is_some_and(|a| a == ssh::PROCESS_ARG) {
+        ssh::run(&argv[1..]);
     }
 
     // A team's own process, which bla starts itself. Named so nobody types it: `bla team` is an ordinary word.
@@ -373,6 +383,12 @@ fn main() {
     } else if let Some(m) = args.model.as_deref().filter(|m| !blablador_models::is_chat_capable(m)) {
         fail(&format!("{m} is for {}, not for chatting.", blablador_models::kind(m).name()));
     }
+    // On another machine from here on: connected before anything draws on the screen, since ssh may ask for a password or
+    // a code. A helper is told by the bla that started it, and finds that connection open.
+    let told = std::env::var(ssh::ENV).ok().filter(|t| !t.is_empty());
+    if let Some(target) = args.ssh.clone().or(told.clone()) {
+        work_at(&target, told.is_none());
+    }
     // A resumed session runs in its own folder, with that folder's settings, trust and plugins.
     let resumed = if let Some(id) = &args.resume {
         // Not an id: choose (or search for) the conversation in the picker.
@@ -386,7 +402,7 @@ fn main() {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() || args.json {
                 fail("An interactive terminal is required to pick a session. Use bla sessions, then bla -r ID.");
             }
-            picker::pick(&cwd, id, args.all).unwrap_or_else(|| std::process::exit(0))
+            picker::pick(&project_here(&cwd), id, args.all).unwrap_or_else(|| std::process::exit(0))
         };
         let id = &id;
         Some(if id.starts_with("app:") {
@@ -395,15 +411,24 @@ fn main() {
             Session::open(id).unwrap_or_else(|e| fail(&e))
         })
     } else if args.continue_last {
-        match Session::last_in(&cwd) {
+        match Session::last_in(&project_here(&cwd).to_string_lossy()) {
             Some(id) => Some(Session::open(&id).unwrap_or_else(|e| fail(&e))),
             None => fail("No earlier session in this folder."),
         }
     } else {
         None
     };
+    // One that was had on another machine goes on there.
+    if let Some(s) = &resumed {
+        match (&s.host, ssh::active()) {
+            (Some(_), None) => work_at(&s.project(), true),
+            (host, Some(far)) if host.as_deref() != Some(&far.host) || s.cwd != far.root => fail(&format!("That session is in {}, not in {}.", s.project(), far.target())),
+            _ => {}
+        }
+    }
+    let far = ssh::active();
     let cwd = match &resumed {
-        Some(s) if s.cwd != cwd => {
+        Some(s) if s.cwd != cwd && far.is_none() => {
             if std::env::set_current_dir(&s.cwd).is_err() {
                 fail(&format!("The session's folder {} is gone.", s.cwd.display()));
             }
@@ -411,7 +436,9 @@ fn main() {
         }
         _ => cwd,
     };
-    let mut settings = Settings::load(&cwd).unwrap_or_else(|e| fail(&e));
+    // A project's settings are read from this computer only: on another machine the user's own apply, and nothing there is
+    // trusted to change them.
+    let mut settings = Settings::load(if far.is_some() { util::bla_home() } else { cwd.clone() }.as_path()).unwrap_or_else(|e| fail(&e));
     // A default saved before bla knew better (alias-clef, an embedder) would make every question a 404.
     if !blablador_models::is_chat_capable(&settings.model) {
         settings.model = blablador_models::DEFAULT_MODEL.to_string();
@@ -429,6 +456,8 @@ fn main() {
         Some(m) => Mode::parse(m).unwrap_or_else(|| fail("Modes: default, careful, plan, yolo")),
         // Serving on Telegram is reachable from a phone: careful unless set otherwise.
         None if args.telegram => Mode::Careful,
+        // Whether a command there would overwrite something cannot be seen from here, so it is asked about.
+        None if far.is_some() => Mode::Careful,
         None => Mode::Default,
     };
     let mut disabled = args.disabled.clone();
@@ -437,6 +466,10 @@ fn main() {
         // belongs to `swarm` — so naming it did nothing, and `messages` and `timer` were missing, which left
         // `--no-tools` handing the model five tools after it was told to have none.
         disabled.extend(plugins::TOOL_PLUGINS.iter().map(|p| p.to_string()));
+    }
+    // Without the plugin the tools would work on this computer, at paths meant for the other one.
+    if far.is_some() && settings.plugins.disabled.iter().chain(&disabled).any(|p| p == "ssh") {
+        fail("The ssh plugin is off, so bla cannot work on another machine. Turn it on in /plugins, or leave out --ssh.");
     }
     let (plugins, warnings) = plugins::load(plugins::Options {
         settings: &settings,
@@ -502,8 +535,8 @@ fn main() {
     let model_now = args.model.as_deref().unwrap_or(&settings.model);
     let session = match (resumed, registry::self_id()) {
         (Some(s), _) => s,
-        (None, Some(mine)) => Session::named(&mine, &cwd, model_now),
-        (None, None) => Session::new(&cwd, model_now),
+        (None, Some(mine)) => Session::named(&mine, far.as_ref().map_or(&cwd, |f| &f.root), model_now),
+        (None, None) => Session::new(far.as_ref().map_or(&cwd, |f| &f.root), model_now),
     };
 
     // This conversation is an agent too, so the registry has the parent of whatever it starts and a viewer can
@@ -1130,6 +1163,19 @@ fn shown_title(agent: &Agent) -> String {
     }
 }
 
+/// Connects to another machine and works there from now on, or ends bla saying why not.
+fn work_at(target: &str, ask: bool) {
+    match ssh::Remote::connect(target, ask) {
+        Ok(far) => far.activate(),
+        Err(e) => fail(&e),
+    }
+}
+
+/// The project as sessions are listed by it: this folder, or the one on the other machine.
+fn project_here(cwd: &std::path::Path) -> PathBuf {
+    ssh::active().map_or(cwd.to_path_buf(), |far| PathBuf::from(far.target()))
+}
+
 /// Goes on from another point of the conversation, with the files as they were there if the user wants that. `draft`: a
 /// message of theirs to edit and send again.
 fn go_back(agent: &mut Agent, screen: &mut tui::Screen, node: Option<usize>, draft: &str) {
@@ -1247,7 +1293,7 @@ fn resume_into(agent: &mut Agent, screen: &mut tui::Screen, id: &str) {
     let args = id;
     match if args.starts_with("app:") { app_chats::open(args, &agent.session.cwd, &agent.model) } else { Session::open(args) } {
         // Another folder has its own settings, trust and plugins: start bla there instead.
-        Ok(s) if s.cwd != agent.session.cwd => screen.error(&format!("That session is in {}; run bla -r {args} there.", s.cwd.display())),
+        Ok(s) if s.project() != agent.session.project() => screen.error(&format!("That session is in {}; run bla -r {args} there.", s.project())),
         Ok(s) => {
             let n = s.messages.len();
             agent.switch(s);
@@ -1292,6 +1338,7 @@ const CHAT_HELP: &str = "/help         this list
 /usage        rate limits bla has run into
 /stats        requests and tokens over time, by model
 /jobs         agents and background jobs: what is running, what it spent, and what it did
+/ssh          connect again to the machine this chat works on (bla --ssh HOST:PATH)
 /login        give or change the API key
 /model [WORDS]  pick the model from a list (WORDS narrows it)
 /decide [SITUATION]  ask the decision model (alias-clef) a few questions, step by step
@@ -1328,7 +1375,8 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         rx
     }));
     agent.start();
-    let cwd = util::display_path(&util::home(), &agent.session.cwd);
+    let cwd = if agent.session.host.is_some() { agent.session.project() } else { util::display_path(&util::home(), &agent.session.cwd) };
+    let local = agent.session.host.is_none();
     let mut lines = vec![
         agent.model.clone(),
         cwd.clone(),
@@ -1339,10 +1387,10 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
     if !agent.session.messages.is_empty() {
         lines.push(format!("Resumed {} ({} messages).", agent.session.id, agent.session.messages.len()));
     }
-    if !settings.project_trusted && config::project_root(&agent.session.cwd).join(".bla").exists() {
+    if local && !settings.project_trusted && config::project_root(&agent.session.cwd).join(".bla").exists() {
         lines.push("This project has a .bla folder; its hooks and plugins are ignored until `bla trust`.".into());
     }
-    if !settings.project_trusted && plugins::context::project_has_instructions(&agent.session.cwd) {
+    if local && !settings.project_trusted && plugins::context::project_has_instructions(&agent.session.cwd) {
         lines.push("This project brings its own AGENTS.md or CLAUDE.md; bla asks before commands here until `bla trust`.".into());
     }
     // Anything an earlier session was asked to leave running. Offering to keep something and then never
@@ -1362,7 +1410,9 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
     // A resumed conversation (bla -r, bla -c) shows what it has spent so far, not 0.
     let (sent, got) = session_totals(&agent.session.id);
     screen.set_usage(sent, got);
-    screen.watch_pr(agent.session.cwd.clone());
+    if local {
+        screen.watch_pr(agent.session.cwd.clone());
+    }
     let mut commands: Vec<(String, String)> = CHAT_HELP
         .lines()
         .filter_map(|l| l.strip_prefix('/'))
@@ -1497,6 +1547,18 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 }
                 // The way out of the circle the error message used to send people round: `bla login` cannot be
                 // typed in here, but this can.
+                "ssh" => match ssh::active() {
+                    Some(far) => {
+                        let guard = screen.suspend();
+                        let again = ssh::Remote::connect(&far.target(), true);
+                        guard.resume();
+                        match again {
+                            Ok(_) => screen.notice(&format!("Connected to {}.", far.host)),
+                            Err(e) => screen.error(&e),
+                        }
+                    }
+                    None => screen.notice("This chat works on this computer. bla --ssh HOST:PATH starts one that works on another."),
+                },
                 "login" => {
                     let guard = screen.suspend();
                     let saved = login();
@@ -1690,7 +1752,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         args.to_string()
                     } else {
                         let dialog =
-                            picker::Dialog::new(&agent.session.cwd, if args == "--all" { "" } else { args }, args == "--all").keeping(&agent.session.id);
+                            picker::Dialog::new(std::path::Path::new(&agent.session.project()), if args == "--all" { "" } else { args }, args == "--all").keeping(&agent.session.id);
                         let Some(id) = screen.session_dialog(dialog) else { continue };
                         id
                     };
@@ -1863,6 +1925,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     screen.say(&format!("{how} to send feedback:\n{url}"));
                 }
                 // In a folder with a stopped audit, ask before starting another: a question, not an action word.
+                "audit" if ssh::active().is_some() => screen.error("An audit reads files on this computer. Run bla on the other machine for one there."),
                 "audit" if !args.split_whitespace().any(|a| a.starts_with('-')) => {
                     let target = if args.trim().is_empty() { agent.session.cwd.clone() } else { util::resolve(&agent.session.cwd, args.trim()) };
                     let args = match audit::stopped_of(&target) {
