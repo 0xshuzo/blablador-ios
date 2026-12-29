@@ -182,7 +182,8 @@ the settings below that are lists rather than choices, are edited by hand.
 | `maxAgentDepth` | how far agents may nest (3). 1 lets only this conversation start agents; 2 lets those start their own. `maxAgents` still caps how many are alive at once, however deep |
 | `teamStart` | who starts a team: `user` (only a typed `/swarm`, one team each time) or `auto` (the model may also start one team by itself for each message; the permission mode still asks first unless it is yolo) |
 | `toolGroups` | tool groups sent from the start of every session: `images`, `audio`, `models`, `lean`, `timers`, `messages`, `teams`, `artifacts`, `chats`, `tasks`, `codemode`, `verify`, a connected MCP server's name, or `all`. Empty, the default: only the core tools; the rest come on when you type `/tools on NAME`, use a command that needs them (`/cron`, `/lean`, `/swarm`) or the model calls `enable_tools` |
-| `rateLimitRetries` | how often a request is sent again when the server says it is over its rate limit (`10`). bla waits as long as the server says each time, or a minute when it doesn't say. A wait of more than ten minutes ends the turn instead. `0`: never. Teams and audits go to another model instead |
+| `rateLimitRetries` | how often a request is sent again when the server says it is over its rate limit (`10`). bla waits as long as the server says each time, or a minute when it doesn't say. Longer than 45 seconds, and a [backup model](#when-a-model-cannot-answer) takes over instead. Without one, a wait of more than ten minutes ends the turn. `0`: never |
+| `backupModels` | the models that [stand in](#when-a-model-cannot-answer), in this order, when the chosen one cannot answer. Unset: `deepseek-v4.1-flash-at-hzdr`, `alias-code`, `alias-large`, `alias-huge`, `alias-fast` on Blablador, none on another endpoint. `[]`: none, and the error ends the turn |
 | `questionWait` | how many minutes a question from the model may hold up its work (`5`). After that it goes on with something else and the question stays open. `0`: until you answer |
 | `skillList` | how much of the model's window the list of skills may take, in percent (`1`). Every name is listed; long descriptions are cut to fit, the longest first. `0` lists only names, `100` cuts nothing |
 | `perModel` | how many requests a team (across its whole tree of sub-teams) sends to one model at once (`0`, no limit of bla's own). A rate limit (HTTP 429) still drops that model to one at a time until it answers again, so your account's limit decides. An audit sends 2 to each model unless this is set. More agents at once also need `maxAgents` raised. Read when a team or audit starts |
@@ -278,12 +279,23 @@ lines are never rewritten. Nothing in it leaves the machine. Delete the file to 
 - `BLA_ANOMALY_OBSERVE=1` and `BLA_REPEAT_GUARD_OBSERVE=1` only log what those guards would do (tag and preview on
   standard error) and leave the reply and the calls alone, for checking for false positives.
 - A request that finds no network waits for it: in a chat until it is back or you press Esc, in a script or a helper for
-  ten minutes. Over the rate limit, it waits as [`rateLimitRetries`](#settings-and-trust) says. A connection that breaks and a server that is briefly down are tried three more times.
+  ten minutes. Over the rate limit, it waits as [`rateLimitRetries`](#settings-and-trust) says. A connection that breaks and a server that is briefly down are tried three more times. After that a [backup model](#when-a-model-cannot-answer) takes over.
 - `BLA_VERIFY_TIMEOUT_MS` (default 45 minutes) and `BLA_VERIFY_MAX_TURNS` (default 100 model requests) limit the
   reviewer that the `verify` tool group's `AuditSpec` starts.
 - Harness reminders (such as the plan reminder) are sent as mid-history `system` messages; a server that refuses
   that role automatically gets them wrapped in `<system-reminder>` as a user message instead, remembered per model.
 
+## When a model cannot answer
+
+When the model is down, broken or over its rate limit for more than 45 seconds, another one takes over and carries on where
+it stopped. Nothing already done is done again. bla says which model answers, and the line under the input box shows it.
+From your next message on, the model you chose is asked again once it has rested: ten minutes, or as long as its rate limit
+lasts. `/model` chooses for good.
+
+- [`backupModels`](#settings-and-trust) sets who takes over. Only models that the endpoint serves are used.
+- Nobody takes over when that would not help: no network, a wrong API key, or a request the server does not accept.
+- It works in a chat, in `bla "question"` and in helpers. A script that must stay on one model sets `"backupModels": []`.
+- Teams and audits judge errors by the same rules, but move each agent along [their own lists](plugins.md#which-models-a-team-uses).
 
 ## Restricted code and SQLite sessions
 

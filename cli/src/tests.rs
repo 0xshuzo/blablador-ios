@@ -1132,3 +1132,89 @@ fn tools_turned_on_mid_turn_are_sent_on_the_next_step() {
     assert!(names(1).contains(&"artifact_write".to_string()), "{:?}", names(1));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A server with these models. `down` gives the error a model answers with; the others answer with their name, after one
+/// tool call. What each request asked: the model and its messages.
+fn models_server(models: &'static [&'static str], down: fn(&str) -> Option<&'static str>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut length, mut first) = (0, String::new());
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let (status, kind, out) = if first.starts_with("GET") {
+                let data: Vec<Value> = models.iter().map(|m| json!({"id": m})).collect();
+                ("200 OK", "application/json", json!({"data": data}).to_string())
+            } else {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                log.lock().unwrap().push(body.clone());
+                let model = body["model"].as_str().unwrap();
+                let after_tool = body["messages"].as_array().unwrap().last().unwrap()["role"] == "tool";
+                match down(model) {
+                    // It breaks in the middle of the work, not at its first step.
+                    Some(status) if after_tool || models.len() == 1 => (status, "application/json", "{}".to_string()),
+                    _ => {
+                        let part = if after_tool { text(&format!("said by {model}")) } else { call("c1", "write", json!({"path": "a.txt", "content": "a"})) };
+                        ("200 OK", "text/event-stream", format!("data: {part}\n\ndata: [DONE]\n\n"))
+                    }
+                }
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+        }
+    });
+    (address, seen)
+}
+
+#[test]
+fn another_model_carries_on_where_the_chosen_one_broke() {
+    let dir = temp();
+    let (address, seen) = models_server(&["first", "second"], |m| (m == "first").then_some("500 Internal Server Error"));
+    let mut agent = agent(&address, &dir, permissions::Mode::Default);
+    agent.model = "first".into();
+    agent.backups = crate::backup::Backups::new(vec!["not-served".into(), "second".into()]);
+    let mut ui = Recorder::default();
+    agent.turn("write it", &mut ui).unwrap();
+    assert!(ui.text.contains("said by second"), "{}", ui.text);
+    assert_eq!(agent.model, "second");
+    assert!(agent.system_prompt().contains("running as the model second"));
+    let asked = |seen: &[Value]| seen.iter().map(|r| r["model"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(asked(&seen.lock().unwrap()), ["first", "first", "second"]);
+    // The second gets the first one's work, once: the tool it ran is not run again.
+    assert_eq!(seen.lock().unwrap()[2]["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(ui.tools.len(), 1);
+    // The next message goes straight to it, and /model puts the user's choice first again.
+    agent.turn("and again", &mut ui).unwrap();
+    assert_eq!(asked(&seen.lock().unwrap())[3..], ["second", "second"]);
+    agent.choose_model("first");
+    let _ = agent.turn("once more", &mut ui);
+    assert_eq!(asked(&seen.lock().unwrap())[5], "first");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn without_a_backup_the_error_ends_the_turn() {
+    let dir = temp();
+    let (address, seen) = models_server(&["first"], |_| Some("500 Internal Server Error"));
+    let mut agent = agent(&address, &dir, permissions::Mode::Default);
+    agent.model = "first".into();
+    agent.backups = crate::backup::Backups::new(vec!["not-served".into()]);
+    assert!(agent.turn("hi", &mut Recorder::default()).unwrap_err().contains("HTTP 500"));
+    assert_eq!((seen.lock().unwrap().len(), agent.model.as_str()), (1, "first"));
+    let _ = std::fs::remove_dir_all(dir);
+}

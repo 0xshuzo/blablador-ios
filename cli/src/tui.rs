@@ -1670,6 +1670,10 @@ impl Ui for Screen {
         });
     }
 
+    fn model(&mut self, name: &str) {
+        self.with(|s| s.info.switch_model(name));
+    }
+
     fn tool_start(&mut self, name: &str, summary: &str) {
         self.with(|s| {
             let mut item = Item::new(Kind::Tool, name);

@@ -97,6 +97,9 @@ pub struct Settings {
     /// How often a request refused over the rate limit is sent again, each time after the wait the server names. 0: never,
     /// the turn ends there. `rateLimitRetries` in settings.json.
     pub rate_limit_retries: usize,
+    /// The models that stand in, in this order, when the chosen one cannot answer (down, or over its rate limit for long).
+    /// Unset: the usual ones on Blablador, none on another endpoint. Empty: none. `backupModels` in settings.json.
+    pub backup_models: Option<Vec<String>>,
     /// How many minutes a question the model asks may hold up its work. After that it goes on with something else, and the
     /// question stays open. 0: until it is answered. `questionWait` in settings.json.
     pub question_wait: f64,
@@ -161,6 +164,7 @@ impl Default for Settings {
             team_start: "user".into(),
             tool_groups: Vec::new(),
             rate_limit_retries: RATE_LIMIT_RETRIES,
+            backup_models: None,
             question_wait: 5.0,
             skill_list: SKILL_LIST_PERCENT,
             per_model: 0,
@@ -282,6 +286,12 @@ fn untrusted_subset(project: &Value) -> Value {
 }
 
 impl Settings {
+    /// The models that stand in for the chosen one (`backupModels`).
+    pub fn backups(&self) -> Vec<String> {
+        let blablador = self.endpoint.trim().trim_end_matches('/') == DEFAULT_ENDPOINT;
+        self.backup_models.clone().unwrap_or_else(|| if blablador { crate::backup::models_for("", "", None) } else { Vec::new() })
+    }
+
     /// How many requests go to one model at once (`perModel`): 0 for no limit.
     pub fn per_model(&self) -> usize {
         self.per_model
@@ -433,6 +443,15 @@ mod tests {
         assert_eq!((d.per_model(), d.team_budget), (0, 0));
         let set: Settings = serde_json::from_value(json!({"perModel": 16, "teamBudget": 5000})).unwrap();
         assert_eq!((set.per_model(), set.team_budget), (16, 5000));
+    }
+
+    #[test]
+    fn backup_models_are_the_usual_ones_only_on_blablador() {
+        let of = |v: Value| serde_json::from_value::<Settings>(v).unwrap().backups();
+        assert_eq!(of(json!({})), crate::backup::models_for("", "", None));
+        assert!(of(json!({"endpoint": "http://localhost:1234/v1"})).is_empty());
+        assert!(of(json!({"backupModels": []})).is_empty());
+        assert_eq!(of(json!({"endpoint": "http://localhost:1234/v1", "backupModels": ["b"]})), ["b"]);
     }
 
     #[test]

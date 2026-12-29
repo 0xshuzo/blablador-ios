@@ -176,10 +176,13 @@ def run(spec: str, args) -> dict:
     subprocess.run(["git", "-c", "user.name=eval", "-c", "user.email=eval@localhost", "commit", "-q", "--allow-empty",
                     "-m", "task"], cwd=work)
     binary = args.baseline if arm == "oldswarm" else args.bla
+    # Settings in the run's own home. The score is this model's: no other stands in for it.
+    settings = {"backupModels": []}
     if kind == "proof":
-        # No web: a model once searched for the published solution of an IMO problem instead of proving it. Its own
-        # settings, in the run's own home, turn the web plugin off for every agent of the run.
-        (home / "settings.json").write_text(json.dumps({"plugins": {"disabled": ["web"]}}))
+        # No web, for every agent of the run: a model once searched for the published solution of an IMO problem instead of
+        # proving it.
+        settings["plugins"] = {"disabled": ["web"]}
+    (home / "settings.json").write_text(json.dumps(settings))
     env = dict(os.environ, BLA_HOME=str(home), BLA_NO_UPDATE_CHECK="1", BLA_PROOF_HOME=str(proof),
                BLABLADOR_DATA_DIR=str(base / "data"))  # BLA_HOME does not move the memory shared with the apps
     start = time.time()

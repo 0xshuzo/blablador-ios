@@ -103,6 +103,10 @@ in a file the model can read. The list of skills has a budget too: every name, a
 - **Over the rate limit.** The request waits as long as the server says and goes out again, as often as the host's
   [`waits_refused`](../../shared/engine/src/turn.rs) allows. Teams and audits turn this off: their
   [job engine](../../cli/src/engine.rs) moves the job to another model.
+- **The model cannot answer.** [backup.rs](../../cli/src/backup.rs) has the rules, one set for everyone: the usual order of
+  models, what an error says about a model, and which rate limit is worth waiting for. The job engine applies them to a
+  team's and an audit's jobs. In a conversation, the [agent](../../cli/src/agent.rs) runs the same turn again on the next
+  model, over the history as it stands. The shared turn loop knows nothing of it, so the desktop app has no backup models.
 - **A slow command.** One the model set no limit for goes on as a [background job](agent-engine.md#inside-a-terminal-turn)
   after ten minutes, and its result arrives as a message.
 - **Nobody answers a question.** [The box](../../cli/src/question.rs) lets the loop go after a while with `Answer::Later`, and
