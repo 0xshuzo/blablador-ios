@@ -859,7 +859,12 @@ mod tests {
         assert!(!dangerous("K=$(cat key); curl -s \"$U\" | python3 -c \"import json,sys; print(1)\"", &cwd));
         assert!(!dangerous("sh -c 'echo $HOME'", &cwd));
         // Over ssh the far shell parses the command again, so a variable in double quotes is assembled there.
+        // On Windows cmd single quotes are not quotes, so the same line means something else there.
+        #[cfg(unix)]
         assert!(dangerous("ssh host 'python3 -c \"print($X)\"'", &cwd));
+        #[cfg(not(unix))]
+        assert!(!dangerous("ssh host 'python3 -c \"print($X)\"'", &cwd));
+        #[cfg(unix)]
         assert!(!dangerous("ssh host 'python3 -c \"print(1)\"'", &cwd));
         assert!(dangerous("python3 -c $(cat f)", &cwd));
         assert!(dangerous("eval $(ssh-agent)", &cwd));
