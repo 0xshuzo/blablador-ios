@@ -295,13 +295,13 @@ mod tests {
 
     #[test]
     fn a_question_lets_go_after_its_time_and_still_takes_an_answer() {
-        let (mut a, rx) = asked(&["Rebase", "Merge"], false, Some(Duration::from_millis(40)));
+        let (mut a, rx) = asked(&["Rebase", "Merge"], false, Some(Duration::from_secs(60)));
         assert!(!a.give_up(), "not yet");
-        std::thread::sleep(Duration::from_millis(25));
+        // The time is up; a key pressed here starts it again.
+        a.until = Some(Instant::now() - Duration::from_millis(1));
         press(&mut a, KeyCode::Down);
-        std::thread::sleep(Duration::from_millis(25));
         assert!(!a.give_up(), "someone is there: the time started again");
-        std::thread::sleep(Duration::from_millis(30));
+        a.until = Some(Instant::now() - Duration::from_millis(1));
         assert!(a.give_up() && a.is_late() && !a.give_up(), "once");
         let Step::Done(answer) = press(&mut a, KeyCode::Enter) else { panic!("it still takes an answer") };
         assert_eq!(late(&a.text, &answer), "My answer to your question \"Which one?\": Merge");
