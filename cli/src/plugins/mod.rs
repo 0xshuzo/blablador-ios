@@ -6,9 +6,11 @@ pub mod aside;
 pub mod ask;
 pub mod blablador;
 pub mod checkpoints;
+pub mod codemode;
 pub mod compaction;
 pub mod context;
 pub mod core_tools;
+pub mod diff;
 pub mod external;
 pub mod hooks;
 pub mod lean;
@@ -21,9 +23,12 @@ pub mod plan;
 pub mod processes;
 pub use blablador_engine::search;
 pub mod skills;
+pub mod ssh;
 pub mod swarm;
+pub mod tasks;
 pub mod timer;
 pub mod toolbox;
+pub mod verify;
 pub mod web;
 
 use crate::config::Settings;
@@ -37,22 +42,27 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("context", "AGENTS.md and CLAUDE.md instructions, the git branch, and @file mentions"),
     ("permissions", "Allow, ask and deny rules and the default, careful, plan and yolo modes"),
     ("hooks", "Shell hooks at session start, prompt, tool calls and stop (Claude Code format)"),
+    ("ssh", "Works on another machine over SSH, when started with --ssh HOST:PATH"),
     ("skills", "SKILL.md skills: listed in the prompt, loaded on demand, and written by the agent itself"),
     ("memory", "The long-term memory shared with the Blablador apps, frozen into each session's prompt"),
     ("messages", "Reach the user's other sessions and agents: list_agents, send_message, read_messages"),
     ("timer", "Reminders and repeating ticks that come back as a message: timer_set, and /cron for you"),
     ("plan", "update_plan checklists and /goal: keep working until a goal is reached"),
+    ("codemode", "run_code: restricted JavaScript execution in a temporary directory (codemode tool group)"),
+    ("verify", "AuditSpec: opt-in independent post-change review with mechanical validation (verify tool group)"),
+    ("tasks", "task_create, task_get, task_update and task_list: structured tasks with dependencies, reminders and /tasks"),
     ("blablador", "Blablador's other models as tools: vision, OCR, image generation, transcription"),
     ("web", "web_search on Blablador's SearXNG and read_page for public pages and PDFs"),
     ("artifacts", "A place for results too long to say: artifact_write, artifact_read, artifact_list"),
     ("aside", "/btw: a question answered from the conversation without being added to it"),
+    ("diff", "/diff: what changed in the project since the last commit, new files included"),
     ("ask", "ask_user: put a question to the user with a few options instead of burying it in a paragraph"),
     ("swarm", "The agent tool, and teams on one shared board, started by the main agent once the user types /swarm; /agents"),
     ("processes", "/jobs, the page of everything running, and /audit"),
     ("lean", "Lean 4 tools: compile against Mathlib, try tactics, search Mathlib, print axioms; /lean setup installs Lean and Mathlib"),
     ("mcp", "MCP servers from ~/.bla/mcp.json and a trusted project's .mcp.json, as tools"),
-    ("checkpoints", "Keeps files as they were before each turn; /undo restores them"),
-    ("tools", "Sends only the core tools; enable_tools and /tools turn on images, audio, Lean, timers, messages, teams, artifacts, chats"),
+    ("checkpoints", "Keeps what bla changes in the project's files, so /tree and /undo can put them back"),
+    ("tools", "Sends only the core tools; enable_tools and /tools turn on the rest: images, Lean, timers, tasks, MCP servers and more"),
     ("compaction", "Summarises long conversations so they fit the model's context"),
 ];
 
@@ -73,6 +83,9 @@ pub const TOOL_PLUGINS: &[&str] = &[
     "artifacts",
     "ask",
     "plan",
+    "codemode",
+    "verify",
+    "tasks",
     "lean",
     "tools",
 ];
@@ -99,6 +112,14 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     let mut plugins: Vec<Arc<dyn Plugin>> = Vec::new();
     let mut warnings = Vec::new();
     let s = o.settings;
+    // Where the core tools work: the plugin that knows another place says so before they are made.
+    let far = crate::ssh::active();
+    if let Some(far) = &far {
+        plugins.push(Arc::new(ssh::Ssh(far.clone())));
+    }
+    let place = plugins.iter().find_map(|p| p.place()).unwrap_or_else(|| Arc::new(blablador_engine::place::Here));
+    // These read and run the project's files on this computer.
+    let on = |name: &str| on(name) && !(far.is_some() && ["checkpoints", "codemode", "verify", "lean"].contains(&name));
     if on("openai") {
         match openai::OpenAi::new(&s.endpoint, o.api_key.clone(), s.allow_insecure_http) {
             Ok(p) => plugins.push(Arc::new(openai::OpenAiPlugin::new(p.with_sampling(s.sampling.clone())))),
@@ -112,6 +133,15 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         goals = Some(plan.goals());
         plugins.push(Arc::new(plan));
     }
+    if on("codemode") {
+        plugins.push(Arc::new(codemode::Codemode));
+    }
+    if on("verify") {
+        plugins.push(Arc::new(verify::Verify::new()));
+    }
+    if on("tasks") {
+        plugins.push(Arc::new(tasks::Tasks::new()));
+    }
     if on("blablador") {
         plugins.push(Arc::new(blablador::Blablador::new(&s.endpoint, o.api_key.clone(), &o.model)));
     }
@@ -121,7 +151,7 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         let p = &s.permissions;
         let perms = Arc::new(
             permissions::Permissions::new(o.mode, &p.allow, &p.ask, &p.deny, s.project_trusted)
-                .with_foreign_instructions(!s.project_trusted && on("context") && context::project_has_instructions(o.cwd))
+                .with_foreign_instructions(!s.project_trusted && (far.is_some() || on("context") && context::project_has_instructions(o.cwd)))
                 .with_audit_roots(o.audit_roots.clone()),
         );
         permissions = Some(perms.clone());
@@ -136,10 +166,10 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         plugins.push(Arc::new(toolbox::Toolbox::new(&wanted)));
     }
     if on("core-tools") {
-        plugins.push(Arc::new(core_tools::CoreTools::new()));
+        plugins.push(Arc::new(core_tools::CoreTools::at(place.clone())));
     }
     if on("context") {
-        plugins.push(Arc::new(context::Context { trusted: s.project_trusted }));
+        plugins.push(Arc::new(context::Context { trusted: s.project_trusted, place: place.clone(), away: far.is_some() }));
     }
     if on("hooks") {
         // The user's hooks and those of the packages that are on.
@@ -160,7 +190,7 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         // A recipe says which plugins it needs; these are the ones that are on.
         let mut on_now: Vec<String> = BUILT_IN.iter().map(|(n, _)| n.to_string()).filter(|n| on(n)).collect();
         on_now.extend(s.plugins.external.iter().map(|e| e.name.clone()));
-        plugins.push(Arc::new(skills::Skills::new(own, dirs).with_context(o.cwd, s.project_trusted, on_now)));
+        plugins.push(Arc::new(skills::Skills::new(own, dirs).with_context(o.cwd, s.project_trusted, on_now).with_list_percent(s.skill_list)));
     }
     if on("messages") {
         plugins.push(Arc::new(messages::Messages));
@@ -188,6 +218,9 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     }
     if on("aside") {
         plugins.push(Arc::new(aside::Aside));
+    }
+    if on("diff") {
+        plugins.push(Arc::new(diff::Diff));
     }
     // A team's planner: the plan tools, given only in the planner's own process.
     if let Some(planner) = crate::team::PlannerTools::from_env() {

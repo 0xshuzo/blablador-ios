@@ -35,11 +35,9 @@ object RoomMapper {
 
     fun defaultSession(now: Date = Date(), random: kotlin.random.Random? = null): String {
         val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
-        val tag = if (random != null) (1..4).map { chars[random.nextInt(chars.length)] }.joinToString("")
-        else {
-            val secure = java.security.SecureRandom()
-            (1..4).map { chars[secure.nextInt(chars.length)] }.joinToString("")
-        }
+        val secure = if (random == null) java.security.SecureRandom() else null
+        val nextInt: (Int) -> Int = if (random != null) { { random.nextInt(it) } } else { { secure!!.nextInt(it) } }
+        val tag = (1..26).map { chars[nextInt(chars.length)] }.joinToString("")
         return "room-" + SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(now) + "-" + tag
     }
 

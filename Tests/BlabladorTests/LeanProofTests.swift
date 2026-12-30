@@ -19,7 +19,29 @@ final class LeanProofTests: XCTestCase {
 
     func testAcpPermission() {
         XCTAssertEqual(AcpLine.parse(#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c","title":"bash cp paper.pdf ~/Downloads","kind":"execute","status":"pending","content":[{"type":"content","content":{"type":"text","text":"outside"}}]},"options":[]}}"#),
-                       .permission(id: 7, title: "bash cp paper.pdf ~/Downloads", reason: "outside"))
+                       .permission(id: 7, title: "bash cp paper.pdf ~/Downloads", summary: "bash cp paper.pdf ~/Downloads", reason: "outside"))
+        let long = String(repeating: "x", count: 700)
+        let full = AcpLine.parse(#"{"jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{"toolCall":{"title":"bash …","rawInput":{"summary":"bash echo "# + long + #"SENTINEL"},"content":[]}}}"#)
+        if case let .permission(id, title, summary, _)? = full {
+            XCTAssertEqual(id, 8)
+            XCTAssertEqual(title, "bash …")
+            XCTAssertTrue(summary.hasSuffix("SENTINEL"))
+        } else {
+            XCTFail("rawInput.summary was not parsed")
+        }
+    }
+
+    func testAcpModeFollowsCommandRule() {
+        XCTAssertEqual(LeanProof.acpArguments(commandRule: .allow), ["acp", "--quiet", "--mode", "accept-edits"])
+        XCTAssertEqual(LeanProof.acpArguments(commandRule: .ask), ["acp", "--quiet", "--mode", "careful"])
+        XCTAssertEqual(LeanProof.acpArguments(commandRule: .never), ["acp", "--quiet", "--mode", "careful"])
+    }
+
+    @MainActor
+    func testOversizedAcpLineFailsWithoutParsing() {
+        let proof = LeanProof()
+        proof.receive(Data(repeating: 0x61, count: LeanProof.maxLineBytes + 1))
+        XCTAssertTrue(proof.transcript(running: false).contains("oversized"))
     }
 
     func testMadeFilesAreThisRunsPDFs() throws {

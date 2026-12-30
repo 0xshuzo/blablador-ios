@@ -15,7 +15,8 @@
 //! This is core rather than a plugin for the same reason [`crate::registry`] and [`crate::events`] are: more
 //! than one plugin needs the same table, and a table per plugin would mean a job the other one cannot see.
 
-use std::io::Write;
+use base64::Engine;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,255 @@ use crate::util;
 const KEEP: usize = 200_000;
 /// Most returned by one read.
 const SHOW: usize = 30_000;
+/// A shell job whose log grows past this is stopped (256 MB).
+pub const MAX_LOG_BYTES: u64 = 256 * 1024 * 1024;
+/// Job logs older than this are swept at startup.
+pub const LOG_MAX_AGE: Duration = Duration::from_secs(72 * 60 * 60);
+/// Most background shell jobs that may run at once.
+pub const MAX_BACKGROUND: usize = 32;
+
+/// Whether a shell job's log has grown past the cap.
+fn log_over_cap(bytes: u64) -> bool {
+    bytes > MAX_LOG_BYTES
+}
+
+/// Whether any process in the process group `pid` still exists (Unix); false elsewhere.
+fn group_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Command::new("kill").args(["-0", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Removes job logs in `dir` older than `max_age`.
+pub fn clear_logs_in(dir: &Path, max_age: Duration) -> usize {
+    clear_logs_keeping(dir, max_age, &std::collections::HashSet::new())
+}
+
+/// As [clear_logs_in], but never removes a log in `keep` (belonging to a live detached job).
+pub fn clear_logs_keeping(dir: &Path, max_age: Duration, keep: &std::collections::HashSet<PathBuf>) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.contains(&path) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= max_age) {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Logs of detached jobs recorded in `left-running.jsonl` whose process group is still alive.
+fn live_detached_logs() -> std::collections::HashSet<PathBuf> {
+    let mut keep = std::collections::HashSet::new();
+    let Ok(text) = std::fs::read_to_string(util::bla_home().join("left-running.jsonl")) else { return keep };
+    for line in text.lines() {
+        let Ok(one) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        if let (Some(pid), Some(log)) = (one["pid"].as_u64(), one["log"].as_str()) {
+            // Only recent records: an old pid can have been reused by an unrelated process.
+            let recent = one["at"].as_u64().is_some_and(|at| now.saturating_sub(at) < 7 * 24 * 3600);
+            if recent && group_alive(pid as u32) {
+                keep.insert(PathBuf::from(log));
+            }
+        }
+    }
+    keep
+}
+
+/// Sweeps old job logs at startup (called from main), skipping logs of live detached jobs, and seals any plaintext
+/// logs left by older versions.
+pub fn clear_old_logs() {
+    let keep = live_detached_logs();
+    let dir = log_dir();
+    let _ = clear_logs_keeping(&dir, LOG_MAX_AGE, &keep);
+    // Without a key, sealing would only wrap every line again on every start: leave the logs untouched.
+    if !crate::vault::can_seal() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry.path().is_file() {
+                seal_existing_log(&entry.path(), true);
+            }
+        }
+    }
+}
+
+/// Seals one existing plaintext job log losslessly: each raw line becomes a sealed base64 line. Leaves sealed
+/// logs alone, and does nothing when `can_seal` is false (no vault key).
+fn seal_existing_log(path: &Path, can_seal: bool) {
+    if !can_seal || crate::vault::file_is_sealed(path) {
+        return;
+    }
+    let Ok(raw) = std::fs::read(path) else { return };
+    if raw.is_empty() {
+        return;
+    }
+    // Lines written without a key (or migrated before) are already `B1:` records: unwrap them to the original
+    // bytes first, so a wrapper is never nested inside another and a file does not grow on every start.
+    let mut plain = Vec::with_capacity(raw.len());
+    for chunk in raw.split_inclusive(|b| *b == b'\n') {
+        let line = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+        if line.starts_with(b"B1:") {
+            plain.extend_from_slice(&unwrap_b1(chunk.to_vec()));
+        } else {
+            plain.extend_from_slice(chunk);
+        }
+    }
+    if plain.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(plain.len() + 128);
+    for chunk in plain.split_inclusive(|b| *b == b'\n') {
+        let sealed = sealed_log_line(chunk);
+        out.extend_from_slice(sealed.as_bytes());
+        out.push(b'\n');
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}-{}.tmp", util::random_hex(8)));
+    if util::write_private(&tmp, &out).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// One log line as a sealed, base64-wrapped record; arbitrary bytes (UTF-16, code pages, binary) survive.
+fn sealed_log_line(bytes: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    crate::vault::seal_line(&format!("B1:{encoded}"))
+}
+
+/// Undoes any number of nested `B1:` wrappers, returning the original bytes.
+fn unwrap_b1(mut bytes: Vec<u8>) -> Vec<u8> {
+    loop {
+        let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let Some(encoded) = trimmed.strip_prefix(b"B1:") else { return bytes };
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else { return bytes };
+        bytes = decoded;
+    }
+}
+
+/// Reads a job log: sealed B1 lines are decoded, old plaintext lines are passed through unchanged.
+fn read_log_bytes(path: &Path) -> Vec<u8> {
+    let Ok(raw) = std::fs::read(path) else { return Vec::new() };
+    let mut out = Vec::new();
+    for chunk in raw.split_inclusive(|b| *b == b'\n') {
+        let line_bytes = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+        let line = String::from_utf8_lossy(line_bytes);
+        let sealed_line = line.starts_with("BLA1");
+        let plain = if sealed_line {
+            match crate::vault::unseal_line(&line) {
+                Some(plain) => plain,
+                None => continue,
+            }
+        } else {
+            line.into_owned()
+        };
+        if sealed_line {
+            out.extend_from_slice(&unwrap_b1(plain.into_bytes()));
+        } else if let Some(encoded) = plain.strip_prefix("B1:") {
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                out.extend_from_slice(&unwrap_b1(bytes));
+                continue;
+            }
+            out.extend_from_slice(chunk);
+        } else {
+            out.extend_from_slice(chunk);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+type PipeEnd = std::os::fd::OwnedFd;
+#[cfg(windows)]
+type PipeEnd = std::os::windows::io::OwnedHandle;
+
+/// The argument that makes bla the process that goes on writing a job's log once the bla that started the job is gone.
+pub const LOG_ARG: &str = "__log";
+
+#[cfg(unix)]
+fn second_end(pipe: &impl std::os::fd::AsFd) -> Option<PipeEnd> {
+    pipe.as_fd().try_clone_to_owned().ok()
+}
+#[cfg(windows)]
+fn second_end(pipe: &impl std::os::windows::io::AsHandle) -> Option<PipeEnd> {
+    pipe.as_handle().try_clone_to_owned().ok()
+}
+
+/// A second hold on a child's output pipe, to hand to another process. The child is killed by what it prints next once
+/// nobody holds the reading end.
+#[derive(Default)]
+struct Pipe {
+    end: Option<PipeEnd>,
+    /// Another process reads it now.
+    handed: bool,
+}
+
+impl Pipe {
+    /// Gives the pipe to a bla that only writes the log, until the job closes it.
+    fn hand_over(&mut self, log: &Path) {
+        let (Some(end), Some(exe)) = (self.end.take(), util::own_exe()) else { return };
+        let mut cmd = Command::new(exe);
+        cmd.arg(LOG_ARG).arg(log).current_dir(log_dir()).stdin(Stdio::from(end)).stdout(Stdio::null()).stderr(Stdio::null());
+        util::strip_identity(&mut cmd);
+        // Not in bla's own group: what ends that must not end this.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        self.handed = cmd.spawn().is_ok();
+    }
+}
+
+/// Appends each chunk that arrives as a sealed record; bytes are kept losslessly, including partial UTF-16 code units and
+/// binary output, and the reader concatenates them in order. `keep` writes one and says whether to go on.
+fn copy_log(mut reader: impl Read, mut keep: impl FnMut(&str) -> bool) {
+    let mut chunk = [0u8; 64 * 1024];
+    while let Ok(n) = reader.read(&mut chunk) {
+        if n == 0 || !keep(&format!("{}\n", sealed_log_line(&chunk[..n]))) {
+            break;
+        }
+    }
+}
+
+/// Reads a child's output pipe into its log, until it ends or another process has taken over.
+fn pump_log(reader: impl Read + Send + 'static, log: Arc<Mutex<std::fs::File>>, pipe: Arc<Mutex<Pipe>>) {
+    std::thread::spawn(move || {
+        copy_log(reader, |line| {
+            if let Ok(mut file) = log.lock() {
+                let _ = file.write_all(line.as_bytes());
+                let _ = file.flush();
+            }
+            !pipe.lock().unwrap().handed
+        });
+        pipe.lock().unwrap().end = None;
+    });
+}
+
+/// `bla __log FILE`: writes what comes in on standard input to a job's log.
+pub fn keep_log(path: &Path) {
+    // Opened each time: another bla may have put a sealed copy in its place meanwhile. A log that cannot be written is no
+    // reason to stop reading, which would end the job.
+    copy_log(std::io::stdin(), |line| {
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
+            let _ = file.write_all(line.as_bytes());
+        }
+        true
+    });
+}
 
 #[derive(Default)]
 pub struct Buffer {
@@ -130,21 +380,80 @@ struct Job {
     tell: Option<String>,
     /// Where its output is kept, so a result outlives the session that started it.
     log: Option<PathBuf>,
+    /// Its output pipes, to hand on if it is left running.
+    pipes: Vec<Arc<Mutex<Pipe>>>,
     /// Left running on purpose when this session ended, so it is not stopped with the rest.
     detached: bool,
     code: Option<Option<i32>>,
     /// A team's folder, where its plan and board are read from.
     dir: Option<PathBuf>,
+    /// The child's process group id, for lingering-process detection.
+    group: Option<u32>,
+    /// Why the job was stopped by the harness (log cap, kill), so status does not report a normal exit.
+    stop_reason: Option<String>,
+    /// Cap on this job's log size (bytes); defaults to MAX_LOG_BYTES.
+    max_log_bytes: u64,
 }
 
 impl Job {
+    /// Stops a shell job whose log has outgrown its cap (any running shell, not only a lingering one).
+    fn enforce_cap(&mut self) {
+        if self.sort != Sort::Shell {
+            return;
+        }
+        let alive = self.code.is_none() || self.group.is_some_and(group_alive);
+        if !alive {
+            return;
+        }
+        let Some(log) = &self.log else { return };
+        let Ok(meta) = std::fs::metadata(log) else { return };
+        let limit = if self.max_log_bytes == 0 { MAX_LOG_BYTES } else { self.max_log_bytes };
+        let over = if limit == MAX_LOG_BYTES { log_over_cap(meta.len()) } else { meta.len() > limit };
+        if !over {
+            return;
+        }
+        if let Body::Child(child) = &mut self.body {
+            let pid = child.id();
+            util::kill_group(pid);
+            if self.code.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        self.code = Some(None);
+        self.group = None;
+        self.stop_reason = Some(format!("stopped after its output exceeded {limit} bytes"));
+    }
+
     fn status(&mut self) -> String {
+        self.enforce_cap();
         match &mut self.body {
             Body::Child(child) => {
                 if self.code.is_none() {
                     if let Ok(Some(s)) = child.try_wait() {
-                        self.code = Some(s.code());
+                        self.code = Some(util::exit_code_of(&s));
                     }
+                }
+                if let Some(reason) = &self.stop_reason {
+                    return reason.clone();
+                }
+                // A shell that exited while its process group still has members (a dev server left in the
+                // background, a watcher) is lingering, not done: its output is still being written.
+                let lingering = self.sort == Sort::Shell && self.code.is_some() && self.group.is_some_and(group_alive);
+                // Once the group is gone the probe is not needed again: clear it so status polls stop spawning kill.
+                if !lingering && self.code.is_some() {
+                    self.group = None;
+                }
+                if lingering {
+                    return format!(
+                        "lingering (process group still running) after {}",
+                        self.code
+                            .map(|c| match c {
+                                Some(c) => format!("exit code {c}"),
+                                None => "stopping".into(),
+                            })
+                            .unwrap_or_default()
+                    );
                 }
                 match self.code {
                     None => format!("running for {} s", self.started.elapsed().as_secs()),
@@ -162,7 +471,7 @@ impl Job {
 
     fn running(&mut self) -> bool {
         let status = self.status();
-        status.starts_with("running") || status == "stopping"
+        status.starts_with("running") || status == "stopping" || status.starts_with("lingering")
     }
 
     fn stop(&mut self) {
@@ -190,11 +499,22 @@ impl Job {
                 }
             }
             Body::Child(child) => {
-                if self.code.is_none() {
-                    util::kill_group(child.id());
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    self.code = Some(None);
+                // Also stop a lingering process group whose shell has already exited.
+                let lingering = self.sort == Sort::Shell && self.group.is_some_and(group_alive);
+                if self.code.is_none() || lingering {
+                    let pid = child.id();
+                    util::kill_group(pid);
+                    if self.code.is_none() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        self.code = Some(None);
+                    }
+                    if lingering {
+                        // A killed lingering job is stopped, not a normal exit with its old code.
+                        self.code = Some(None);
+                        self.group = None;
+                        self.stop_reason = Some("stopped".into());
+                    }
                 }
             }
             // The thread is asked, not killed: an agent has a child of its own to stop and a registry entry to
@@ -229,6 +549,8 @@ pub struct Snapshot {
 #[derive(Default)]
 pub struct Jobs {
     list: Mutex<Vec<Job>>,
+    /// Cap on new shell jobs' logs; 0 means MAX_LOG_BYTES.
+    max_log_bytes: u64,
 }
 
 /// Anything, as a single line: a script, a brief, a command with a heredoc in it.
@@ -467,6 +789,10 @@ pub fn left_running() -> Vec<String> {
 
 impl Jobs {
     fn add(&self, name: Option<&str>, what: &str, sort: Sort, body: Body, output: Arc<Mutex<Buffer>>, agent: Option<String>) -> usize {
+        let body_group = match &body {
+            Body::Child(child) => Some(child.id()),
+            Body::Work(_) => None,
+        };
         let mut list = self.list.lock().unwrap();
         let id = list.iter().map(|j| j.id).max().unwrap_or(0) + 1;
         let name = name.filter(|n| !n.trim().is_empty()).map(String::from).unwrap_or_else(|| util::clip(what, 40).to_string());
@@ -483,9 +809,13 @@ impl Jobs {
             agent,
             tell: None,
             log: None,
+            pipes: Vec::new(),
             code: None,
             detached: false,
             dir: None,
+            group: body_group,
+            stop_reason: None,
+            max_log_bytes: if self.max_log_bytes == 0 { MAX_LOG_BYTES } else { self.max_log_bytes },
         });
         id
     }
@@ -496,28 +826,47 @@ impl Jobs {
         self.start_shell_as(command, name, cwd, Sort::Shell)
     }
 
+    /// Starts a shell command whose displayed text differs from what runs: bash wraps a foreground command to
+    /// read back its working directory, while the user and the model should still see the command they gave.
+    pub fn start_shell_with(&self, command: &str, shown: &str, name: Option<&str>, cwd: &Path) -> Result<usize, String> {
+        self.start_shell_inner(command, shown, name, cwd, Sort::Shell)
+    }
+
     /// As `start_shell`, for bla's own work run as a command (`bla audit`): it is never asked about at exit, and it is
     /// stopped gently, so it can save where it got to.
     pub fn start_shell_as(&self, command: &str, name: Option<&str>, cwd: &Path, sort: Sort) -> Result<usize, String> {
-        // Its output goes straight to a file, not down a pipe to bla.
-        //
-        // This is what makes "leave it running" true. With pipes, the moment bla exits the read ends close,
-        // and the next thing the job prints kills it with SIGPIPE — so the jobs the feature exists for, dev
-        // servers and watchers and test runs, were exactly the ones that died. Writing to a file, the job
-        // depends on nothing of ours, and the file is also the record: a result outlives the session that
-        // asked for it, which is the other half of letting something run on its own.
+        self.start_shell_inner(command, command, name, cwd, sort)
+    }
+
+    fn start_shell_inner(&self, command: &str, shown: &str, name: Option<&str>, cwd: &Path, sort: Sort) -> Result<usize, String> {
+        // Its output goes down a pipe to bla, which seals it into a file: the record, which outlives the session that
+        // asked for it. A job left running at the end needs somebody else to read that pipe: the moment nobody does, the
+        // next thing it prints kills it with SIGPIPE, and dev servers, watchers and test runs are what this is for. So the
+        // pipe is then handed to a small bla of its own ([`Pipe::hand_over`]).
         let root = crate::registry::root().unwrap_or_else(|| "local".into());
         let (y, mo, d, h, mi, sec) = crate::util::utc_now();
         // Named so two jobs started in the same second cannot share a file and report each other's output.
         let log = log_dir().join(format!("{root}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{sec:02}-{}.log", crate::util::random_hex(4)));
         std::fs::create_dir_all(log_dir()).map_err(|e| format!("could not make a place for the job's output: {e}"))?;
-        let mut writing = std::fs::OpenOptions::new().create(true).append(true).open(&log).map_err(|e| format!("could not open the job's output: {e}"))?;
-        let _ = writeln!(writing, "$ {command}");
-        let errors = writing.try_clone().map_err(|e| format!("could not open the job's output: {e}"))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut writing = options.open(&log).map_err(|e| format!("could not open the job's output: {e}"))?;
+        let header = sealed_log_line(format!("$ {shown}\n").as_bytes());
+        let _ = writeln!(writing, "{header}");
+        let writing = Arc::new(Mutex::new(writing));
 
         let (shell, flag) = util::shell();
         let mut cmd = Command::new(shell);
-        cmd.arg(flag).arg(command).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::from(writing)).stderr(Stdio::from(errors));
+        #[cfg(windows)]
+        cmd.arg(flag).arg(command).current_dir(cwd).stdin(Stdio::null());
+        #[cfg(not(windows))]
+        cmd.arg("-s").current_dir(cwd).stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         // The key, and this process's identity: a `bla` started from a job must not adopt this conversation
         // and append to its transcript.
         util::strip_identity(&mut cmd);
@@ -529,10 +878,26 @@ impl Jobs {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let child = cmd.spawn().map_err(|e| format!("could not start the shell: {e}"))?;
-        let id = self.add(name, command, sort, Body::Child(child), Arc::new(Mutex::new(Buffer::default())), None);
+        let mut child = cmd.spawn().map_err(|e| format!("could not start the shell: {e}"))?;
+        let mut pipes = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let pipe = Arc::new(Mutex::new(Pipe { end: second_end(&stdout), handed: false }));
+            pipes.push(pipe.clone());
+            pump_log(stdout, writing.clone(), pipe);
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let pipe = Arc::new(Mutex::new(Pipe { end: second_end(&stderr), handed: false }));
+            pipes.push(pipe.clone());
+            pump_log(stderr, writing.clone(), pipe);
+        }
+        #[cfg(not(windows))]
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(command.as_bytes());
+        }
+        let id = self.add(name, shown, sort, Body::Child(child), Arc::new(Mutex::new(Buffer::default())), None);
         if let Some(job) = self.list.lock().unwrap().iter_mut().find(|j| j.id == id) {
             job.log = Some(log);
+            job.pipes = pipes;
         }
         Ok(id)
     }
@@ -558,7 +923,7 @@ impl Jobs {
             return crate::team::status_text(dir);
         }
         match &job.log {
-            Some(path) => std::fs::read(path).map(|b| output_text(&b, Some(&format!("$ {}\n", job.what)), growing)).unwrap_or_default(),
+            Some(path) => output_text(&read_log_bytes(path), Some(&format!("$ {}\n", job.what)), growing),
             None => output_text(&job.output.lock().unwrap().data, None, growing),
         }
     }
@@ -613,13 +978,57 @@ impl Jobs {
     pub fn finished(&self, id: usize) -> Option<Option<i32>> {
         let mut list = self.list.lock().unwrap();
         let job = list.iter_mut().find(|j| j.id == id)?;
-        if job.running() {
-            return None;
+        job.enforce_cap();
+        if let Some(reason) = &job.stop_reason {
+            let _ = reason;
+            return Some(None);
         }
-        match &job.body {
-            Body::Child(_) => Some(job.code.unwrap_or(None)),
-            Body::Work(_) => Some(Some(0)),
+        match &mut job.body {
+            Body::Child(child) => {
+                // Foreground waits care about the shell exiting, not about a background grandchild it left
+                // behind: `sleep 30 & echo started` returns as soon as the shell is done.
+                if job.code.is_none() {
+                    if let Ok(Some(s)) = child.try_wait() {
+                        job.code = Some(s.code());
+                    }
+                }
+                job.code
+            }
+            Body::Work(_) => {
+                if job.running() {
+                    None
+                } else {
+                    Some(Some(0))
+                }
+            }
         }
+    }
+
+    /// Checks one job's log cap from outside the screen loop (the shell watchdog calls this).
+    pub fn enforce_cap(&self, id: usize) {
+        let mut list = self.list.lock().unwrap();
+        if let Some(job) = list.iter_mut().find(|j| j.id == id) {
+            job.enforce_cap();
+        }
+    }
+
+    /// Whether a job is still running (including a shell job lingering in its process group).
+    pub fn job_running(&self, id: usize) -> bool {
+        let mut list = self.list.lock().unwrap();
+        list.iter_mut().find(|j| j.id == id).is_some_and(|j| j.running())
+    }
+
+    /// How many shell jobs are running in the background right now (not the one a foreground call is waiting on).
+    pub fn running_background_shells(&self) -> usize {
+        let fg = foreground();
+        let mut list = self.list.lock().unwrap();
+        let mut count = 0;
+        for job in list.iter_mut() {
+            if job.sort == Sort::Shell && Some(job.id) != fg && job.running() {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Starts work for an agent that already has a job, under that same job.
@@ -741,6 +1150,9 @@ impl Jobs {
         for job in self.list.lock().unwrap().iter_mut() {
             if job.running() && job.sort == Sort::Shell {
                 job.detached = true;
+                if let Some(log) = &job.log {
+                    job.pipes.iter().for_each(|p| p.lock().unwrap().hand_over(log));
+                }
                 let pid = match &job.body {
                     Body::Child(child) => Some(child.id()),
                     Body::Work(_) => None,
@@ -859,7 +1271,7 @@ impl Jobs {
             .iter_mut()
             .map(|j| {
                 let status = j.status();
-                let running = status.starts_with("running") || status == "stopping";
+                let running = status.starts_with("running") || status == "stopping" || status.starts_with("lingering");
                 Snapshot {
                     id: j.id,
                     name: j.name.clone(),
@@ -919,6 +1331,66 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn shell_job_log_is_sealed_and_read_back_losslessly() {
+        let jobs = Jobs::default();
+        let dir = std::env::temp_dir();
+        let id = jobs.start_shell("printf 'sealed-marker\\n'", Some("sealed-test"), &dir).unwrap();
+        let mut text = String::new();
+        for _ in 0..100 {
+            text = jobs.output(id, true).unwrap_or_default();
+            if text.contains("sealed-marker") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(text.contains("sealed-marker"), "{text}");
+        let log = jobs.list.lock().unwrap().iter().find(|j| j.id == id).unwrap().log.clone().unwrap();
+        let raw = std::fs::read(&log).unwrap();
+        assert!(raw.starts_with(b"BLA1"), "the log must be sealed at rest");
+        assert!(!String::from_utf8_lossy(&raw).contains("sealed-marker"), "plaintext leaked into the log");
+        jobs.kill_all();
+    }
+
+    #[test]
+    fn old_plaintext_job_logs_are_still_read() {
+        let path = std::env::temp_dir().join(format!("bla-old-log-{}.log", crate::util::random_hex(8)));
+        std::fs::write(&path, b"old plain line\n").unwrap();
+        assert_eq!(read_log_bytes(&path), b"old plain line\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nested_b1_job_logs_are_read_and_sealed_losslessly() {
+        let wrap = |bytes: &[u8]| format!("B1:{}\n", base64::engine::general_purpose::STANDARD.encode(bytes));
+        let raw = b"hello\nworld\n";
+        // A log wrapped twice (the no-key migration did this on every start).
+        let once: String = raw.split_inclusive(|b| *b == b'\n').map(|line| wrap(line)).collect();
+        let twice: String = once.as_bytes().split_inclusive(|b| *b == b'\n').map(|line| wrap(line)).collect();
+        let path = std::env::temp_dir().join(format!("bla-nested-log-{}.log", crate::util::random_hex(8)));
+        std::fs::write(&path, twice.as_bytes()).unwrap();
+        assert_eq!(read_log_bytes(&path), raw);
+        // Sealing once with a key leaves a sealed file that reads back as the original bytes, and a second pass
+        // leaves it untouched.
+        seal_existing_log(&path, true);
+        assert!(std::fs::read(&path).unwrap().starts_with(b"BLA1"));
+        assert_eq!(read_log_bytes(&path), raw);
+        let sealed = std::fs::read(&path).unwrap();
+        seal_existing_log(&path, true);
+        assert_eq!(std::fs::read(&path).unwrap(), sealed);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_log_is_left_alone_without_a_key() {
+        let path = std::env::temp_dir().join(format!("bla-nokey-log-{}.log", crate::util::random_hex(8)));
+        std::fs::write(&path, b"B1:aGVsbG8K\n").unwrap();
+        seal_existing_log(&path, false);
+        assert_eq!(std::fs::read(&path).unwrap(), b"B1:aGVsbG8K\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn output_read_another_way_later_is_handed_over_again() {
         let jobs = Jobs::default();
         let dir = std::env::temp_dir();
@@ -933,6 +1405,53 @@ mod tests {
         let second = jobs.output(id, true).unwrap();
         assert!(second.contains("Привет"), "{second}");
         jobs.kill_all();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_left_a_child_running_is_lingering_until_the_group_ends() {
+        let jobs = Jobs::default();
+        let dir = std::env::temp_dir();
+        let id = jobs.start_shell("sleep 1 & echo started", Some("lingering-test"), &dir).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let snap = jobs.all().into_iter().find(|j| j.id == id).unwrap();
+        assert!(snap.running, "the child in the group is still running: {}", snap.status);
+        assert!(snap.status.contains("lingering"), "{}", snap.status);
+        assert_eq!(jobs.finished(id), Some(Some(0)), "the foreground wait sees the shell exit");
+        std::thread::sleep(Duration::from_millis(1200));
+        let snap = jobs.all().into_iter().find(|j| j.id == id).unwrap();
+        assert!(!snap.running, "the group ended: {}", snap.status);
+        assert_eq!(snap.status, "exited with code 0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_job_crossing_its_log_cap_is_stopped_with_a_reason() {
+        let jobs = Jobs { max_log_bytes: 1024, ..Default::default() };
+        let dir = std::env::temp_dir();
+        let id = jobs.start_shell("yes | head -c 20000", Some("cap-test"), &dir).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut snap = jobs.all().into_iter().find(|j| j.id == id).unwrap();
+        while snap.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            snap = jobs.all().into_iter().find(|j| j.id == id).unwrap();
+        }
+        assert!(!snap.running, "the job was stopped at the cap: {}", snap.status);
+        assert!(snap.status.contains("output exceeded"), "{}", snap.status);
+        assert_eq!(jobs.finished(id), Some(None), "a cap stop is not reported as a normal exit");
+    }
+
+    #[test]
+    fn old_job_logs_are_swept_and_recent_ones_kept() {
+        let dir = std::env::temp_dir().join(format!("bla-logs-{}", crate::util::random_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("old.log");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(clear_logs_in(&dir, Duration::from_secs(3600)), 0, "a fresh log stays");
+        assert_eq!(clear_logs_in(&dir, Duration::ZERO), 1, "age zero removes everything");
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(log_over_cap(MAX_LOG_BYTES + 1) && !log_over_cap(MAX_LOG_BYTES));
     }
 
     #[test]
@@ -1060,6 +1579,37 @@ mod tests {
         assert!(jobs.all().iter().any(|j| j.id == shell && j.running), "the command the user kept is still going");
         let _ = settle(&jobs, agent);
         let _ = jobs.kill(shell);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a job prints lands in its log also when another process reads the pipe, and a pipe that ended is let go.
+    #[test]
+    fn a_pipe_handed_on_is_read_by_the_other_and_let_go_at_the_end() {
+        if cfg!(windows) {
+            return;
+        }
+        let jobs = Jobs::default();
+        let dir = std::env::temp_dir().join(format!("bla-jobs-pipe-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = jobs.start_shell("echo first; while [ ! -e go ]; do sleep 0.05; done; echo second; echo third", None, &dir).unwrap();
+        let wait = |ok: &dyn Fn() -> bool| (0..200).any(|_| ok() || { std::thread::sleep(Duration::from_millis(20)); false });
+        assert!(wait(&|| jobs.peek(id, 9).is_some_and(|t| t.contains("first"))));
+        // As at the end of a session, with this process standing in for the one that takes over.
+        let (end, log) = {
+            let list = jobs.list.lock().unwrap();
+            let job = list.iter().find(|j| j.id == id).unwrap();
+            let mut pipe = job.pipes[0].lock().unwrap();
+            pipe.handed = true;
+            (pipe.end.take().unwrap(), job.log.clone().unwrap())
+        };
+        std::fs::write(dir.join("go"), "").unwrap();
+        let mut said = String::new();
+        let _ = std::fs::File::from(end).read_to_string(&mut said);
+        let kept = String::from_utf8_lossy(&read_log_bytes(&log)).to_string();
+        for word in ["second", "third"] {
+            assert_eq!(said.lines().chain(kept.lines()).filter(|l| *l == word).count(), 1, "{word}, once: {said:?} {kept:?}");
+        }
+        assert!(wait(&|| jobs.list.lock().unwrap()[0].pipes.iter().all(|p| p.lock().unwrap().end.is_none())), "both are let go");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

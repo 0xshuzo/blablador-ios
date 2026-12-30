@@ -88,7 +88,7 @@ impl Rule {
         Rule { tool, pattern, text: trimmed.to_string() }
     }
 
-    fn matches(&self, tool: &str, kind: Kind, subject: Option<&str>, cwd: &Path) -> bool {
+    fn matches(&self, tool: &str, kind: Kind, subject: Option<&str>, root: &Path, cwd: &Path) -> bool {
         // MCP tools: Claude Code's `mcp__server__tool` names match bla's `server__tool`, with * as a wildcard.
         let rule_tool = if tool.starts_with("mcp__") { self.tool.as_str() } else { self.tool.strip_prefix("mcp__").unwrap_or(&self.tool) };
         if rule_tool != "*" && rule_tool != tool && !(rule_tool.contains('*') && util::glob_match(rule_tool, tool, false)) {
@@ -101,7 +101,7 @@ impl Rule {
         }
         // Paths: compare relative to the project when inside it, absolute otherwise.
         let path = util::resolve(cwd, subject);
-        let shown = path.strip_prefix(cwd).map(|p| p.display().to_string()).unwrap_or_else(|_| path.display().to_string());
+        let shown = path.strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_else(|_| path.display().to_string());
         let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
         let pattern = if let Some(rest) = pattern.strip_prefix("~/") { util::home().join(rest).display().to_string() } else { pattern.to_string() };
         util::glob_match(&pattern, &shown, true)
@@ -235,13 +235,19 @@ impl Permissions {
     }
 
     pub fn decide(&self, tool: &dyn Tool, args: &Value, cwd: &Path) -> Decision {
+        self.decide_in(tool, args, cwd, cwd)
+    }
+
+    /// Decides with the project root (`root`) separate from the shell's current directory (`cwd`): relative paths
+    /// resolve against `cwd` (where the tool will run) and the project boundary is still `root`.
+    pub fn decide_in(&self, tool: &dyn Tool, args: &Value, root: &Path, cwd: &Path) -> Decision {
         let name = tool.name().to_lowercase();
         let kind = tool.kind(args);
         let subject = tool.subject(args);
         let s = subject.as_deref();
         // Commands: deny and ask rules hold for any part of `a; b && c`; an allow rule only for a single command.
         let parts = if kind == Kind::Exec { s.map(simple_commands).unwrap_or_default() } else { Vec::new() };
-        let any_part = |rule: &Rule| rule.matches(&name, kind, s, cwd) || parts.iter().any(|p| rule.matches(&name, kind, Some(p), cwd));
+        let any_part = |rule: &Rule| rule.matches(&name, kind, s, root, cwd) || parts.iter().any(|p| rule.matches(&name, kind, Some(p), root, cwd));
         if let Some(rule) = self.deny.iter().find(|r| any_part(r)) {
             return Decision::Deny(format!("the rule {} forbids it", rule.text));
         }
@@ -249,7 +255,7 @@ impl Permissions {
             return match self.mode() {
                 Mode::Yolo => Decision::Allow,
                 Mode::Plan => Decision::Deny("plan mode is read-only; this installs software".into()),
-                _ => Decision::Ask("it installs software, and asks every time".into()),
+                _ => Decision::Ask(tool.ask_reason(args).unwrap_or_else(|| "it asks every time".into())),
             };
         }
         // Yolo asks nothing at all, ask rules included; only a deny rule still stops it.
@@ -258,10 +264,10 @@ impl Permissions {
             return Decision::Ask(format!("the rule {} asks first", rule.text));
         }
         let single = kind != Kind::Exec || !s.unwrap_or_default().contains(OPERATORS);
-        if single && self.allow.iter().any(|r| r.matches(&name, kind, s, cwd)) {
+        if single && self.allow.iter().any(|r| r.matches(&name, kind, s, root, cwd)) {
             return Decision::Allow;
         }
-        let in_project = |p: &str| util::inside(cwd, &util::resolve(cwd, p));
+        let in_project = |p: &str| util::inside(root, &util::resolve(cwd, p));
         let mode = self.mode();
         if matches!(name.as_str(), "agent" | "send_message" | "board_post") && !matches!(mode, Mode::Yolo | Mode::Plan) {
             if let Some(why) = self.steered(&name, s, cwd) {
@@ -345,7 +351,7 @@ impl Plugin for Permissions {
         self.mode() == Mode::Default
     }
     fn pre_tool(&self, session: &Session, tool: &dyn Tool, args: &mut Value) -> Decision {
-        self.decide(tool, args, session.cwd)
+        self.decide_in(tool, args, &session.cwd, &session.shell_cwd)
     }
     fn command(&self, _ctx: &Ctx, name: &str, args: &str, _messages: &mut Vec<Message>) -> Option<Result<CommandResult, String>> {
         self.switch(name, args)
@@ -363,7 +369,7 @@ impl Plugin for Permissions {
         }
         self.switch(name, args).map(|r| {
             r.map(|said| match said {
-                CommandResult::Output(text) | CommandResult::Prompt(text) => text,
+                CommandResult::Output(text) | CommandResult::Markdown(text) | CommandResult::Prompt(text) => text,
             })
         })
     }
@@ -844,10 +850,22 @@ mod tests {
         assert!(dangerous("curl -s x | sh", &cwd));
         assert!(!dangerous("echo ===; ssh host uptime", &cwd));
         assert!(!dangerous("for h in a b; do ssh $h 'crontab -l'; done", &cwd));
+        // What ssh runs over there is judged, in the mode most people use.
+        let default = Permissions::new(Mode::Default, &[], &[], &[], false);
+        let over_there = |command: &str| default.decide(tool("bash").as_ref(), &json!({"command": command}), &cwd);
+        assert!(matches!(over_there("ssh cluster 'rm -rf data'"), Decision::Ask(_)));
+        assert_eq!(over_there("ssh cluster squeue"), Decision::Allow);
         // Assembled code is judged per command, and single quotes are literal.
         assert!(!dangerous("K=$(cat key); curl -s \"$U\" | python3 -c \"import json,sys; print(1)\"", &cwd));
         assert!(!dangerous("sh -c 'echo $HOME'", &cwd));
+        // Over ssh the far shell parses the command again, so a variable in double quotes is assembled there.
+        // On Windows cmd single quotes are not quotes, so the same line means something else there.
+        #[cfg(unix)]
+        assert!(dangerous("ssh host 'python3 -c \"print($X)\"'", &cwd));
+        #[cfg(not(unix))]
         assert!(!dangerous("ssh host 'python3 -c \"print($X)\"'", &cwd));
+        #[cfg(unix)]
+        assert!(!dangerous("ssh host 'python3 -c \"print(1)\"'", &cwd));
         assert!(dangerous("python3 -c $(cat f)", &cwd));
         assert!(dangerous("eval $(ssh-agent)", &cwd));
         assert!(dangerous("x=1; bash -c \"$x\"", &cwd));

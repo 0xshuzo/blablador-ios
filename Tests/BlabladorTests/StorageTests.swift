@@ -136,6 +136,34 @@ final class StorageKeyTests: XCTestCase {
         XCTAssertEqual(get("appStorageKey"), key, "the old key was not adopted")
     }
 
+    /// A second creator must not overwrite the key the first one installed; it re-reads the existing key.
+    func testConcurrentFirstWritesShareOneStorageKey() {
+        let raceService = "de.fz-juelich.blablador.tests.race"
+        let previous = EncryptedStorage.keychainService
+        defer {
+            EncryptedStorage.keychainService = previous
+            Keychain.delete([kSecClass as String: kSecClassGenericPassword,
+                             kSecAttrService as String: raceService] as [String: Any])
+        }
+        EncryptedStorage.keychainService = raceService
+        Keychain.delete([kSecClass as String: kSecClassGenericPassword,
+                         kSecAttrService as String: raceService] as [String: Any])
+        let files = (0..<8).map { folder.appendingPathComponent("race-\($0).json") }
+        DispatchQueue.concurrentPerform(iterations: files.count) { index in
+            EncryptedStorage.write(Data("secret \(index)".utf8), to: files[index])
+        }
+        for (index, file) in files.enumerated() {
+            XCTAssertEqual(EncryptedStorage.read(file), Data("secret \(index)".utf8),
+                           "a concurrent key creator made an earlier file unreadable")
+        }
+        let stored = Keychain.copy([kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: raceService,
+                                    kSecAttrAccount as String: "appStorageKey",
+                                    kSecReturnData as String: true] as [String: Any],
+                                   accessible: kSecAttrAccessibleAfterFirstUnlock).data
+        XCTAssertEqual(stored?.count, 32)
+    }
+
     /// The desktop app's base64 key belongs to the desktop app and is not mistaken for ours.
     func testTheDesktopAppsKeyIsNotTakenOver() throws {
         put(Data("EX0XALFaU6XgBL00lwy0KBd07KUoNLO9mHQNSEu22Tk=".utf8), account: "storageKey")
@@ -197,6 +225,7 @@ final class KeychainFallbackTests: XCTestCase {
                           kSecAttrService as String: service,
                           kSecAttrAccount as String: "appStorageKey",
                           kSecValueData as String: Data("a key".utf8)] as [String: Any]
+        Keychain.delete(attributes)
         XCTAssertEqual(Keychain.add(attributes), errSecSuccess, "saving has to work without the keychain")
 
         let read = Keychain.copy([kSecClass as String: kSecClassGenericPassword,
@@ -270,6 +299,104 @@ final class KeychainFallbackTests: XCTestCase {
         XCTAssertEqual(Keychain.update(missing), errSecItemNotFound)
         XCTAssertEqual(Keychain.copy(missing, accessible: kSecAttrAccessibleAfterFirstUnlock).data, nil)
         Keychain.delete(query)
+    }
+}
+
+final class ShareInboxTests: XCTestCase {
+    func testTakeMovesFilesToOwnerOnlyPrivateFolderAndCleanupRemovesThem() throws {
+        let previous = KeychainHelper.service
+        KeychainHelper.service = "de.fz-juelich.blablador"
+        defer { KeychainHelper.service = previous }
+        let inbox = FileManager.default.temporaryDirectory.appendingPathComponent("inbox-\(UUID().uuidString)", isDirectory: true)
+        let item = inbox.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: inbox) }
+        try Data("shared".utf8).write(to: item.appendingPathComponent("note.txt"))
+        try JSONEncoder().encode(ShareInbox.Item(text: "hello", files: ["note.txt"])).write(to: item.appendingPathComponent("item.json"))
+
+        let taken = ShareInbox.take(from: inbox)
+        XCTAssertEqual(taken.count, 1)
+        XCTAssertEqual(taken.first?.text, "hello")
+        let file = try XCTUnwrap(taken.first?.files.first)
+        XCTAssertTrue(file.path.contains("/private-de.fz-juelich.blablador/Shared/"))
+        let folderPermissions = (try FileManager.default.attributesOfItem(atPath: file.deletingLastPathComponent().path)[.posixPermissions] as? NSNumber)?.intValue
+        let filePermissions = (try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(folderPermissions, 0o700)
+        XCTAssertEqual(filePermissions, 0o600)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        EncryptedStorage.removeDecryptedCopies()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+}
+
+final class EndpointStorageTests: XCTestCase {
+    private var previousService: String!
+
+    override func setUp() {
+        previousService = KeychainHelper.service
+        KeychainHelper.service = "de.fz-juelich.blablador.tests.endpoint"
+        KeychainHelper.save("", for: "apiEndpoint")
+        UserDefaults.standard.removeObject(forKey: "apiEndpoint")
+    }
+
+    override func tearDown() {
+        KeychainHelper.save("", for: "apiEndpoint")
+        UserDefaults.standard.removeObject(forKey: "apiEndpoint")
+        KeychainHelper.service = previousService
+    }
+
+    func testEndpointMigratesFromUserDefaultsAndIgnoresLaterChanges() {
+        UserDefaults.standard.set("https://legacy.example/v1", forKey: "apiEndpoint")
+        XCTAssertEqual(BlabladorAPI.endpoint, "https://legacy.example/v1")
+        XCTAssertNil(UserDefaults.standard.string(forKey: "apiEndpoint"))
+        XCTAssertEqual(KeychainHelper.read("apiEndpoint"), "https://legacy.example/v1")
+        UserDefaults.standard.set("https://evil.example/v1", forKey: "apiEndpoint")
+        XCTAssertEqual(BlabladorAPI.endpoint, "https://legacy.example/v1")
+        BlabladorAPI.endpoint = "https://new.example/v1"
+        XCTAssertEqual(KeychainHelper.read("apiEndpoint"), "https://new.example/v1")
+    }
+
+    func testDefaultEndpointIsStoredInKeychain() {
+        XCTAssertEqual(BlabladorAPI.endpoint, BlabladorAPI.defaultEndpoint)
+        XCTAssertEqual(KeychainHelper.read("apiEndpoint"), BlabladorAPI.defaultEndpoint)
+        XCTAssertNil(UserDefaults.standard.string(forKey: "apiEndpoint"))
+    }
+}
+
+final class KeychainAccessGroupTests: XCTestCase {
+    private var root: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    }
+
+    func testAppUsesDedicatedKeychainGroup() {
+        XCTAssertEqual(Keychain.accessGroup, "4Q84Z7RZ3Z.de.fz-juelich.blablador.keychain")
+        XCTAssertNotEqual(Keychain.accessGroup, Keychain.legacyAccessGroup)
+        let app = try? String(contentsOf: root.appendingPathComponent("Blablador/Blablador/Blablador-macOS.entitlements"), encoding: .utf8)
+        XCTAssertTrue(app?.contains("com.apple.security.keychain-access-groups") == true)
+        XCTAssertTrue(app?.contains(Keychain.accessGroup) == true)
+    }
+
+    func testShareExtensionHasNoKeychainAccessGroup() throws {
+        let share = try String(contentsOf: root.appendingPathComponent("Blablador/BlabladorShare/BlabladorShare-macOS.entitlements"), encoding: .utf8)
+        XCTAssertFalse(share.contains("keychain-access-groups"))
+        XCTAssertFalse(share.contains(Keychain.accessGroup))
+    }
+
+    func testDuplicateAddDoesNotOverwriteAnExistingKey() {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: "de.fz-juelich.blablador.tests.duplicate",
+                                    kSecAttrAccount as String: "appStorageKey"]
+        defer { Keychain.delete(query) }
+        var first = query
+        first[kSecValueData as String] = Data("first".utf8)
+        var second = query
+        second[kSecValueData as String] = Data("second".utf8)
+        XCTAssertEqual(Keychain.add(first), errSecSuccess)
+        XCTAssertEqual(Keychain.add(second), errSecDuplicateItem)
+        var read = query
+        read[kSecReturnData as String] = true
+        XCTAssertEqual(Keychain.copy(read, accessible: kSecAttrAccessibleAfterFirstUnlock).data, Data("first".utf8))
     }
 }
 

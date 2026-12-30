@@ -56,7 +56,12 @@ class RoomMapperTest {
     @Test fun sessionNames() {
         val name = RoomMapper.defaultSession()
         assertTrue(name, RoomMapper.validName(name))
-        assertTrue(Regex("room-\\d{8}-\\d{4}-[a-z0-9]{4}").matches(name))
+        assertTrue(Regex("room-\\d{8}-\\d{4}-[a-z0-9]{26}").matches(name))
+        val fixed = java.util.Date(0)
+        val first = RoomMapper.defaultSession(fixed, kotlin.random.Random(7))
+        val second = RoomMapper.defaultSession(fixed, kotlin.random.Random(7))
+        assertEquals(first, second)
+        assertTrue(first.length <= 64)
         assertFalse(RoomMapper.validName("bad name"))
         assertFalse(RoomMapper.validName(""))
     }

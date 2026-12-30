@@ -4,6 +4,7 @@
 mod acp;
 mod agent;
 mod audit;
+mod backup;
 mod colours;
 mod config;
 mod context;
@@ -27,12 +28,16 @@ mod panel;
 mod picker;
 mod plugin;
 mod plugins;
+mod question;
 mod price;
 mod recipe;
 mod registry;
 mod secret;
 mod session;
+mod snapshots;
+mod sqlite_sessions;
 mod speed;
+mod ssh;
 mod stats;
 mod team;
 mod telegram;
@@ -82,6 +87,7 @@ Options:
                         with a session's exact name, that session; with other words, the picker
                         searching everything said for them
       --all             with -r, include all projects and Mac app chats
+      --ssh HOST[:PATH] work on another machine: the chat stays here, files and commands are there
       --mode MODE       permissions: default (edits allowed), careful, plan or yolo
   -y, --yes             approve everything that would ask (careful)
       --no-tools        just answer, without tools
@@ -93,6 +99,7 @@ Options:
       --telegram-groups    also allow group chats (off: everyone there could give orders)
       --speak           (with serve) read the answers aloud as voice notes
       --quiet           no update of bla at the start of a chat
+      --no-keyring      never ask the system keyring: keep the API key and sealed data in files under ~/.bla
   -l, --models          list the models
   -v, --version         show the version, and whether a newer one is out
       --update          install a newer bla now (same as bla update)
@@ -110,6 +117,8 @@ struct Args {
     continue_last: bool,
     resume: Option<String>,
     all: bool,
+    /// The machine and folder to work on, `HOST:PATH`.
+    ssh: Option<String>,
     mode: Option<String>,
     yes: bool,
     no_tools: bool,
@@ -123,6 +132,28 @@ struct Args {
     speak: bool,
     quiet: bool,
     words: Vec<String>,
+}
+
+/// Removes `--no-keyring` from the arguments before `--` and says whether it was there. Done before any
+/// subcommand or option parsing because the keychain can be touched before the chat options are read (sealing a
+/// session log, or reading the API key).
+fn take_no_keyring(argv: &mut Vec<String>) -> bool {
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    if !argv[..end].iter().any(|a| a == "--no-keyring") {
+        return false;
+    }
+    let mut after_separator = false;
+    argv.retain(|a| {
+        if after_separator {
+            return true;
+        }
+        if a == "--" {
+            after_separator = true;
+            return true;
+        }
+        a != "--no-keyring"
+    });
+    true
 }
 
 fn parse(argv: Vec<String>) -> Result<Args, String> {
@@ -155,6 +186,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                     a.resume = it.next();
                 }
             }
+            "--ssh" => a.ssh = Some(value(&mut it, &arg)?),
             "--mode" => a.mode = Some(value(&mut it, &arg)?),
             "-y" | "--yes" => a.yes = true,
             "--no-tools" => a.no_tools = true,
@@ -204,7 +236,18 @@ fn fail(message: &str) -> ! {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // `--no-keyring` is read before anything else can ask the system keyring, and kept out of the subcommands'
+    // and options' way.
+    if take_no_keyring(&mut argv) {
+        std::env::set_var("BLABLADOR_NO_KEYRING", "1");
+    }
+    // Started by a bla that is closing, for a command it leaves running.
+    if let [first, log] = argv.as_slice() {
+        if first == jobs::LOG_ARG {
+            return jobs::keep_log(std::path::Path::new(log));
+        }
+    }
     // The old Swift bla was started with --cli; accept and ignore it.
     let mut argv: Vec<String> = argv.into_iter().filter(|a| a != "--cli").collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -212,6 +255,7 @@ fn main() {
     // Sessions, history and memories live in ~/.bla: only this user may open it.
     util::secure_home();
     plugins::core_tools::clear_old_outputs();
+    jobs::clear_old_logs();
 
     // `bla update` and its `--check`, with a word after it for the one that only looks.
     if argv.first().is_some_and(|a| a == "update") && (argv.len() == 1 || (argv.len() == 2 && matches!(argv[1].as_str(), "--check" | "--dry-run" | "-n"))) {
@@ -221,6 +265,11 @@ fn main() {
             println!("{}", update::report().unwrap_or_else(|| format!("Could not reach GitHub; read {}/latest.", update::RELEASES)));
         }
         return;
+    }
+
+    // What a command on another machine runs through, started by bla itself.
+    if argv.first().is_some_and(|a| a == ssh::PROCESS_ARG) {
+        ssh::run(&argv[1..]);
     }
 
     // A team's own process, which bla starts itself. Named so nobody types it: `bla team` is an ordinary word.
@@ -341,6 +390,12 @@ fn main() {
     } else if let Some(m) = args.model.as_deref().filter(|m| !blablador_models::is_chat_capable(m)) {
         fail(&format!("{m} is for {}, not for chatting.", blablador_models::kind(m).name()));
     }
+    // On another machine from here on: connected before anything draws on the screen, since ssh may ask for a password or
+    // a code. A helper is told by the bla that started it, and finds that connection open.
+    let told = std::env::var(ssh::ENV).ok().filter(|t| !t.is_empty());
+    if let Some(target) = args.ssh.clone().or(told.clone()) {
+        work_at(&target, told.is_none());
+    }
     // A resumed session runs in its own folder, with that folder's settings, trust and plugins.
     let resumed = if let Some(id) = &args.resume {
         // Not an id: choose (or search for) the conversation in the picker.
@@ -354,7 +409,7 @@ fn main() {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() || args.json {
                 fail("An interactive terminal is required to pick a session. Use bla sessions, then bla -r ID.");
             }
-            picker::pick(&cwd, id, args.all).unwrap_or_else(|| std::process::exit(0))
+            picker::pick(&project_here(&cwd), id, args.all).unwrap_or_else(|| std::process::exit(0))
         };
         let id = &id;
         Some(if id.starts_with("app:") {
@@ -363,15 +418,24 @@ fn main() {
             Session::open(id).unwrap_or_else(|e| fail(&e))
         })
     } else if args.continue_last {
-        match Session::last_in(&cwd) {
+        match Session::last_in(&project_here(&cwd).to_string_lossy()) {
             Some(id) => Some(Session::open(&id).unwrap_or_else(|e| fail(&e))),
             None => fail("No earlier session in this folder."),
         }
     } else {
         None
     };
+    // One that was had on another machine goes on there.
+    if let Some(s) = &resumed {
+        match (&s.host, ssh::active()) {
+            (Some(_), None) => work_at(&s.project(), true),
+            (host, Some(far)) if host.as_deref() != Some(&far.host) || s.cwd != far.root => fail(&format!("That session is in {}, not in {}.", s.project(), far.target())),
+            _ => {}
+        }
+    }
+    let far = ssh::active();
     let cwd = match &resumed {
-        Some(s) if s.cwd != cwd => {
+        Some(s) if s.cwd != cwd && far.is_none() => {
             if std::env::set_current_dir(&s.cwd).is_err() {
                 fail(&format!("The session's folder {} is gone.", s.cwd.display()));
             }
@@ -379,7 +443,9 @@ fn main() {
         }
         _ => cwd,
     };
-    let mut settings = Settings::load(&cwd).unwrap_or_else(|e| fail(&e));
+    // A project's settings are read from this computer only: on another machine the user's own apply, and nothing there is
+    // trusted to change them.
+    let mut settings = Settings::load(if far.is_some() { util::bla_home() } else { cwd.clone() }.as_path()).unwrap_or_else(|e| fail(&e));
     // A default saved before bla knew better (alias-clef, an embedder) would make every question a 404.
     if !blablador_models::is_chat_capable(&settings.model) {
         settings.model = blablador_models::DEFAULT_MODEL.to_string();
@@ -397,6 +463,8 @@ fn main() {
         Some(m) => Mode::parse(m).unwrap_or_else(|| fail("Modes: default, careful, plan, yolo")),
         // Serving on Telegram is reachable from a phone: careful unless set otherwise.
         None if args.telegram => Mode::Careful,
+        // Whether a command there would overwrite something cannot be seen from here, so it is asked about.
+        None if far.is_some() => Mode::Careful,
         None => Mode::Default,
     };
     let mut disabled = args.disabled.clone();
@@ -405,6 +473,10 @@ fn main() {
         // belongs to `swarm` — so naming it did nothing, and `messages` and `timer` were missing, which left
         // `--no-tools` handing the model five tools after it was told to have none.
         disabled.extend(plugins::TOOL_PLUGINS.iter().map(|p| p.to_string()));
+    }
+    // Without the plugin the tools would work on this computer, at paths meant for the other one.
+    if far.is_some() && settings.plugins.disabled.iter().chain(&disabled).any(|p| p == "ssh") {
+        fail("The ssh plugin is off, so bla cannot work on another machine. Turn it on in /plugins, or leave out --ssh.");
     }
     let (plugins, warnings) = plugins::load(plugins::Options {
         settings: &settings,
@@ -470,8 +542,8 @@ fn main() {
     let model_now = args.model.as_deref().unwrap_or(&settings.model);
     let session = match (resumed, registry::self_id()) {
         (Some(s), _) => s,
-        (None, Some(mine)) => Session::named(&mine, &cwd, model_now),
-        (None, None) => Session::new(&cwd, model_now),
+        (None, Some(mine)) => Session::named(&mine, far.as_ref().map_or(&cwd, |f| &f.root), model_now),
+        (None, None) => Session::new(far.as_ref().map_or(&cwd, |f| &f.root), model_now),
     };
 
     // This conversation is an agent too, so the registry has the parent of whatever it starts and a viewer can
@@ -514,6 +586,16 @@ fn main() {
     agent.effort = args.effort.clone().or(settings.effort.clone());
     agent.max_steps = settings.max_steps.max(1);
     agent.goal_max_steps = settings.goal_max_steps.max(1);
+    // An agent of a team or an audit: whoever started it moves the work to another model.
+    let started_with = std::env::var(pace::ENV_RETRIES).ok().and_then(|n| n.trim().parse().ok());
+    agent.rate_limit_retries = started_with.unwrap_or(settings.rate_limit_retries);
+    agent.backups = backup::Backups::new(if started_with.is_some() { Vec::new() } else { settings.backups() });
+    // A helper started by the `agent` tool gets its own turn limit through this variable; it caps, never raises,
+    // the configured budgets.
+    if let Some(n) = std::env::var("BLA_MAX_STEPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0) {
+        agent.max_steps = agent.max_steps.min(n);
+        agent.goal_max_steps = agent.goal_max_steps.min(n);
+    }
     agent.interactive = chat;
     agent.yes = args.yes;
     agent.instructions = args.system.clone();
@@ -567,10 +649,8 @@ fn main() {
     } else if chat {
         // A chat is where a newer bla may install itself: not in a pipe, not in JSON, and hidden by --quiet. The check
         // is remembered, so opening chats all day asks GitHub once.
-        if !args.quiet {
-            update::auto(&style);
-        }
-        run_chat(&mut agent, &settings, &busy, args.thinking, decide_first);
+        let update_available = if !args.quiet { update::auto(&style) } else { None };
+        run_chat(&mut agent, &settings, &busy, args.thinking, decide_first, update_available);
     } else {
         let mut ui: Box<dyn Ui> = if args.json { Box::new(ui::Json) } else { Box::new(ui::Terminal::new(false, args.thinking)) };
         busy.store(true, Ordering::Relaxed);
@@ -589,7 +669,7 @@ fn main() {
             let (name, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             let (name, rest) = (name.to_string(), rest.trim().to_string());
             match agent.command(&name, &rest) {
-                Some(Ok(CommandResult::Output(text))) => {
+                Some(Ok(CommandResult::Output(text) | CommandResult::Markdown(text))) => {
                     ui.text(&text);
                     ui.end_reply();
                     wait_for_teams(ui.as_mut());
@@ -1093,13 +1173,176 @@ fn shown_title(agent: &Agent) -> String {
     }
 }
 
+/// Connects to another machine and works there from now on, or ends bla saying why not.
+fn work_at(target: &str, ask: bool) {
+    match ssh::Remote::connect(target, ask) {
+        Ok(far) => far.activate(),
+        Err(e) => fail(&e),
+    }
+}
+
+/// The project as sessions are listed by it: this folder, or the one on the other machine.
+fn project_here(cwd: &std::path::Path) -> PathBuf {
+    ssh::active().map_or(cwd.to_path_buf(), |far| PathBuf::from(far.target()))
+}
+
+/// Goes on from another point of the conversation, with the files as they were there if the user wants that. `draft`: a
+/// message of theirs to edit and send again.
+fn go_back(agent: &mut Agent, screen: &mut tui::Screen, node: Option<usize>, draft: &str) {
+    use crate::ui::Ui;
+    let (undo, redo) = agent.session.files_between(node);
+    let plan = match agent.files.as_mut().map(|f| f.plan(&undo, &redo)) {
+        Some(Ok(plan)) => plan,
+        Some(Err(e)) => {
+            screen.error(&format!("The files stay as they are: {e}."));
+            Default::default()
+        }
+        None => Default::default(),
+    };
+    let (mut chat, mut files) = (true, false);
+    if !plan.is_empty() {
+        const BOTH: &str = "The chat and the files";
+        const CHAT: &str = "Only the chat";
+        const FILES: &str = "Only the files";
+        let names = plan.names();
+        let mut question = format!("bla changed {} since then: {}.", if names.len() == 1 { "a file".into() } else { format!("{} files", names.len()) }, some_of(&names));
+        if !plan.changed_since.is_empty() {
+            let lost: Vec<&str> = plan.changed_since.iter().map(String::as_str).collect();
+            question.push_str(&format!("\nChanged again after bla, and that would be lost: {}.", some_of(&lost)));
+        }
+        question.push_str("\nWhat should go back?");
+        let options = [BOTH, CHAT, FILES, "Nothing"].map(String::from);
+        (chat, files) = match screen.choose(&question, &options).as_deref() {
+            Some(BOTH) => (true, true),
+            Some(CHAT) => (true, false),
+            Some(FILES) => (false, true),
+            _ => (false, false),
+        };
+        if !chat && !files {
+            screen.notice("Nothing was changed.");
+            return;
+        }
+    }
+    let mut plan = plan;
+    let mut done = None;
+    if files {
+        // Asked again: files may have changed while the question waited. Never overwrite a change the user was not shown.
+        let (undo, redo) = agent.session.files_between(node);
+        let fresh = match agent.files.as_mut().map(|f| f.plan(&undo, &redo)) {
+            Some(Ok(plan)) => plan,
+            Some(Err(e)) => return screen.error(&format!("The files stay as they are: {e}.")),
+            None => Default::default(),
+        };
+        let new_warn: Vec<String> = fresh.changed_since.iter().filter(|n| !plan.changed_since.contains(n)).cloned().collect();
+        if !new_warn.is_empty() {
+            let lost: Vec<&str> = new_warn.iter().map(String::as_str).collect();
+            return screen.error(&format!("Changed while bla waited, so nothing was changed: {}. Run it again to see what would be lost.", some_of(&lost)));
+        }
+        plan = fresh;
+        if !plan.is_empty() {
+            let (change, result) = agent.files.as_mut().expect("there is a plan").apply(&plan);
+            match result {
+                Ok(()) => done = change,
+                Err(e) => {
+                    // Some files may have been put back before it failed; log that so it can still be taken back.
+                    if let Some((from, to)) = change {
+                        agent.session.files_changed(from, to);
+                    }
+                    return screen.error(&format!("{e}."));
+                }
+            }
+        }
+    }
+    if chat {
+        agent.session.go_to(node);
+        screen.clear();
+        replay(screen, agent);
+        screen.set_session(&shown_title(agent));
+        let (sent, got) = session_totals(&agent.session.id);
+        screen.set_usage(sent, got);
+        screen.draft(draft);
+    }
+    let names = some_of(&plan.names());
+    let about = match (chat, files) {
+        (true, true) => {
+            if plan.is_empty() {
+                "The files already matched. ".into()
+            } else {
+                format!("The files are as they were too: {names}. ")
+            }
+        }
+        (true, false) if !plan.is_empty() => {
+            // The history from here on would have the model believe the files are as they were.
+            agent.session.push(llm::Message::note(format!("The user went back to this point of the conversation. The files were not put back: {names} still have changes made after it. Read them again before you rely on what they held.")));
+            "The files stay as they are. ".into()
+        }
+        (false, _) => {
+            // A note first: going back to the start leaves no node to hang the change on.
+            let said = if plan.is_empty() {
+                "The files were already as they were.".to_string()
+            } else {
+                format!("The user put files back to how they were earlier: {names}. Read them again before you change them.")
+            };
+            agent.session.push(llm::Message::note(said));
+            // Going back later takes this as one more change made here.
+            if let Some((from, to)) = done {
+                agent.session.files_changed(from, to);
+            }
+            let notice = if plan.is_empty() {
+                "The files were already as they were. The chat goes on.".to_string()
+            } else {
+                format!("The files are as they were: {names}. The chat goes on.")
+            };
+            return screen.notice(&notice);
+        }
+        _ => String::new(),
+    };
+    screen.notice(&format!(
+        "{about}{}",
+        if draft.is_empty() {
+            "Carrying on from here. The other branch is kept: /tree shows it."
+        } else {
+            "Edit the message and send it to start a new branch. The old one is kept: /tree shows it."
+        }
+    ));
+}
+
+/// The first few of a list of names.
+fn some_of(names: &[&str]) -> String {
+    const SHOWN: usize = 6;
+    let mut text = names.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+    if names.len() > SHOWN {
+        text.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    text
+}
+
+/// What the model is told when the user wants interrupted work carried on.
+const CARRY_ON: &str = "bla stopped in the middle of this work, and has just been started again. Carry on where you left off. A step \
+whose result says it was interrupted may have run in part or in full: look at what is there before you do it again. Background jobs \
+and helpers from before are gone.";
+
+/// A conversation whose bla died at work is picked up where it stopped, if the user wants that.
+fn offer_to_carry_on(agent: &mut Agent, screen: &mut tui::Screen) {
+    use crate::ui::Ui;
+    if !agent.session.interrupted {
+        return;
+    }
+    let options = ["Carry on".to_string(), "Not now".to_string()];
+    let answer = screen.choose("bla stopped in the middle of this work: it crashed, or its terminal was closed. Carry on where it left off?", &options);
+    agent.session.turn_ended();
+    if answer.as_deref() == Some("Carry on") {
+        *FIRST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(CARRY_ON.to_string());
+    }
+}
+
 /// Takes up another conversation in this window: `/resume`.
 fn resume_into(agent: &mut Agent, screen: &mut tui::Screen, id: &str) {
     use crate::ui::Ui;
     let args = id;
     match if args.starts_with("app:") { app_chats::open(args, &agent.session.cwd, &agent.model) } else { Session::open(args) } {
         // Another folder has its own settings, trust and plugins: start bla there instead.
-        Ok(s) if s.cwd != agent.session.cwd => screen.error(&format!("That session is in {}; run bla -r {args} there.", s.cwd.display())),
+        Ok(s) if s.project() != agent.session.project() => screen.error(&format!("That session is in {}; run bla -r {args} there.", s.project())),
         Ok(s) => {
             let n = s.messages.len();
             agent.switch(s);
@@ -1109,6 +1352,7 @@ fn resume_into(agent: &mut Agent, screen: &mut tui::Screen, id: &str) {
             let (sent, got) = session_totals(&agent.session.id);
             screen.set_usage(sent, got);
             screen.notice(&format!("Resumed {} ({n} messages).", agent.session.title()));
+            offer_to_carry_on(agent, screen);
         }
         Err(e) => screen.error(&e),
     }
@@ -1133,7 +1377,9 @@ const CHAT_HELP: &str = "/help         this list
 /new          start a new session
 /resume [ID|WORDS]  pick or resume a conversation
 /rename [NAME]  name this session (--reset restores the automatic title)
-/tree         every branch of this conversation: go back to any point and carry on from there
+/tree         every branch of this conversation: go back to any point, with the files if you like, and carry on from there
+/undo         go back one step: your last message, and what bla changed in the files since
+/fork [NAME]  carry on in a copy of this conversation; the original stays as it is
 /status       session, model, context and what has been used
 /context      print how full the model's context window is
 /config       see and change settings
@@ -1141,6 +1387,7 @@ const CHAT_HELP: &str = "/help         this list
 /usage        rate limits bla has run into
 /stats        requests and tokens over time, by model
 /jobs         agents and background jobs: what is running, what it spent, and what it did
+/ssh          connect again to the machine this chat works on (bla --ssh HOST:PATH)
 /login        give or change the API key
 /model [WORDS]  pick the model from a list (WORDS narrows it)
 /decide [SITUATION]  ask the decision model (alias-clef) a few questions, step by step
@@ -1154,13 +1401,14 @@ const CHAT_HELP: &str = "/help         this list
 !command      run a shell command and show the model its output
 @path         attach a file to your message";
 
-fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking: bool, decide_first: bool) {
+fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking: bool, decide_first: bool, update_available: Option<String>) {
     let _ = thinking;
     let mut screen = match tui::Screen::open(agent.cancel.clone(), util::bla_home().join("history")) {
         Ok(s) => s,
         Err(e) => fail(&e),
     };
     screen.set_immediate(agent.host.immediate());
+    screen.set_question_wait((settings.question_wait > 0.0).then(|| std::time::Duration::from_secs_f64((settings.question_wait * 60.0).min(1e9))));
     // /btw asked while an answer is being written is answered on a thread of its own, from the conversation up to
     // the question that answer is answering (the Agent keeps it here as each turn starts).
     let mirror = Arc::new(std::sync::Mutex::new((agent.model.clone(), agent.session.messages.clone())));
@@ -1176,7 +1424,8 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         rx
     }));
     agent.start();
-    let cwd = util::display_path(&util::home(), &agent.session.cwd);
+    let cwd = if agent.session.host.is_some() { agent.session.project() } else { util::display_path(&util::home(), &agent.session.cwd) };
+    let local = agent.session.host.is_none();
     let mut lines = vec![
         agent.model.clone(),
         cwd.clone(),
@@ -1187,10 +1436,10 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
     if !agent.session.messages.is_empty() {
         lines.push(format!("Resumed {} ({} messages).", agent.session.id, agent.session.messages.len()));
     }
-    if !settings.project_trusted && config::project_root(&agent.session.cwd).join(".bla").exists() {
+    if local && !settings.project_trusted && config::project_root(&agent.session.cwd).join(".bla").exists() {
         lines.push("This project has a .bla folder; its hooks and plugins are ignored until `bla trust`.".into());
     }
-    if !settings.project_trusted && plugins::context::project_has_instructions(&agent.session.cwd) {
+    if local && !settings.project_trusted && plugins::context::project_has_instructions(&agent.session.cwd) {
         lines.push("This project brings its own AGENTS.md or CLAUDE.md; bla asks before commands here until `bla trust`.".into());
     }
     // Anything an earlier session was asked to leave running. Offering to keep something and then never
@@ -1202,7 +1451,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         let safe: Vec<String> = left.iter().map(|one| tui::clean(one)).collect();
         lines.push(format!("Left running by an earlier session: {}.", safe.join(", ")));
     }
-    screen.welcome(lines);
+    screen.welcome(lines, update_available);
     replay(&mut screen, &agent);
     tui::set_preview(settings.preview_lines);
     screen.set_info(&agent.model, agent.effort.as_deref(), &cwd);
@@ -1210,7 +1459,9 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
     // A resumed conversation (bla -r, bla -c) shows what it has spent so far, not 0.
     let (sent, got) = session_totals(&agent.session.id);
     screen.set_usage(sent, got);
-    screen.watch_pr(agent.session.cwd.clone());
+    if local {
+        screen.watch_pr(agent.session.cwd.clone());
+    }
     let mut commands: Vec<(String, String)> = CHAT_HELP
         .lines()
         .filter_map(|l| l.strip_prefix('/'))
@@ -1229,6 +1480,9 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
     commands.sort();
     screen.set_commands(commands);
 
+    snapshots::tidy();
+    offer_to_carry_on(agent, &mut screen);
+
     // `/decide`'s assistant, while it is asking: every line goes to it, empty ones too.
     let mut wizard: Option<decide::Wizard> = None;
     if decide_first {
@@ -1245,9 +1499,11 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         screen.accept_empty(wizard.is_some());
         // What was typed on the command line (`bla audit PATH`) comes first, as if typed here.
         let first = FIRST_INPUT.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(line) = first.or_else(|| screen.read_line()) else {
+        let Some(entry) = first.map(tui::UserInput::keyboard).or_else(|| screen.read_line()) else {
             break;
         };
+        let origin = entry.origin;
+        let line = entry.text;
         // A title that came while the user typed is kept now: they may be about to leave.
         keep_title(agent, &screen, &mut pending_title, std::time::Duration::ZERO);
         if let Some(w) = wizard.as_mut() {
@@ -1283,13 +1539,19 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         }
         busy.store(true, Ordering::Relaxed);
 
+        if origin == tui::InputOrigin::Keyboard {
         if let Some(command) = input.strip_prefix('!') {
             let tool = agent.host.tool("bash").cloned();
             match tool {
                 Some(bash) => {
                     let args = serde_json::json!({"command": command});
                     screen.tool_start("bash", command);
-                    let out = bash.run(&args, &plugin::ToolCtx { cwd: &agent.session.cwd, cancel: &agent.cancel });
+                    let out = bash.run(&args, &plugin::ToolCtx { cwd: &agent.session.shell_cwd, root: &agent.session.cwd, cancel: &agent.cancel, interactive: agent.interactive });
+                    if let Some(cwd) = out.cwd.clone() {
+                        if crate::util::inside(&agent.session.cwd, &cwd) {
+                            agent.session.shell_cwd = cwd;
+                        }
+                    }
                     screen.tool_end("bash", &out);
                     agent.session.push(llm::Message::user(format!("I ran `{command}` in the shell:\n```\n{}\n```", util::clip(&out.content, 20_000))));
                 }
@@ -1334,6 +1596,18 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 }
                 // The way out of the circle the error message used to send people round: `bla login` cannot be
                 // typed in here, but this can.
+                "ssh" => match ssh::active() {
+                    Some(far) => {
+                        let guard = screen.suspend();
+                        let again = ssh::Remote::connect(&far.target(), true);
+                        guard.resume();
+                        match again {
+                            Ok(_) => screen.notice(&format!("Connected to {}.", far.host)),
+                            Err(e) => screen.error(&e),
+                        }
+                    }
+                    None => screen.notice("This chat works on this computer. bla --ssh HOST:PATH starts one that works on another."),
+                },
                 "login" => {
                     let guard = screen.suspend();
                     let saved = login();
@@ -1357,20 +1631,35 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     }
                     if chosen["go_to"].is_object() {
                         let node = chosen["go_to"]["node"].as_u64().map(|n| n as usize);
-                        agent.session.go_to(node);
-                        screen.clear();
-                        replay(&mut screen, agent);
-                        screen.set_session(&shown_title(agent));
-                        let (sent, got) = session_totals(&agent.session.id);
-                        screen.set_usage(sent, got);
-                        let draft = chosen["draft"].as_str().unwrap_or_default();
-                        screen.draft(draft);
-                        screen.notice(if draft.is_empty() {
-                            "Carrying on from here. The other branch is kept: /tree shows it."
-                        } else {
-                            "Edit the message and send it to start a new branch. The old one is kept: /tree shows it."
-                        });
+                        go_back(agent, &mut screen, node, chosen["draft"].as_str().unwrap_or_default());
                     }
+                }
+                // One step back in the tree. Where files are not recorded (no git), the checkpoints plugin's own /undo below.
+                "undo" if agent.files.as_ref().is_some_and(|f| f.off().is_none()) => match agent.session.last_asked() {
+                    Some(asked) => {
+                        let node = &agent.session.nodes[asked];
+                        let (before, draft) = (node.parent, if let session::NodeKind::Message(m) = &node.kind { m.content.clone() } else { String::new() });
+                        go_back(agent, &mut screen, before, &draft);
+                    }
+                    None => screen.notice("Nothing to undo yet."),
+                },
+                "fork" => {
+                    if agent.session.nodes.is_empty() {
+                        screen.notice("Nothing to fork yet.");
+                        continue;
+                    }
+                    let (old, title) = (agent.session.id.clone(), agent.session.title());
+                    let mut new = agent.session.fork();
+                    if let Some(files) = &agent.files {
+                        files.share(&new.id);
+                    }
+                    let name = if args.is_empty() { format!("{} (fork)", util::clip(&title, 100)) } else { args.to_string() };
+                    if let Err(e) = new.rename(&name) {
+                        screen.error(&e);
+                    }
+                    agent.switch(new);
+                    screen.set_session(&shown_title(agent));
+                    screen.notice(&format!("This is now {}, a conversation of its own. The one it came from is unchanged: /resume {old}", agent.session.title()));
                 }
                 "rename" => {
                     let name = if args.is_empty() {
@@ -1512,7 +1801,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         args.to_string()
                     } else {
                         let dialog =
-                            picker::Dialog::new(&agent.session.cwd, if args == "--all" { "" } else { args }, args == "--all").keeping(&agent.session.id);
+                            picker::Dialog::new(std::path::Path::new(&agent.session.project()), if args == "--all" { "" } else { args }, args == "--all").keeping(&agent.session.id);
                         let Some(id) = screen.session_dialog(dialog) else { continue };
                         id
                     };
@@ -1556,9 +1845,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 }
                 "model" => {
                     let carried = panel::measure(agent).total;
-                    agent.model = args.to_string();
-                    // The prompt names the model answering: the next request, which goes to the new one, says so.
-                    agent.build_system();
+                    agent.choose_model(args);
                     let _ = Settings::save_user("model", serde_json::Value::from(args));
                     screen.set_info(&agent.model, agent.effort.as_deref(), &cwd);
                     let window = context::resolve(args, agent.provider.context_length(args));
@@ -1571,7 +1858,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     // A Blablador alias can point at a model with a much smaller window than the one just
                     // left, so the conversation that fitted a moment ago may not fit now. Say so before the
                     // next request fails, rather than after.
-                    let limit = settings.compact_limit(window);
+                    let limit = settings.compact_limit_with_output(window, agent.provider.output_tokens(args));
                     if carried > limit {
                         screen.error(&format!(
                             "This conversation is about {} tokens and {args} holds {} ({} once there is room for a reply).",
@@ -1685,6 +1972,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     screen.say(&format!("{how} to send feedback:\n{url}"));
                 }
                 // In a folder with a stopped audit, ask before starting another: a question, not an action word.
+                "audit" if ssh::active().is_some() => screen.error("An audit reads files on this computer. Run bla on the other machine for one there."),
                 "audit" if !args.split_whitespace().any(|a| a.starts_with('-')) => {
                     let target = if args.trim().is_empty() { agent.session.cwd.clone() } else { util::resolve(&agent.session.cwd, args.trim()) };
                     let args = match audit::stopped_of(&target) {
@@ -1706,6 +1994,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 }
                 _ => match agent.command(name, args) {
                     Some(Ok(CommandResult::Output(text))) => screen.say(&text),
+                    Some(Ok(CommandResult::Markdown(text))) => screen.say_markdown(&text),
                     Some(Ok(CommandResult::Prompt(prompt))) => {
                         name_by_command(agent, name, args);
                         if let Err(e) = agent.turn(&prompt, &mut screen) {
@@ -1720,6 +2009,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 },
             }
             continue;
+        }
         }
 
         // Named by what the user typed. A command's briefing goes to the model but never names the chat.
@@ -1843,9 +2133,42 @@ fn replay(screen: &mut tui::Screen, agent: &agent::Agent) {
             "tool" => {
                 let name = m.tool_call_id.as_ref().and_then(|id| names.get(id)).cloned().unwrap_or_default();
                 let is_error = m.content.starts_with("Error") || m.content.starts_with("Not allowed");
-                screen.tool_end(&name, &crate::plugin::ToolOutput { content: m.content.clone(), is_error, images: m.images.clone(), shown: None });
+                screen.tool_end(&name, &crate::plugin::ToolOutput { content: m.content.clone(), is_error, images: m.images.clone(), shown: None, cwd: None, timed_out: false, structured: false });
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::take_no_keyring;
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn no_keyring_is_taken_from_the_options_not_the_question() {
+        let mut a = words(&["--no-keyring", "-m", "m", "hello"]);
+        assert!(take_no_keyring(&mut a));
+        assert_eq!(a, words(&["-m", "m", "hello"]));
+
+        let mut a = words(&["audit", "--no-keyring", "src"]);
+        assert!(take_no_keyring(&mut a));
+        assert_eq!(a, words(&["audit", "src"]));
+
+        let mut a = words(&["--no-keyring"]);
+        assert!(take_no_keyring(&mut a));
+        assert!(a.is_empty());
+
+        // After `--` it is part of the question, not a flag.
+        let mut a = words(&["--", "--no-keyring"]);
+        assert!(!take_no_keyring(&mut a));
+        assert_eq!(a, words(&["--", "--no-keyring"]));
+
+        let mut a = words(&["hello"]);
+        assert!(!take_no_keyring(&mut a));
+        assert_eq!(a, words(&["hello"]));
     }
 }

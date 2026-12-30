@@ -9,6 +9,7 @@ Start with the [command map](../docs/commands.md). Keep [the CLI README](README.
 use. Update the relevant [guide](docs/) for options, settings, plugins or long-running tasks. The release
 archive ships the guides, so keep local links between them relative.
 
+- Read [Inside bla](../docs/architecture/bla-core.md) for how a turn, plugins, tools and the session fit together.
 - [main.rs](src/main.rs) handles arguments, built-in commands and the chat loop. [agent.rs](src/agent.rs) prepares
   each turn for the shared [turn loop](../shared/engine/src/turn.rs), which the desktop app runs too: change the
   loop, tool-call parsing, read/write/edit/glob/grep, compaction or the wire in [the engine](../shared/engine/src/lib.rs)

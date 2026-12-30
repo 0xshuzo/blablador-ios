@@ -80,6 +80,8 @@ pub struct Skills {
     trusted: bool,
     /// The plugins that are on, for a recipe that needs one.
     plugins_on: Vec<String>,
+    /// How much of the model's window the list of skills in the prompt may take, in percent (`skillList`).
+    list_percent: f64,
 }
 
 impl Skills {
@@ -95,7 +97,14 @@ impl Skills {
             cwd: std::env::temp_dir(),
             trusted: false,
             plugins_on: Vec::new(),
+            list_percent: crate::config::SKILL_LIST_PERCENT,
         }
+    }
+
+    /// The `skillList` setting.
+    pub fn with_list_percent(mut self, percent: f64) -> Skills {
+        self.list_percent = percent;
+        self
     }
 
     /// Where the conversation is, whether its project may add skills and recipes, and which plugins are on.
@@ -415,6 +424,42 @@ impl Tool for SkillTool {
     }
 }
 
+/// What a token of English is worth, near enough to share out room for the list of skills.
+const CHARS_PER_TOKEN: usize = 4;
+
+/// How long each description may be so the whole list fits in `budget` bytes. Every name stays, whatever it takes: a skill
+/// the model cannot see is one it never loads. Short descriptions stay whole, and the long ones share what is left.
+fn description_limit(entries: &[(String, &str)], budget: usize) -> usize {
+    let names: usize = entries.iter().map(|(name, _)| name.len() + "\n- : ".len()).sum();
+    let mut room = budget.saturating_sub(names);
+    let mut lengths: Vec<usize> = entries.iter().map(|(_, d)| d.len()).collect();
+    lengths.sort_unstable();
+    for (i, length) in lengths.iter().enumerate() {
+        let share = room / (lengths.len() - i);
+        if *length > share {
+            return share;
+        }
+        room -= length;
+    }
+    usize::MAX
+}
+
+/// Below this many bytes a cut description says nothing, so only the name is listed.
+const SHORTEST: usize = 16;
+
+/// The start of a description, cut between words.
+fn shorten(description: &str, limit: usize) -> String {
+    if description.len() <= limit {
+        return description.to_string();
+    }
+    if limit < SHORTEST {
+        return String::new();
+    }
+    let kept = util::clip(description, limit - "…".len());
+    let kept = kept.rsplit_once(char::is_whitespace).map_or(kept, |(start, _)| start);
+    format!("{}…", kept.trim_end_matches([' ', ',', '.', ';', ':', '-', '—', '(']))
+}
+
 impl Plugin for Skills {
     fn name(&self) -> &str {
         "skills"
@@ -439,19 +484,29 @@ impl Plugin for Skills {
     fn session_start(&self, _session: &Session) {
         self.load();
     }
-    fn system_prompt(&self, _session: &Session, sections: &mut Vec<String>) {
+    fn system_prompt(&self, session: &Session, sections: &mut Vec<String>) {
         let found = self.found.read().unwrap();
         let mut text = String::from(
             "Skills hold instructions for particular tasks. When a task matches a skill's description, load it with the skill tool (view) before you start; don't load one only because a word matches. \
              Save a procedure as a skill (create) when the user asks, or, once a long task is finished and checked, when it is plainly one they will want again: never in the middle of the work.",
         );
         if !found.is_empty() {
+            let entries: Vec<(String, &str)> = found
+                .iter()
+                .filter(|s| !user_only(&s.text))
+                .map(|s| (format!("{}{}", s.name, if s.recipe.is_some() { " (recipe)" } else { "" }), s.description.trim()))
+                .collect();
+            let budget = session.window.map(|w| (w as f64 * self.list_percent.max(0.0) / 100.0) as usize * CHARS_PER_TOKEN);
+            let limit = budget.map_or(usize::MAX, |b| description_limit(&entries, b));
             text.push_str("\n\n<skills>");
-            for s in found.iter().filter(|s| !user_only(&s.text)) {
-                let mark = if s.recipe.is_some() { " (recipe)" } else { "" };
-                text.push_str(&format!("\n- {}{mark}: {}", s.name, s.description));
+            for (name, description) in &entries {
+                let description = shorten(description, limit);
+                text.push_str(&if description.is_empty() { format!("\n- {name}") } else { format!("\n- {name}: {description}") });
             }
             text.push_str("\n</skills>");
+            if entries.iter().any(|(_, d)| d.len() > limit) {
+                text.push_str("\nSome descriptions are cut short to save room; view a skill to see all of it.");
+            }
         }
         sections.push(text);
     }
@@ -554,6 +609,21 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn the_list_of_skills_fits_its_share_of_the_window() {
+        let long = "word ".repeat(200);
+        let entries = vec![("a".to_string(), "Short one."), ("b".to_string(), long.trim()), ("c".to_string(), long.trim())];
+        assert_eq!(description_limit(&entries, 10_000), usize::MAX, "it all fits: nothing is cut");
+        let limit = description_limit(&entries, 500);
+        assert!((200..260).contains(&limit), "the two long ones share what the short one leaves: {limit}");
+        assert_eq!(shorten("Short one.", limit), "Short one.");
+        let cut = shorten(long.trim(), limit);
+        assert!(cut.len() <= limit && cut.ends_with("word…"), "cut between words: {cut}");
+        assert_eq!(description_limit(&entries, 0), 0, "no room: only names");
+        assert_eq!(shorten(long.trim(), 0), "");
+        assert_eq!(shorten("überlänge überlänge überlänge", 20), "überlänge…", "never inside a character");
+    }
+
+    #[test]
     fn front_matter_and_skills() {
         let (n, d, body) = front_matter("---\nname: pdf\ndescription: \"Work with PDFs\"\n---\n\n# Steps\nDo it.");
         assert_eq!((n.as_deref(), d.as_deref(), body), (Some("pdf"), Some("Work with PDFs"), "# Steps\nDo it."));
@@ -566,10 +636,10 @@ mod tests {
         std::fs::write(other.join("deploy/notes.md"), "extra").unwrap();
         let skills = Skills::new(home.join("own"), vec![other]);
         let cwd = std::env::temp_dir();
-        skills.session_start(&Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 });
+        skills.session_start(&Session { id: "s", cwd: &cwd, shell_cwd: &cwd, interactive: false, measured: None, measured_at: 0, window: None });
         let tool = &skills.tools()[0];
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &cwd, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel, interactive: false };
         let view = tool.run(&json!({"action": "view", "name": "deploy"}), &ctx);
         assert!(view.content.contains("Run make.") && view.content.contains("notes.md"));
         assert!(tool.run(&json!({"action": "view", "name": "deploy", "file": "../../x"}), &ctx).is_error);
@@ -691,12 +761,12 @@ mod tests {
         let skills = loaded(&own, &other, &[]);
         let cwd = std::env::temp_dir();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &cwd, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel, interactive: false };
         // /swarm is the user's to type: the model is not shown it and cannot load it.
         let viewed = skills.tools()[0].run(&json!({"action": "view", "name": "swarm"}), &ctx);
         assert!(viewed.is_error && viewed.content.contains("type /swarm"), "{}", viewed.content);
         let mut sections = Vec::new();
-        skills.system_prompt(&Session { id: "s-gate-0", cwd: &cwd, interactive: true, measured: None, measured_at: 0 }, &mut sections);
+        skills.system_prompt(&Session { id: "s-gate-0", cwd: &cwd, shell_cwd: &cwd, interactive: true, measured: None, measured_at: 0, window: None }, &mut sections);
         assert!(!sections.concat().contains("- swarm"), "not listed for the model: {sections:?}");
         // A recipe the model loads comes without its team section, with how the user runs it as a team instead.
         let review = skills.tools()[0].run(&json!({"action": "view", "name": "review"}), &ctx);

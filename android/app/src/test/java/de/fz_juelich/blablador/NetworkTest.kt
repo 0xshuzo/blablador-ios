@@ -23,6 +23,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -94,6 +95,70 @@ class McpTest {
             fail("plain http must be refused")
         } catch (e: McpException) {
             assertTrue(e.message!!.contains("https"))
+        }
+    }
+
+    @Test fun plainHttpRedirectIsRefused() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) =
+                MockResponse().setResponseCode(307).setHeader("Location", "http://example.org/mcp")
+        }
+        server.start()
+        try {
+            McpClient(mcp()).listTools()
+            fail("a redirect to plain http must be refused")
+        } catch (e: McpException) {
+            assertTrue(e.message!!.contains("https"))
+        }
+    }
+
+    @Test fun tooManyRedirectsFail() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) =
+                MockResponse().setResponseCode(307).setHeader("Location", server.url("/mcp").toString())
+        }
+        server.start()
+        try {
+            McpClient(mcp()).listTools()
+            fail("a redirect loop must fail")
+        } catch (e: McpException) {
+            assertTrue(e.message!!.contains("redirected too many"))
+        }
+    }
+
+    @Test fun crossOriginRedirectDropsCredentials() = runTest {
+        val second = MockWebServer()
+        val seen = mutableListOf<RecordedRequest>()
+        second.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                seen += request
+                val message = BlabladorApi.json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                val id = message["id"]?.jsonPrimitive?.int ?: 0
+                val result: JsonObject = when (message["method"]?.jsonPrimitive?.contentOrNull) {
+                    "initialize" -> buildJsonObject { put("protocolVersion", "2025-06-18") }
+                    "notifications/initialized" -> return MockResponse().setResponseCode(202)
+                    "tools/list" -> BlabladorApi.json.parseToJsonElement("""{"tools":[{"name":"remote_tool"}]}""").jsonObject
+                    else -> buildJsonObject {}
+                }
+                val answer = buildJsonObject { put("jsonrpc", "2.0"); put("id", id); put("result", result) }.toString()
+                return MockResponse().setHeader("Mcp-Session-Id", "session-2").setHeader("Content-Type", "application/json").setBody(answer)
+            }
+        }
+        second.start()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) =
+                MockResponse().setResponseCode(307).setHeader("Location", second.url("/mcp").toString())
+        }
+        server.start()
+        try {
+            assertEquals(1, McpClient(mcp()).listTools().size)
+            assertTrue(seen.isNotEmpty())
+            seen.forEach {
+                assertNull(it.getHeader("Authorization"))
+                assertNull(it.getHeader("Mcp-Session-Id"))
+            }
+        } finally {
+            second.shutdown()
         }
     }
 }

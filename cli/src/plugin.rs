@@ -8,18 +8,24 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use blablador_engine::place::Place;
 pub use blablador_engine::tool::{Decision, Kind, Tool, ToolCtx, ToolOutput};
 
 /// Plugins get what they need from these; not every built-in plugin reads every field.
 #[allow(dead_code)]
 pub struct Session<'a> {
     pub id: &'a str,
+    /// The project root.
     pub cwd: &'a Path,
+    /// The shell's current directory (a successful bash `cd`), inside the project.
+    pub shell_cwd: &'a Path,
     pub interactive: bool,
     /// The endpoint's own token count for the first `measured_at` messages, when that measurement was
     /// taken on the model now in use. Lets a plugin anchor a count instead of estimating all of it.
     pub measured: Option<u64>,
     pub measured_at: usize,
+    /// How many tokens the model can hold. Known when the system prompt is built, None elsewhere.
+    pub window: Option<u64>,
 }
 
 #[allow(dead_code)]
@@ -47,6 +53,8 @@ pub struct CommandSpec {
 pub enum CommandResult {
     /// Shown to the user.
     Output(String),
+    /// Shown to the user as an answer is: markdown, with code and changes in colour.
+    Markdown(String),
     /// Sent to the model as the user's message.
     Prompt(String),
 }
@@ -110,6 +118,23 @@ pub trait Plugin: Send + Sync {
     fn tool_groups(&self) -> Option<ToolGroups> {
         None
     }
+    /// Where the files and commands are that the core tools work on, when it is not this computer.
+    fn place(&self) -> Option<Arc<dyn Place>> {
+        None
+    }
+    /// Groups this plugin puts its own tools in, held back like bla's until one is on (an MCP server's tools).
+    fn own_groups(&self) -> Vec<OwnGroup> {
+        Vec::new()
+    }
+}
+
+/// A tool group a plugin brings, beside [`TOOL_GROUPS`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnGroup {
+    pub name: String,
+    /// One line for the model and `/tools`: what is in it.
+    pub what: String,
+    pub tools: Vec<String>,
 }
 
 /// The tools outside the core set, by group. A group's tools are sent to the model only once the group is on: the
@@ -127,6 +152,9 @@ pub const TOOL_GROUPS: &[(&str, &str, &[&str])] = &[
     ("teams", "start a team of agents on one shared board (after the user types /swarm)", &["team_start"]),
     ("artifacts", "keep long results as named files: write, read, list", &["artifact_write", "artifact_read", "artifact_list"]),
     ("chats", "search the user's earlier conversations", &["search_chats"]),
+    ("tasks", "a task list with owners and dependencies, for work too long for update_plan", &["task_create", "task_get", "task_update", "task_list"]),
+    ("codemode", "restricted JavaScript execution in a temporary directory: run_code", &["run_code"]),
+    ("verify", "independent post-change review with mechanical validation: AuditSpec", &["AuditSpec"]),
 ];
 
 /// The plugins whose part of the system prompt is only about a group's tools, so it is left out until one is on.
@@ -147,6 +175,10 @@ pub fn group_of(tool: &str) -> Option<&'static str> {
 #[derive(Default)]
 struct GroupState {
     on: std::collections::BTreeSet<String>,
+    /// The groups plugins brought, once the host has loaded them.
+    own: Vec<OwnGroup>,
+    /// Names asked for before any plugin had brought a group of that name (`toolGroups`, or a parent agent's groups).
+    asked: Vec<String>,
     /// The prompt sections left out while their group was off, by plugin: given with the tools when it comes on.
     guides: Vec<(String, String)>,
 }
@@ -160,9 +192,54 @@ impl ToolGroups {
     /// Starts with these groups on; `all` turns on every group, unknown names are ignored.
     pub fn new<S: AsRef<str>>(on: impl IntoIterator<Item = S>) -> ToolGroups {
         let groups = ToolGroups::default();
-        let names: Vec<String> = on.into_iter().map(|s| s.as_ref().trim().to_string()).filter(|s| !s.is_empty()).collect();
-        let _ = groups.set(&names, true);
+        // One by one: a name nothing answers to (yet) must not keep the others off.
+        for name in on.into_iter().map(|s| s.as_ref().trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+            if name == "all" || groups.set(&[name.clone()], true).is_err() {
+                groups.0.lock().unwrap().asked.push(name.clone());
+            }
+            if name == "all" {
+                let _ = groups.set(&[name], true);
+            }
+        }
         groups
+    }
+
+    /// Takes in the groups the plugins brought, and turns on those asked for by name before.
+    fn add_own(&self, own: Vec<OwnGroup>) {
+        let wanted: Vec<String> = {
+            let mut state = self.0.lock().unwrap();
+            let on = |g: &OwnGroup| state.asked.iter().any(|a| a == "all" || *a == g.name);
+            let wanted = own.iter().filter(|g| on(g)).map(|g| g.name.clone()).collect();
+            state.own = own;
+            wanted
+        };
+        let _ = self.set(&wanted, true);
+    }
+
+    /// The group a tool belongs to, bla's or a plugin's. None: a core tool.
+    fn group_of(&self, tool: &str) -> Option<String> {
+        // A plugin's tools keep their case (an MCP server's `GitHub__createIssue`), while a history lookup may be lowercase.
+        group_of(tool).map(str::to_string).or_else(|| {
+            self.0.lock().unwrap().own.iter().find(|g| g.tools.iter().any(|t| t.eq_ignore_ascii_case(tool))).map(|g| g.name.clone())
+        })
+    }
+
+    /// Every group: its name, what it is for, and its tools.
+    pub fn all(&self) -> Vec<OwnGroup> {
+        let bla = TOOL_GROUPS.iter().map(|(g, what, tools)| OwnGroup {
+            name: g.to_string(),
+            what: what.to_string(),
+            tools: tools.iter().map(|t| t.to_string()).collect(),
+        });
+        bla.chain(self.0.lock().unwrap().own.iter().cloned()).collect()
+    }
+
+    /// Turns on the groups whose tools a conversation already used, when it is carried on.
+    pub fn on_for_history(&self, messages: &[Message]) {
+        let mut names: Vec<String> = messages.iter().flat_map(|m| &m.tool_calls).filter_map(|c| self.group_of(&blablador_engine::calls::meant_tool(&c.name))).collect();
+        names.sort();
+        names.dedup();
+        let _ = self.set(&names, true);
     }
 
     pub fn is_on(&self, group: &str) -> bool {
@@ -172,20 +249,21 @@ impl ToolGroups {
     /// Turns groups on or off. Returns the groups that changed, or an error naming the unknown ones (and changes
     /// nothing then).
     pub fn set(&self, names: &[String], on: bool) -> Result<Vec<String>, String> {
+        let known: Vec<String> = self.all().into_iter().map(|g| g.name).collect();
         let mut wanted = Vec::new();
         let mut unknown = Vec::new();
         for n in names {
             let n = n.trim().to_ascii_lowercase();
             if n == "all" {
-                wanted.extend(TOOL_GROUPS.iter().map(|(g, ..)| g.to_string()));
-            } else if TOOL_GROUPS.iter().any(|(g, ..)| *g == n) {
+                wanted.extend(known.iter().cloned());
+            } else if known.contains(&n) {
                 wanted.push(n);
             } else if !n.is_empty() {
                 unknown.push(n);
             }
         }
         if !unknown.is_empty() {
-            return Err(format!("no such tool group: {}. The groups: {}.", unknown.join(", "), TOOL_GROUPS.iter().map(|(g, ..)| *g).collect::<Vec<_>>().join(", ")));
+            return Err(format!("no such tool group: {}. The groups: {}.", unknown.join(", "), known.join(", ")));
         }
         let mut state = self.0.lock().unwrap();
         let changed: Vec<String> = wanted.into_iter().filter(|g| if on { state.on.insert(g.clone()) } else { state.on.remove(g) }).collect();
@@ -208,9 +286,9 @@ impl ToolGroups {
 
     /// One line per group: on or off, and what it is for.
     pub fn listing(&self) -> String {
-        TOOL_GROUPS
+        self.all()
             .iter()
-            .map(|(g, what, _)| format!("{} {:<10} {what}", if self.is_on(g) { "on " } else { "off" }, g))
+            .map(|g| format!("{} {:<10} {}", if self.is_on(&g.name) { "on " } else { "off" }, g.name, g.what))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -272,6 +350,10 @@ impl Host {
             providers.extend(plugin.providers());
         }
         let groups = plugins.iter().find_map(|p| p.tool_groups());
+        if let Some(groups) = &groups {
+            let offered = |g: &OwnGroup| g.tools.iter().any(|t| tools.iter().any(|x| x.name() == t));
+            groups.add_own(plugins.iter().flat_map(|p| p.own_groups()).filter(offered).collect());
+        }
         Host { plugins, groups, tools, providers, warnings }
     }
 
@@ -293,9 +375,9 @@ impl Host {
 
     /// Whether a tool goes out with requests: a core tool always, a group's tool once its group is on.
     pub fn sent(&self, tool: &str) -> bool {
-        match (&self.groups, group_of(tool)) {
-            (Some(groups), Some(g)) => groups.is_on(g),
-            _ => true,
+        match self.groups.as_ref().and_then(|groups| groups.group_of(tool).map(|g| groups.is_on(&g))) {
+            Some(on) => on,
+            None => true,
         }
     }
 

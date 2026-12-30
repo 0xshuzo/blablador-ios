@@ -166,7 +166,54 @@ impl Tool for AppTool {
 fn output(result: anyhow::Result<String>) -> ToolOutput {
     match result {
         Ok(text) => ToolOutput::ok(text),
-        Err(error) => ToolOutput::err(format!("{error:#}")),
+        Err(error) => {
+            let text = format!("{error:#}");
+            let mut out = ToolOutput::err(text);
+            out.timed_out = error.downcast_ref::<crate::tools::TimedOut>().is_some();
+            out
+        }
+    }
+}
+
+/// The shell tool of the app's agent mode: runs in the shell's current directory (within the workspace), two
+/// minutes at most, and reports a successful `cd` so later calls use it.
+pub struct DesktopBash {
+    pub handle: Handle,
+}
+
+impl Tool for DesktopBash {
+    fn name(&self) -> &str {
+        "bash"
+    }
+    fn description(&self) -> &str {
+        "Run a shell command in the workspace folder and get its output and exit status. On Unix a successful `cd` persists for later calls. Long output keeps its start and end, and the whole of it is saved to a file whose path the result gives. At most two minutes. Not for interactive programs. To find files or text use glob and grep, to see a file use read."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "function", "function": {
+            "name": "bash",
+            "description": "Run a shell command in the workspace folder and get its output and exit status. On Unix a successful `cd` persists for later calls. Long output keeps its start and end, and the whole of it is saved to a file whose path the result gives. At most two minutes. Not for interactive programs. To find files or text use glob and grep, to see a file use read.",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}
+        }})
+    }
+    fn kind(&self, _args: &Value) -> Kind {
+        Kind::Exec
+    }
+    fn subject(&self, args: &Value) -> Option<String> {
+        args["command"].as_str().map(String::from)
+    }
+    fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
+        let command = args["command"].as_str().unwrap_or("");
+        if command.trim().is_empty() {
+            return ToolOutput::err("Give a command.");
+        }
+        match self.handle.block_on(crate::tools::run_command_tracked(command, ctx.cwd)) {
+            Ok((text, cwd)) => {
+                let mut out = ToolOutput::ok(text);
+                out.cwd = cwd;
+                out
+            }
+            Err(error) => output(Err(error)),
+        }
     }
 }
 
@@ -224,11 +271,11 @@ pub fn folder_suggestion(path: Option<&str>, last: Option<&Path>) -> Option<Path
 }
 
 /// The tools agent mode adds: bla's file tools and a shell, in the folder.
-pub fn workspace_tools(handle: &Handle, folder: &Path) -> Vec<Arc<dyn Tool>> {
+pub fn workspace_tools(handle: &Handle) -> Vec<Arc<dyn Tool>> {
     let mut tools: Vec<Arc<dyn Tool>> = blablador_engine::files::file_tools(Arc::new(blablador_engine::files::Seen::default()));
-    tools.push(Arc::new(blablador_engine::search::Glob));
-    tools.push(Arc::new(blablador_engine::search::Grep));
-    tools.push(Arc::new(bash_tool(handle.clone(), folder.to_path_buf())));
+    tools.push(Arc::new(blablador_engine::search::Glob(Arc::new(blablador_engine::place::Here))));
+    tools.push(Arc::new(blablador_engine::search::Grep(Arc::new(blablador_engine::place::Here))));
+    tools.push(Arc::new(DesktopBash { handle: handle.clone() }));
     tools
 }
 
@@ -253,8 +300,11 @@ pub fn workspace_prompt(folder: &Path) -> String {
          change them with edit (old_text must match the file exactly, once) or write (new files and complete rewrites), \
          and run programs, builds and tests with bash ({shell}). Paths are relative to that folder; files outside it are \
          not reachable. Explore before you change, make the smallest change that does the job, and verify it by running \
-         something. Change files only when asked to.",
-        folder.display()
+         something. Change files only when asked to.\n\n{}\n\n{}\n\n{}",
+        folder.display(),
+        blablador_engine::prompt::CONTEXT_MANAGEMENT,
+        blablador_engine::prompt::RECOMMENDED_WORKFLOW,
+        blablador_engine::prompt::worktree_note(folder),
     )
 }
 
@@ -270,6 +320,7 @@ pub struct Screen {
     reasoning_before: String,
     round_reasoning: String,
     round_done: bool,
+    streamed: bool,
     shown: Instant,
 }
 
@@ -279,7 +330,7 @@ impl Screen {
             let r = reply.lock().unwrap();
             (r.content.clone(), r.reasoning.clone())
         };
-        Screen { chat, events, reply, cancel, before, round: String::new(), reasoning_before, round_reasoning: String::new(), round_done: false, shown: Instant::now() - STREAM_INTERVAL }
+        Screen { chat, events, reply, cancel, before, streamed: false, round: String::new(), reasoning_before, round_reasoning: String::new(), round_done: false, shown: Instant::now() - STREAM_INTERVAL }
     }
 
     fn show(&mut self, force: bool) {
@@ -292,6 +343,17 @@ impl Screen {
     }
 
     /// A new model request's first words: what the last one wrote stays.
+    fn start_reply(&mut self) {
+        if let Ok(r) = self.reply.lock() {
+            self.before = r.content.clone();
+            self.reasoning_before = r.reasoning.clone();
+        }
+        self.round.clear();
+        self.round_reasoning.clear();
+        self.round_done = false;
+        self.streamed = false;
+    }
+
     fn start_round(&mut self) {
         if self.round_done {
             let r = self.reply.lock().unwrap();
@@ -315,6 +377,7 @@ impl Screen {
 
 impl EngineEvents for Screen {
     fn text(&mut self, text: &str) {
+        self.streamed = true;
         self.start_round();
         self.round.push_str(text);
         self.redraw();
@@ -322,6 +385,7 @@ impl EngineEvents for Screen {
     }
 
     fn thinking(&mut self, text: &str) {
+        self.streamed = true;
         self.start_round();
         self.round_reasoning.push_str(text);
         self.redraw();
@@ -330,6 +394,21 @@ impl EngineEvents for Screen {
 
     fn end_reply(&mut self) {
         self.round_done = true;
+        self.show(true);
+    }
+
+    fn discard_reply(&mut self) {
+        if !self.streamed {
+            return;
+        }
+        self.streamed = false;
+        self.round.clear();
+        self.round_reasoning.clear();
+        self.round_done = false;
+        if let Ok(mut reply) = self.reply.lock() {
+            reply.content = self.before.clone();
+            reply.reasoning = self.reasoning_before.clone();
+        }
         self.show(true);
     }
 
@@ -429,7 +508,7 @@ impl Seat {
             return ToolOutput::ok(WORK_DECLINED);
         };
         let handle = Handle::current();
-        self.tools.extend(workspace_tools(&handle, &folder));
+        self.tools.extend(workspace_tools(&handle));
         self.switched = Some(schemas(&self.tools, self.spoken));
         self.cwd = folder.clone();
         self.workspace = Some(folder.clone());
@@ -455,7 +534,8 @@ impl Seat {
     fn inside(&self, args: &Value) -> Option<PathBuf> {
         let folder = self.workspace.as_ref()?;
         let given = args["path"].as_str().or(args["file_path"].as_str()).filter(|p| !p.trim().is_empty()).unwrap_or(".");
-        let path = blablador_engine::util::resolve(folder, given);
+        // Relative paths resolve against the shell's current directory; the workspace stays the boundary.
+        let path = blablador_engine::util::resolve(&self.cwd, given);
         blablador_engine::util::inside(folder, &path).then_some(path)
     }
 
@@ -469,7 +549,7 @@ impl Seat {
             return;
         }
         let window = blablador_engine::context::resolve(&self.model, self.provider.context_length(&self.model));
-        let limit = (window as f64 * COMPACT_AT) as u64;
+        let limit = blablador_engine::compaction::compaction_limit(window, COMPACT_AT, None, self.provider.output_tokens(&self.model));
         if used <= limit || used <= self.gave_up_at + self.gave_up_at / 5 {
             return;
         }
@@ -486,6 +566,10 @@ impl Seat {
 }
 
 impl Harness for Seat {
+    fn interactive(&self) -> bool {
+        true
+    }
+
     fn messages(&self) -> &[llm::Message] {
         &self.messages
     }
@@ -500,6 +584,20 @@ impl Harness for Seat {
 
     fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    fn root(&self) -> &Path {
+        self.workspace.as_deref().unwrap_or(&self.cwd)
+    }
+
+    fn set_cwd(&mut self, cwd: PathBuf) {
+        if let Some(workspace) = &self.workspace {
+            if blablador_engine::util::inside(workspace, &cwd) {
+                self.cwd = cwd;
+            }
+        } else {
+            self.cwd = cwd;
+        }
     }
 
     fn before_request(&mut self) {
@@ -563,12 +661,15 @@ impl Harness for Seat {
                 }
             }
             "bash" => {
-                let Some(folder) = &self.workspace else { return Decision::Deny("running commands is turned off.".into()) };
+                if self.workspace.is_none() {
+                    return Decision::Deny("running commands is turned off.".into());
+                }
+                let folder = self.cwd.clone();
                 let command = args["command"].as_str().unwrap_or("");
                 // The same rules as bla: default asks only before what can't be undone, careful lets only looking
                 // through. Once the chat has read outside content, default asks like careful.
-                let dangerous = !yolo && blablador_models::shell::dangerous(command, folder);
-                let changes = !yolo && (self.ask_mode == "careful" || self.seen.read) && !blablador_models::shell::looks_only(command, folder, false);
+                let dangerous = !yolo && blablador_models::shell::dangerous(command, &folder);
+                let changes = !yolo && (self.ask_mode == "careful" || self.seen.read) && !blablador_models::shell::looks_only(command, &folder, false);
                 // "Allow for this chat" never covers what can't be undone.
                 if dangerous || (changes && !self.commands_allowed) {
                     Decision::Ask(String::new())
@@ -605,7 +706,7 @@ impl Harness for Seat {
         let allowed = match name {
             "read_page" => self.asked(Ask::Page { url: args["url"].as_str().unwrap_or("").trim().to_string() }) != Approval::Deny,
             "bash" => {
-                let folder = self.workspace.clone().unwrap_or_default();
+                let folder = self.cwd.clone();
                 let command = args["command"].as_str().unwrap_or("").to_string();
                 let dangerous = blablador_models::shell::dangerous(&command, &folder);
                 match self.asked(Ask::Command { command, folder: folder.display().to_string() }) {
@@ -815,14 +916,14 @@ pub fn app_tools(
             kind: Kind::Exec,
             subject: None,
             run: Box::new(move |a| match h.block_on(library.call(&t, a)) {
-                Ok((text, failed)) => ToolOutput { content: text, is_error: failed, images: Vec::new(), shown: None },
+                Ok((text, failed)) => ToolOutput { content: text, is_error: failed, images: Vec::new(), shown: None, cwd: None, timed_out: false, structured: false },
                 Err(error) => ToolOutput::err(format!("{error:#}")),
             }),
         }));
     }
     if let Some(folder) = workspace {
         // Agent mode: bla's file tools and a shell, in the workspace.
-        tools.extend(workspace_tools(handle, folder));
+        tools.extend(workspace_tools(handle));
     }
     tools
 }

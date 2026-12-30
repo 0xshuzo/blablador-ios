@@ -67,6 +67,9 @@ enum UnifiedDiff {
     static func lines(_ before: String, _ after: String, context: Int = 3) -> [Line] {
         let old = before.isEmpty ? [] : before.components(separatedBy: "\n")
         let new = after.isEmpty ? [] : after.components(separatedBy: "\n")
+        if old.count * new.count > 4_000_000 || old.count > 20_000 || new.count > 20_000 {
+            return largeDiff(old, new)
+        }
         let difference = new.difference(from: old)
         var removed = Set<Int>()
         var inserted = Set<Int>()
@@ -108,6 +111,34 @@ enum UnifiedDiff {
         }
         if let first = keep.min(), first > 0 { result.insert(Line(kind: .gap, text: ""), at: 0) }
         return result
+    }
+
+    /// Linear multiset-count fallback for very large inputs; valid removed/added lines with correct counts.
+    private static func largeDiff(_ old: [String], _ new: [String]) -> [Line] {
+        var newCounts: [String: Int] = [:]
+        for line in new { newCounts[line, default: 0] += 1 }
+        var removed: [Line] = []
+        for (index, line) in old.enumerated() {
+            if let count = newCounts[line], count > 0 {
+                newCounts[line] = count - 1
+            } else {
+                removed.append(Line(kind: .removed, text: line, old: index + 1))
+            }
+        }
+        var oldCounts: [String: Int] = [:]
+        for line in old { oldCounts[line, default: 0] += 1 }
+        var added: [Line] = []
+        for (index, line) in new.enumerated() {
+            if let count = oldCounts[line], count > 0 {
+                oldCounts[line] = count - 1
+            } else {
+                added.append(Line(kind: .added, text: line, new: index + 1))
+            }
+        }
+        if removed.isEmpty && added.isEmpty { return [] }
+        if removed.isEmpty { return added }
+        if added.isEmpty { return removed }
+        return removed + [Line(kind: .gap, text: "")] + added
     }
 
     /// Plain-text form for the model and copying.
@@ -287,16 +318,9 @@ enum ProjectOverview {
 
     static func make(for root: URL) -> String {
         var parts: [String] = []
-        let manager = FileManager.default
-        let isGit = manager.fileExists(atPath: root.appendingPathComponent(".git").path)
-        if isGit {
-            let status = AgentTools.git(["status", "--short", "--branch"], in: root)
-            let lines = status.split(separator: "\n")
-            parts.append("Git: " + lines.prefix(30).joined(separator: "\n") + (lines.count > 30 ? "\n… (\(lines.count - 30) more)" : ""))
-            let log = AgentTools.git(["log", "--oneline", "-8"], in: root)
-            if !log.isEmpty { parts.append("Recent commits:\n" + log) }
-        }
-        let files = isGit ? AgentTools.git(["ls-files"], in: root).split(separator: "\n").map(String.init) : AgentTools.files(in: root, limit: 3_000)
+        // Never run repository-aware Git commands automatically: a repository's filters can execute commands without
+        // the user's command approval. Files are listed directly instead.
+        let files = AgentTools.files(in: root, limit: 3_000)
         if !files.isEmpty { parts.append("Files (\(files.count)):\n" + tree(files)) }
 
         let build = buildSystems(root, files: Set(files))
@@ -339,7 +363,7 @@ enum ProjectOverview {
             found.append("Xcode: \(project) (xcodebuild -list shows schemes)")
         }
         if top.contains(where: { $0.hasPrefix("build.gradle") || $0 == "gradlew" }) { found.append("Gradle: ./gradlew build, ./gradlew test") }
-        if top.contains("package.json"), let text = AgentTools.readPrefix(root.appendingPathComponent("package.json"), maxBytes: 200_000),
+        if top.contains("package.json"), let text = read(root, "package.json", limit: 200_000),
            let data = text.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let scripts = (json["scripts"] as? [String: Any])?.keys.sorted() ?? []

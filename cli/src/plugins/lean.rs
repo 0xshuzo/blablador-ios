@@ -563,7 +563,7 @@ fn report(r: &LeanResult) -> ToolOutput {
         (true, n) => format!("ok, {n} sorries"),
     };
     let text = super::core_tools::shorten(&r.messages, 300, 30_000);
-    ToolOutput { content: format!("{head}\n{text}").trim().to_string(), is_error: !r.ok, images: Vec::new(), shown: None }
+    ToolOutput { content: format!("{head}\n{text}").trim().to_string(), is_error: !r.ok, images: Vec::new(), shown: None, cwd: None, timed_out: false, structured: false }
 }
 
 fn s<'a>(args: &'a Value, key: &str) -> &'a str {
@@ -851,7 +851,7 @@ impl Tool for Verify {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(e),
         };
-        ToolOutput { content: verdict(&r, theorem), is_error: !r.ok, images: Vec::new(), shown: None }
+        ToolOutput { content: verdict(&r, theorem), is_error: !r.ok, images: Vec::new(), shown: None, cwd: None, timed_out: false, structured: false }
     }
 }
 
@@ -1242,7 +1242,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bla-mathlib-{}", util::random_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let not_yet = tool.run(&json!({"action": "use", "folder": dir.to_string_lossy()}), &ctx);
         assert!(not_yet.is_error && not_yet.content.contains("not a Mathlib project"), "{}", not_yet.content);
         assert!(tool.run(&json!({"action": "install"}), &ctx).is_error, "never a folder of its own choosing");
@@ -1316,7 +1316,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Attempt.lean"), "theorem t : 1 = 1 := rfl").unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let (path, text) = read_file(&json!({"file": "Attempt.lean"}), &ctx).unwrap();
         assert_eq!((path, text.as_str()), (dir.join("Attempt.lean"), "theorem t : 1 = 1 := rfl"));
         assert!(read_file(&json!({"file": "Missing.lean"}), &ctx).is_err());
@@ -1341,7 +1341,7 @@ mod live {
         assert!(ready());
         let dir = std::env::temp_dir().join(format!("bla-lean-live-{}", util::random_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let ran = RunCode.run(&json!({"code": "example : 2 + 2 = 4 := by norm_num"}), &ctx);
         assert!(!ran.is_error && ran.content.starts_with("ok, no sorry"), "{}", ran.content);
         std::fs::write(dir.join("A.lean"), "theorem live_sum (n : ℕ) : 2 * (∑ i ∈ Finset.range (n + 1), i) = n * (n + 1) := by\n  sorry\n").unwrap();

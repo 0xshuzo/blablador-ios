@@ -6,16 +6,16 @@ import XCTest
 @MainActor
 final class GreetingNameTests: XCTestCase {
     /// The stored value itself: restoring through `BlabladorAPI.endpoint` would leave the default saved in the
-    /// test runner's defaults when none was set.
+    /// test runner's Keychain when none was set.
     private var savedEndpoint: String?
 
     override func setUp() {
         super.setUp()
-        savedEndpoint = UserDefaults.standard.string(forKey: "apiEndpoint")
+        savedEndpoint = KeychainHelper.read("apiEndpoint")
     }
 
     override func tearDown() {
-        if let savedEndpoint { UserDefaults.standard.set(savedEndpoint, forKey: "apiEndpoint") } else { UserDefaults.standard.removeObject(forKey: "apiEndpoint") }
+        if let savedEndpoint { BlabladorAPI.endpoint = savedEndpoint } else { KeychainHelper.save("", for: "apiEndpoint") }
         MockServer.stop()
         super.tearDown()
     }

@@ -85,6 +85,8 @@ pub struct App {
     /// What the reply of each chat that keeps running must be told about asides asked meanwhile; the running
     /// turn shares it.
     aside_questions: Arc<Mutex<HashMap<Uuid, Vec<String>>>>,
+    /// Each chat's current shell directory, persisted across turns within this run.
+    shell_cwds: Arc<Mutex<HashMap<Uuid, PathBuf>>>,
     show_settings: bool,
     /// Settings opened by itself because there was no key; it closes again when a key arrives by the hand-off.
     settings_for_missing_key: bool,
@@ -228,6 +230,7 @@ impl App {
             allowed_chats: HashSet::new(),
             asides: vec![],
             aside_questions: Arc::new(Mutex::new(HashMap::new())),
+            shell_cwds: Arc::new(Mutex::new(HashMap::new())),
             show_memory: false,
             show_knowledge: false,
             mcp: crate::mcp::Library::load(cc.egui_ctx.clone()),
@@ -1187,6 +1190,7 @@ impl App {
             ephemeral,
             memory_locked,
             aside_questions: self.aside_questions.clone(),
+            shell_cwds: self.shell_cwds.clone(),
             spoken: std::mem::take(&mut self.spoken_next),
             talk: self.talk_session,
             reply: reply.clone(),

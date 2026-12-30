@@ -158,9 +158,9 @@ impl Stats {
         let mut map: std::collections::HashMap<String, ModelTotals> = std::collections::HashMap::new();
         for r in self.requests_in(days) {
             let e = map.entry(r.model.clone()).or_insert_with(|| ModelTotals { model: r.model.clone(), requests: 0, input: 0, output: 0, limited: 0 });
-            e.requests += 1;
-            e.input += r.input;
-            e.output += r.output;
+            e.requests = e.requests.saturating_add(1);
+            e.input = e.input.saturating_add(r.input);
+            e.output = e.output.saturating_add(r.output);
         }
         for l in self.limits_in(days) {
             if let Some(e) = map.get_mut(&l.model) {
@@ -168,7 +168,7 @@ impl Stats {
             }
         }
         let mut out: Vec<ModelTotals> = map.into_values().collect();
-        out.sort_by_key(|m| std::cmp::Reverse(m.input + m.output));
+        out.sort_by_key(|m| std::cmp::Reverse(m.input.saturating_add(m.output)));
         out
     }
 
@@ -181,13 +181,15 @@ impl Stats {
         let mut spans: std::collections::HashMap<&str, (i64, i64)> = std::collections::HashMap::new();
         let (mut input, mut output) = (0u64, 0u64);
         for r in &requests {
-            *per_day.entry(day(r.at)).or_default() += r.input + r.output;
-            *per_model.entry(r.model.as_str()).or_default() += r.input + r.output;
+            let day_total = per_day.entry(day(r.at)).or_default();
+            *day_total = day_total.saturating_add(r.input.saturating_add(r.output));
+            let model_total = per_model.entry(r.model.as_str()).or_default();
+            *model_total = model_total.saturating_add(r.input.saturating_add(r.output));
             let span = spans.entry(r.session.as_str()).or_insert((r.at, r.at));
             span.0 = span.0.min(r.at);
             span.1 = span.1.max(r.at);
-            input += r.input;
-            output += r.output;
+            input = input.saturating_add(r.input);
+            output = output.saturating_add(r.output);
         }
         // A streak is consecutive calendar days with anything on them, counted from the oldest.
         let active: Vec<i64> = per_day.iter().filter(|(_, v)| **v > 0).map(|(d, _)| *d).collect();
@@ -235,7 +237,7 @@ impl Stats {
         for r in &requests {
             let Some(i) = day(r.at).checked_sub(first).filter(|i| *i >= 0).map(|i| i as usize) else { continue };
             if let Some((_, points)) = series.iter_mut().find(|(m, _)| *m == r.model) {
-                points[i] += r.input + r.output;
+                points[i] = points[i].saturating_add(r.input.saturating_add(r.output));
             }
         }
         let label = |d: i64| {
@@ -247,7 +249,9 @@ impl Stats {
 
     pub fn totals(&self, days: Option<i64>) -> (u64, u64, u64) {
         let requests = self.requests_in(days);
-        (requests.len() as u64, requests.iter().map(|r| r.input).sum(), requests.iter().map(|r| r.output).sum())
+        let input = requests.iter().fold(0u64, |acc, r| acc.saturating_add(r.input));
+        let output = requests.iter().fold(0u64, |acc, r| acc.saturating_add(r.output));
+        (requests.len() as u64, input, output)
     }
 }
 
@@ -359,6 +363,20 @@ not json at all
         assert_eq!(series.iter().find(|(m, _)| m == "a").unwrap().1, vec![5, 0, 0]);
         assert_eq!(series.iter().find(|(m, _)| m == "b").unwrap().1, vec![0, 0, 7]);
         assert_eq!(ends.len(), 2);
+    }
+
+    #[test]
+    fn extreme_endpoint_counts_do_not_overflow_aggregation() {
+        let lines = format!(
+            "{{\"t\":1000,\"type\":\"request\",\"model\":\"a\",\"in\":{},\"out\":{},\"s\":\"s1\"}}\n{{\"t\":2000,\"type\":\"request\",\"model\":\"a\",\"in\":{},\"out\":{},\"s\":\"s1\"}}\n",
+            u64::MAX, u64::MAX, u64::MAX, u64::MAX
+        );
+        let stats = parse(&lines);
+        assert_eq!(stats.by_model(None)[0].input, u64::MAX);
+        assert_eq!(stats.summary(None).input, u64::MAX);
+        assert_eq!(stats.totals(None).1, u64::MAX);
+        let (series, _) = stats.per_day_by_model(None, 5);
+        assert_eq!(series[0].1[0], u64::MAX);
     }
 
     #[test]

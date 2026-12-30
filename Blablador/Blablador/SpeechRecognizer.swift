@@ -236,8 +236,8 @@ final class SpeechSynthesizer: NSObject, ObservableObject, AVSpeechSynthesizerDe
         var text = markdown
         text = text.replacingOccurrences(of: #"```[\s\S]*?```"#, with: " ", options: .regularExpression)
         text = text.replacingOccurrences(of: #"\[(\d+)\]"#, with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"(?m)^\s*(#{1,6}|[-*+]|\d+\.)\s+"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\[([^\[\]]+)\]\([^\[)]+\)"#, with: "$1", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"(?m)^[ \t]*(#{1,6}|[-*+]|\d+\.)[ \t]+"#, with: "", options: .regularExpression)
         text = text.replacingOccurrences(of: #"[*_`]"#, with: "", options: .regularExpression)
         return text
     }

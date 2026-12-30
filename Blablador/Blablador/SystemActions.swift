@@ -194,9 +194,32 @@ enum SystemActions {
         return formatter.string(from: TimeInterval(seconds)) ?? "\(seconds) seconds"
     }
 
+    /// Checked conversion of the model's timer length: integer, finite whole Double, or decimal string.
+    nonisolated static func timerSeconds(_ value: Any?) -> Int? {
+        if let int = value as? Int { return int }
+        if let double = value as? Double {
+            guard double.isFinite, let exact = Int(exactly: double) else { return nil }
+            return exact
+        }
+        if let text = value as? String {
+            return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    /// Only the four documented alarm repeat modes are accepted; nil/none is one-shot.
+    nonisolated static func alarmRepeat(_ value: Any?) -> String? {
+        let raw: String
+        if value == nil { raw = "none" }
+        else if let text = value as? String { raw = text.lowercased() }
+        else { return nil }
+        return ["none", "daily", "weekdays", "weekends"].contains(raw) ? raw : nil
+    }
+
     private static func setTimer(_ arguments: [String: Any]) async throws -> String {
-        let seconds = (arguments["seconds"] as? Int) ?? (arguments["seconds"] as? Double).map { Int($0) } ?? Int(arguments["seconds"] as? String ?? "") ?? 0
-        guard seconds > 0 else { throw ActionError.message("A timer needs a length in seconds above 0.") }
+        guard let seconds = timerSeconds(arguments["seconds"]), seconds > 0 else {
+            throw ActionError.message("A timer needs a length in seconds above 0.")
+        }
         let label = arguments["label"] as? String
 #if os(iOS) && canImport(AlarmKit)
         if #available(iOS 26, *), await SystemClock.usable() {
@@ -234,7 +257,9 @@ enum SystemActions {
         let text = arguments["time"] as? String ?? ""
         guard let time = alarmTime(text) else { throw ActionError.message("Couldn't read the time \"\(text)\"; use 07:30 or an ISO 8601 date-time.") }
         let label = arguments["label"] as? String
-        let repeating = arguments["repeat"] as? String ?? "none"
+        guard let repeating = alarmRepeat(arguments["repeat"]) else {
+            throw ActionError.message("Alarm repeat must be none, daily, weekdays or weekends.")
+        }
 #if os(iOS) && canImport(AlarmKit)
         if #available(iOS 26, *), await SystemClock.usable() {
             return try await SystemClock.alarm(hour: time.hour, minute: time.minute, date: time.date, repeating: repeating, label: label)

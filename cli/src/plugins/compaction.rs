@@ -33,7 +33,7 @@ impl Compaction {
         let reasoning = ctx.provider.takes_reasoning(ctx.model);
         let used = used_tokens(ctx.session.measured, ctx.session.measured_at, crate::tokens::ratio(ctx.model), messages, 0, reasoning);
         let window = crate::context::resolve(ctx.model, ctx.provider.context_length(ctx.model));
-        (used, self.settings.compact_limit(window))
+        (used, self.settings.compact_limit_with_output(window, ctx.provider.output_tokens(ctx.model)))
     }
 }
 
@@ -108,7 +108,17 @@ impl Plugin for Compaction {
         if name != "compact" {
             return None;
         }
-        Some(compact(ctx, messages, 0).map(|n| CommandResult::Output(format!("Compacted {n} messages into a summary."))))
+        let before = messages.len();
+        let refused = crate::events::emit("PreCompact", &json!({"trigger": "manual", "model": ctx.model, "messages": before}));
+        if let Some(why) = refused.blocked {
+            return Some(Err(format!("Compaction was refused by a hook: {why}")));
+        }
+        let result = compact(ctx, messages, 0);
+        crate::events::emit(
+            "PostCompact",
+            &json!({"trigger": "manual", "model": ctx.model, "messages_before": before, "messages_after": messages.len()}),
+        );
+        Some(result.map(|n| CommandResult::Output(format!("Compacted {n} messages into a summary."))))
     }
 }
 
@@ -301,9 +311,10 @@ mod tests {
         for heading in [
             "## Goal",
             "## User requirements and corrections",
+            "## All user messages",
             "## Decisions",
             "## Work state",
-            "## Files touched",
+            "## Files and code sections",
             "## Commands and test status",
             "## Errors and fixes",
             "## Next step",

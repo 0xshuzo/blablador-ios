@@ -134,6 +134,8 @@ pub struct Turn {
     /// Questions asked aside (/btw) while a reply is being written, by chat: the reply is told each round, so
     /// it doesn't answer them itself or wander off.
     pub aside_questions: Arc<Mutex<HashMap<Uuid, Vec<String>>>>,
+    /// Each chat's current shell directory (persisted across turns within this run), kept inside its workspace.
+    pub shell_cwds: Arc<Mutex<HashMap<Uuid, PathBuf>>>,
     /// The user is talking (/talk): the answer is written to be heard.
     pub spoken: bool,
     /// Which Talk session asked it: a goodbye ends that one, never one started after it.
@@ -339,7 +341,16 @@ async fn write_reply(turn: &mut Turn, reply: &mut Message, events: &Events) -> R
         reply: shared.clone(),
         messages,
         tools: tool_list,
-        cwd: workspace.clone().unwrap_or_else(std::env::temp_dir),
+        cwd: {
+            let base = workspace.clone().unwrap_or_else(std::env::temp_dir);
+            turn.shell_cwds
+                .lock()
+                .unwrap()
+                .get(&chat)
+                .filter(|p| workspace.as_ref().is_some_and(|w| blablador_engine::util::inside(w, p)))
+                .cloned()
+                .unwrap_or(base)
+        },
         workspace,
         ask_mode: turn.settings.ask_mode.clone(),
         commands_allowed: turn.commands_allowed,
@@ -370,6 +381,7 @@ async fn write_reply(turn: &mut Turn, reply: &mut Message, events: &Events) -> R
         }
     }
     let _stop = StopOnDrop(cancel.clone());
+    let shell_cwds = turn.shell_cwds.clone();
     let (result, seat) = tokio::task::spawn_blocking(move || {
         let settings = blablador_engine::turn::Turn {
             provider: provider.as_ref(),
@@ -382,6 +394,7 @@ async fn write_reply(turn: &mut Turn, reply: &mut Message, events: &Events) -> R
             cancel: &cancel,
         };
         let result = blablador_engine::turn::run(&settings, &mut seat, &mut screen);
+        shell_cwds.lock().unwrap().insert(chat, seat.cwd.clone());
         (result, seat)
     })
     .await?;
@@ -833,6 +846,7 @@ mod tests {
             ephemeral: false,
             memory_locked: false,
             aside_questions: Default::default(),
+            shell_cwds: Default::default(),
             spoken: false,
             talk: 0,
             reply: Message::new(Role::Assistant, ""),

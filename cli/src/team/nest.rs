@@ -1884,7 +1884,7 @@ mod tests {
         let parent = parent_board(&root);
         let tool = ParentPost::new(&parent, "rev");
         let cancel = AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &parent, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &parent, root: &parent, cancel: &cancel, interactive: false };
         let refused = |to: &[&str], text: &str| {
             let out = tool.run(&json!({"to": to, "text": text}), &ctx);
             assert!(out.is_error, "{to:?} {text}: {}", out.content);

@@ -19,7 +19,9 @@ starting at the repository root. Paths in this table are relative to the root.
 | UWP app on Xbox | [Xbox](xbox/AGENTS.md) |
 
 - Follow the [cross-platform rules](.agents/rules/cross-platform.md) for user-visible behavior and shared
-  protocols. Check the [command map](docs/commands.md) for UI equivalents and differences in behavior.
+  protocols. User-visible design and copy follow the [style guide](docs/style-guide.md): black-and-white
+  logo, Horizon colours and type, and the Blablador voice. Check the [command map](docs/commands.md) for UI
+  equivalents and differences in behavior.
 - Read the [data rules](.agents/rules/data-integrity.md) before touching credentials, persistence, history,
   tools or permissions. Never hardcode keys or run tests against user data.
 - For release work, follow the [release checklist](docs/development/releases.md). Keep publishing separate

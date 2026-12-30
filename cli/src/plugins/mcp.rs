@@ -5,7 +5,7 @@
 //! like its hooks and plugins. Tools appear as `<server>__<tool>`; what they return is untrusted data.
 
 use crate::llm::Message;
-use crate::plugin::{CommandResult, CommandSpec, Ctx, Kind, Plugin, Session, Tool, ToolCtx, ToolOutput};
+use crate::plugin::{CommandResult, CommandSpec, Ctx, Kind, OwnGroup, Plugin, Session, Tool, ToolCtx, ToolOutput};
 use crate::util;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -370,8 +370,28 @@ fn tool_name(server: &str, tool: &str) -> String {
     name
 }
 
+/// How much of a server's tool names its line in `enable_tools` may take.
+const GROUP_NAMES: usize = 300;
+
+/// A server's tools as a tool group. The line names them, so the model can tell whether the server helps.
+fn server_group(server: &str, list: &[Value]) -> OwnGroup {
+    let names: Vec<&str> = list.iter().filter_map(|t| t["name"].as_str()).collect();
+    let mut shown = names.join(", ");
+    if shown.len() > GROUP_NAMES {
+        shown = util::clip(&shown, GROUP_NAMES).rsplit_once(", ").map(|(kept, _)| kept.to_string()).unwrap_or_default();
+        let more = names.len() - shown.split(", ").count();
+        shown.push_str(&format!(" and {more} more"));
+    }
+    let name = tool_name(server, "").trim_end_matches('_').to_ascii_lowercase();
+    // A server named like one of bla's own groups is told apart by a prefix.
+    let name = if crate::plugin::TOOL_GROUPS.iter().any(|(g, ..)| *g == name) || name == "all" { format!("mcp-{name}") } else { name };
+    OwnGroup { name, what: format!("the connected MCP server {server}: {shown}"), tools: names.iter().map(|t| tool_name(server, t)).collect() }
+}
+
 pub struct Mcp {
     tools: Vec<Arc<dyn Tool>>,
+    /// Each server's tools as a group, sent only once it is on: a server may bring dozens.
+    groups: Vec<OwnGroup>,
     /// (server, "running, n tools" or the error)
     status: Vec<(String, String)>,
     warnings: Mutex<Vec<String>>,
@@ -463,6 +483,7 @@ impl Mcp {
         }
         drop(tx);
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+        let mut groups = Vec::new();
         let mut status = Vec::new();
         let deadline = Instant::now() + START_TIMEOUT;
         let mut answered = Vec::new();
@@ -472,6 +493,7 @@ impl Mcp {
             match result {
                 Ok((server, list)) => {
                     let server = Arc::new(server);
+                    groups.push(server_group(&name, &list));
                     status.push((name.clone(), format!("running, {} tools", list.len())));
                     for t in list {
                         let Some(tool) = t["name"].as_str() else { continue };
@@ -501,7 +523,10 @@ impl Mcp {
                 status.push((c.name.clone(), "didn't start in time".into()));
             }
         }
-        Mcp { tools, status, warnings: Mutex::new(warnings) }
+        // The servers answer in any order; the same list each time keeps the prompt the same.
+        groups.sort_by(|a: &OwnGroup, b| a.name.cmp(&b.name));
+        tools.sort_by(|a, b| a.name().cmp(b.name()));
+        Mcp { tools, groups, status, warnings: Mutex::new(warnings) }
     }
 
     /// Problems starting the servers, for the warnings shown at start (also in /mcp).
@@ -519,6 +544,9 @@ impl Plugin for Mcp {
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.tools.clone()
+    }
+    fn own_groups(&self) -> Vec<OwnGroup> {
+        self.groups.clone()
     }
     fn commands(&self) -> Vec<CommandSpec> {
         vec![CommandSpec { name: "mcp".into(), help: "the MCP servers, their status and tools; /mcp add safari, /mcp remove NAME".into() }]
@@ -563,6 +591,18 @@ impl Plugin for Mcp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_servers_group_names_its_tools_and_stays_short() {
+        let list = |n: usize| (0..n).map(|i| json!({"name": format!("tool_number_{i}")})).collect::<Vec<_>>();
+        let few = server_group("GitHub", &list(2));
+        assert_eq!((few.name.as_str(), few.what.as_str()), ("github", "the connected MCP server GitHub: tool_number_0, tool_number_1"));
+        assert_eq!(few.tools, ["GitHub__tool_number_0", "GitHub__tool_number_1"]);
+        let many = server_group("big", &list(200));
+        assert!(many.what.len() < GROUP_NAMES + 60 && many.what.ends_with(" more"), "{}", many.what);
+        assert_eq!(many.tools.len(), 200, "every tool is in the group, named in the line or not");
+        assert_eq!(server_group("timers", &list(1)).name, "mcp-timers", "not taken for bla's own group");
+    }
+
     const FAKE: &str = r#"import sys, json
 for line in sys.stdin:
     m = json.loads(line)
@@ -600,7 +640,7 @@ for line in sys.stdin:
         assert_eq!(names, vec!["fake__echo", "fake__look"]);
         assert!(mcp.warnings.lock().unwrap().iter().any(|w| w.contains("broken")));
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let echo = &mcp.tools[0];
         assert_eq!(echo.kind(&json!({})), Kind::Exec);
         assert_eq!(mcp.tools[1].kind(&json!({})), Kind::Read);

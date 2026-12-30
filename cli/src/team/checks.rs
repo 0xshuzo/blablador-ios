@@ -2,6 +2,7 @@
 //! on the unit's models (`vote`, `vote:N`, or no check at all) — and the rules a check command runs under.
 
 use super::{git, is_command, Plan, Team, Unit, PLANNER, RUN_TIMEOUT};
+use crate::backup::Trouble;
 use crate::engine;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -307,7 +308,7 @@ impl Team {
         if said.is_empty() {
             let why = r.outcome.errors.last().cloned().or(r.stopped.clone()).unwrap_or_else(|| "it gave no answer".into());
             // A model that failed outright votes on nothing more in this run; a rate limit or the network is a wait.
-            if !r.outcome.errors.is_empty() && !engine::is_rate_limit(&why) && !blablador_models::audit::is_network_error(&why) {
+            if !r.outcome.errors.is_empty() && !matches!(crate::backup::trouble(&why), Trouble::Busy | Trouble::Network) {
                 self.votes.set_aside(voter);
             }
             return Ballot::Absent(why);
@@ -649,7 +650,7 @@ fn refused_by(cmd: &str, gate: &Gate, settings: &crate::config::Settings) -> Opt
     }
     // The packages' hooks as well as the user's: bash in the chat is held to both.
     let hooks = crate::plugins::hooks::Hooks::with_source(&crate::packages::all_hooks(&settings.hooks, &settings.packages.disabled), "startup");
-    let session = crate::plugin::Session { id: "team", cwd: folder, interactive: false, measured: None, measured_at: 0 };
+    let session = crate::plugin::Session { id: "team", cwd: folder, shell_cwd: folder, interactive: false, measured: None, measured_at: 0, window: None };
     match hooks.pre_tool(&session, bash.as_ref(), &mut args) {
         Decision::Deny(why) => Some(format!("a hook refuses it: {why}")),
         Decision::Ask(why) => Some(format!("a hook asks first, and a team has nobody to ask: {why}")),

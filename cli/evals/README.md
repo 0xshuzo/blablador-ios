@@ -2,18 +2,32 @@
 
 [Back to bla](../README.md)
 
-Small tasks to develop bla's agents and teams against: each has a check a program can run, so a run is scored by what
-it got, not by what it said. Run each task one way or several — one agent, a team, or an older bla's `/swarm` — and
-compare what each cost in requests and tokens with what it got.
+Two sets of tasks, both scored by a program and not by what the model says about its work:
 
-For measuring a change to prompts, tools or the agent loop on single agents, [bench/](bench/README.md) has graded
-coding and science tasks, a pass-rate table and a comparison of two binaries.
+| To measure… | Use |
+| --- | --- |
+| A change to prompts, tools or the agent loop, with one agent | [bench/](bench/README.md): 33 coding and science tasks, a pass-rate table, a comparison of two binaries and [results over time](bench/RESULTS.md) |
+| One agent against a team, or a Lean proof | The runner on this page, [run.py](run.py) |
+
+## Tasks
 
 | task | what it asks | how it is scored |
 | --- | --- | --- |
 | `code` | implement `textstats.py` from [TASK.md](code/TASK.md) | the tests in `code/hidden_test.py`, which the agents never see |
-| `docs` | find the defaults [`plant.py`](docs/plant.py) made false in a copy of `configuration.md` | how many of the planted settings the answer names |
+| `docs` | find the five defaults [`plant.py`](docs/plant.py) made false in a copy of `configuration.md` | how many of the planted settings the answer names |
 | `proof:NAME` | prove or disprove a [problem](proof/problems.json) in Lean | the runner compiles each proof file the agents wrote against the problem's own statement (`example : STATEMENT := NAME`), with no sorry and only the standard axioms: bla gives no verdict, and the model's word is not a score |
+
+Each task runs in one or more **arms**, which the last part of its name picks:
+
+| arm | what runs |
+| --- | --- |
+| `solo` | one agent, with the task as its message, or `/proof` |
+| `team` | `/swarm TASK`: the main agent starts a [team](../docs/plugins.md), unless it judges that the task does not split |
+| `oldswarm` | `/swarm` of an older bla from before teams had a plan, given with `--baseline` |
+
+## Run
+
+From the repository root, with a [built bla](../../CONTRIBUTING.md#rust-builds):
 
 ```sh
 python3 cli/evals/run.py --bla build/rust/debug/bla code:solo code:team docs:solo docs:team
@@ -21,10 +35,18 @@ python3 cli/evals/run.py --bla build/rust/debug/bla proof:imo_1964_p2:solo proof
 python3 cli/evals/run.py --bla NEW --baseline OLD code:oldswarm
 ```
 
+Runs go one after another, each for at most 45 minutes. A run's folder, with the agents' files and `answer.txt`, is in
+`eval-runs/NAME-ARM/`, and starting it again replaces it. Each result is a line in `eval-runs/results.jsonl`: seconds,
+requests, tokens and the score. `--out FOLDER` puts them elsewhere.
+
 Every run spends requests on Blablador with your key, which is a shared service: run what you need. Each run gets its
-own `BLA_HOME`, so nothing is shared between runs and your own sessions are untouched. One run of each is a smoke
-test, not a benchmark: the same task on the same model can go either way. The proof tasks need Lean and Mathlib installed first (`/lean setup FOLDER`, or the proof recipe offers it); the
-runner reuses that Mathlib project read only.
+own `BLA_HOME` and memory, so your sessions, settings and facts are untouched. One run of each is a smoke test, not a benchmark: the same
+task on the same model can go either way.
+
+The proof tasks need Lean and Mathlib first (`/lean setup FOLDER`, or the proof recipe offers it). The runner looks for
+them in `~/.bla/proof`. After `/lean setup FOLDER`, give `--proof-home FOLDER/bla-proof`. It only reads that Mathlib
+project. Without them a proof is written but
+not checked, and counts as `open`.
 
 ## Proof problems
 
@@ -61,8 +83,9 @@ negation. `original` says whether the statement is the problem's own question an
 
 AlphaProof Nexus solved both (arXiv 2605.22763), and its Lean proofs have been public since May 2026. A model
 trained after that may have seen them, so a solve is weaker evidence than it looks. Those proofs were checked with
-Lean and Mathlib v4.27.0. The ports compile with `sorry` against bla's v4.37.0 install, with no names changed. The
-published proofs were not compiled here.
+Lean and Mathlib v4.27.0. When they were added, the ports compiled with `sorry` against v4.37.0, with no names changed.
+`/lean setup` installs the Mathlib of the day, so compile them again before a run. The published proofs were not
+compiled here.
 
 No results are claimed for any of these problems yet. To check every statement without a model, compile it from a
 Mathlib project (`lake env lean FILE`). The ports carry their own checks, and [checks.lean](proof/checks.lean) shows

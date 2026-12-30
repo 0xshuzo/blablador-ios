@@ -39,8 +39,10 @@ fn signed_by(sums: &[u8], signature: &[u8], keys: &[&str]) -> bool {
         .any(|key| ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key).verify(sums, &signature).is_ok())
 }
 
-/// How long an answer, including "you are current", is trusted before asking again.
+/// How long a remembered newer version is trusted before asking again.
 const REMEMBER: u64 = 6 * 60 * 60;
+/// A remembered "you are current" is refreshed sooner, so a release published after a check is noticed quickly.
+const REMEMBER_CURRENT: u64 = 5 * 60;
 
 /// The platform a release is built for, spelled the way the release names it.
 pub fn platform() -> Option<&'static str> {
@@ -442,15 +444,15 @@ fn ask_consent(version: &str) -> bool {
 /// that it may (asked the first time, kept in ~/.bla/auto-update). Otherwise, and for a bla that belongs to another
 /// installer, it is only mentioned. BLA_NO_UPDATE_CHECK (never look) and BLA_NO_AUTO_UPDATE (look, but don't touch)
 /// turn it off.
-pub fn auto(style: &crate::util::Style) {
+pub fn auto(style: &crate::util::Style) -> Option<String> {
     if std::env::var_os("BLA_NO_AUTO_UPDATE").is_some() {
-        return;
+        return due();
     }
-    let Some(version) = due() else { return };
+    let Some(version) = due() else { return None };
     if !can_install() || !consent().unwrap_or_else(|| ask_consent(&version)) {
         let line = message(current(), &version).replace('\n', "\n  ");
         eprintln!("{}", style.yellow(&format!("bla: {line}")));
-        return;
+        return Some(version);
     }
     eprintln!("{}", style.dim(&format!("bla: installing bla {version}…")));
     match install(&version) {
@@ -461,6 +463,7 @@ pub fn auto(style: &crate::util::Style) {
         // The old bla works: say what happened and carry on rather than keeping the user out of their chat.
         Err(why) => eprintln!("{}", style.yellow(&format!("bla: could not update to {version}: {why}"))),
     }
+    Some(version)
 }
 
 /// Starts this chat again as the new binary, which by now is what this path points to.
@@ -486,7 +489,14 @@ pub fn latest_if_stale() -> Option<String> {
         return None;
     }
     match remembered() {
-        Some((when, tag)) if now().saturating_sub(when) < REMEMBER => Some(tag),
+        Some((when, tag)) if now().saturating_sub(when) < REMEMBER => {
+            let age = now().saturating_sub(when);
+            if is_newer(&tag, current()) || age < REMEMBER_CURRENT {
+                Some(tag)
+            } else {
+                latest().inspect(|tag| remember(tag))
+            }
+        }
         _ => latest().inspect(|tag| remember(tag)),
     }
 }

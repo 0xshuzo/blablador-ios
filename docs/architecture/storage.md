@@ -68,10 +68,13 @@ matches `cliSession` or an existing app chat ID, preserves unchanged messages an
 encrypted conversation library. This ID serves a different purpose from `blaSession` in a proof chat.
 
 `--chats` and `--memory` hand out decrypted data and the app opens its Keychain key for them without asking, so
-the [launcher](../../Blablador/Blablador/BlabladorApp.swift) answers only when the program that started it is
-signed by the app's own developer team (exit 77 otherwise): the `bla` built into the app, not a shell or other
-software of the same user. A program that can start that `bla` can still ask through it. `put` ignores the
-caller's working folder: only the user gives a chat a folder its agent may change.
+the [launcher](../../Blablador/Blablador/BlabladorApp.swift) requires both: the program that started it is signed
+by the app's own developer team, and the user has turned on "Allow the command-line bla to use chats and memory"
+in Settings (exit 77 otherwise). The consent flag is a Keychain entry ([CLIAccess](../../Blablador/Blablador/ChatStore.swift)),
+not a file, so another process running as the user cannot forge or replay it; it is off by default, because any
+process running as the user could otherwise run the bundled `bla` and ask through it. Turning it off revokes
+access again and the UI reports if the Keychain did not confirm the change. `put`
+ignores the caller's working folder: only the user gives a chat a folder its agent may change.
 
 A chat can be renamed in the app (history context menu or swipe, or the pencil in the toolbar) and in bla
 (`/rename` or the picker). The app stores a name the user chose as `customTitle` on the conversation, and its
@@ -89,8 +92,10 @@ test executable. A missing file falls back to normal discovery.
 
 [Session files](../../cli/src/session.rs) are append-only logs in `BLA_HOME/sessions/<id>.jsonl`. The header
 records the folder, the model and, for new sessions, the Git branch. Older logs have no branch, and the CLI
-shows none rather than guessing. Four kinds of line are not messages: `replace` (a compaction), `usage`
-(the model and prompt size of the last request, which a `replace` clears), `leaf` and `label`. The log is a
+shows none rather than guessing. Six kinds of line are not messages: `replace` (a compaction), `usage`
+(the model and prompt size of the last request, which a `replace` clears), `leaf`, `label`, and `turn`, which marks where
+each turn starts and ends, so that a log cut off inside one shows that bla died at work, and `files`, which
+notes a change bla made to the project's files (see `snapshots/` below). The log is a
 tree: each message and `replace` has an `id` and a `parent`, `leaf` records where `/tree` moved the
 conversation to, and `label` names a point. The model gets the path from that point back to the root or the
 nearest `replace`; abandoned branches stay in the file. A line without `parent` follows the one before it, so
@@ -125,8 +130,11 @@ same id. What `BLA_HOME/agents/` adds is everything *about* it.
 | `agents/<root>/index.jsonl` | [The registry](../../cli/src/registry.rs): one append-only line per agent per state change, last line for an id wins. Filed per **tree**, under the id of the conversation at its head, so one conversation's agents cannot be seen from another; `registry::all` unions every tree and is the only reader that does. A pre-tree `agents/index.jsonl` is still read. |
 | `agents/<id>/events.jsonl` | The JSON events of a child agent's run, which is what its page replays. |
 | `agents/<id>/inbox.jsonl` | Its mailbox. [Messages](../../cli/src/plugins/messages.rs) are appended by whoever sends one, including the completion of a job or an agent it started; `inbox.read` beside it is the byte cursor, so a restart does not replay what was already delivered and a torn last line is not half-read. |
+| `agents/<id>/output-<stamp>-<hex>.txt` | A helper's whole report when it is longer than 1,500 characters. The mailbox message has a 512-character preview and this path. |
 | `agents/<id>/artifacts/` | [Results too long to say](../../cli/docs/plugins.md#results-too-long-to-say). Writing is narrow, reading is broad. |
-| `jobs/<root>-<when>-<hex>.log` | A background command's output, written by the child **straight to the file** rather than through a pipe, so a job the user asked to keep carries on after bla exits instead of dying of SIGPIPE when the reader goes. Named per tree and second with a random tail, so two jobs cannot report each other's output. |
+| `ssh/` | The socket of a [shared SSH connection](../../cli/src/ssh.rs), for as long as it is open. A session on another machine has `host` beside `cwd` in its first line. |
+| `snapshots/<project key>/` | [Earlier versions](../../cli/src/snapshots.rs) of the files bla changed in a project: a Git repository of bla's own, one `refs/bla/<session>` for each session. File contents are **not sealed**, unlike the session log; only this user can open the folder. Files that look like credentials are left out unless bla's own tools change them. Dropped after 30 days or with the session. |
+| `jobs/<root>-<when>-<hex>.log` | A command's output. bla reads it from a pipe and seals it piece by piece with the storage key. A job left running when bla exits has its pipe handed to a small `bla __log` process that goes on writing the log until the job ends. Named per tree and second with a random tail, so two jobs cannot report each other's output. |
 | `left-running.jsonl` | What an earlier session was asked to leave running, so the next one in that folder can say so. A record only — those processes belong to no session now. |
 | `work/audit/<id>/`, before that `audits/<id>/` | An [audit](../../cli/src/audit.rs): `state.json`, `running` (the pid while it runs), `owner` (the chat that started it, which alone follows it), `events`, `outputs.jsonl`, the model jobs' logs and the report. Both apps read both places. |
 | `work/proof/<id>/` | The [`/proof` recipe](../../cli/recipes/proof/SKILL.md)'s work: `Statement.lean`, `Attempt.lean`, `notes.md`, a `paper/` from `/proof-paper`, and `conversation.json`. Proof projects from before the recipe (`work/proof/<slug>/` with `project.json`, and `proof/projects/<slug>/`) are still listed, to read. |

@@ -65,6 +65,8 @@ def render(source, pages, output):
     menu = [nav("cli/index.html", "CLI"), nav("cli/plugins-api.html", "Plugin API")]
     if "docs/commands.md" in pages:
         menu.append(nav("commands.html", "Commands"))
+    if (output / "style-guide.html").exists():
+        menu.append(nav("style-guide.html", "Style guide"))
     if (output / "guide.html").exists():
         menu.append(nav("guide.html", "Guides"))
     body = MARKDOWN.renderer.render(tokens, MARKDOWN.options, {})
@@ -77,6 +79,7 @@ def render(source, pages, output):
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{escape(tokens[1].content)} · Blablador</title>
   <link rel="icon" href="{relative('logo.svg', current)}">
+  <link rel="stylesheet" href="{relative('assets/horizon.css', current)}">
   <link rel="stylesheet" href="{relative('assets/reference.css', current)}">
 </head>
 <body>

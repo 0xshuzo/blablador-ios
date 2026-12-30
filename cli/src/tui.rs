@@ -11,7 +11,8 @@
 use crate::llm::Usage;
 use crate::plugin::ToolOutput;
 use crate::price;
-use crate::ui::{Approval, Ui};
+use crate::question::{Asked, Step};
+use crate::ui::{Answer, Approval, Question as Wanted, Ui};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, Event, KeyCode,
     KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
@@ -28,7 +29,7 @@ use ratatui::Frame;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -151,6 +152,8 @@ enum Kind {
     Thinking,
     Tool,
     Output,
+    /// A command's output that is markdown (/diff).
+    Markdown,
     Notice,
     Audit,
     /// Something another session said. Folded, like thinking: what matters at a glance is that one arrived
@@ -182,6 +185,8 @@ struct Item {
     page: Option<std::sync::Arc<crate::picker::Panel>>,
     /// Tool: a picture it read, drawn under it.
     picture: Option<Picture>,
+    /// Welcome: a newer release's version, shown next to bla's own version.
+    update: Option<String>,
 }
 
 /// A picture in the transcript: the image, and what the terminal is sent for it at one width.
@@ -227,6 +232,7 @@ impl Item {
             cache: None,
             page: None,
             picture: None,
+            update: None,
         }
     }
 
@@ -235,7 +241,7 @@ impl Item {
         match self.kind {
             Kind::Thinking => self.done && !self.text.trim().is_empty(),
             // Foldable only when there is something folded away: a short message is simply shown.
-            Kind::Message => self.text.trim_end().lines().count() > preview(),
+            Kind::Message | Kind::Markdown => self.text.trim_end().lines().count() > preview(),
             Kind::Tool => self.output.as_ref().is_some_and(|o| o.content.lines().count() > preview()),
             _ => false,
         }
@@ -411,12 +417,6 @@ struct Running {
 
 /// A question the model put to the user, with its own options rather than the approval prompt's fixed three.
 /// Separate from `Question` because that one answers "may this tool run"; this one answers "which of these".
-struct Choice {
-    text: String,
-    options: Vec<String>,
-    answer: Sender<Option<String>>,
-}
-
 /// Where things were drawn, for the mouse.
 #[derive(Default)]
 struct Hits {
@@ -564,8 +564,18 @@ struct State {
     queued: Vec<String>,
     /// Messages sent with /steer during an answer, for the agent to pick up at its next step.
     steering: Vec<String>,
+    /// The items and answer length before the current model reply streamed, so a discarded reply takes back only
+    /// what this reply added (not an earlier answer continued after a cut-off).
+    reply_snapshot: Option<(usize, Option<usize>)>,
+    /// Whether the current reply streamed any text or thinking (a reply that streamed nothing must not erase the
+    /// previous answer when discarded).
+    reply_streamed: bool,
     question: Option<Question>,
-    choice: Option<Choice>,
+    choice: Option<Asked>,
+    /// Questions that went on without an answer when a newer one came, newest last: they come back after it.
+    choices_open: Vec<Asked>,
+    /// How long the model's question may hold up the work (`questionWait`). None: until it is answered.
+    question_wait: Option<Duration>,
     /// First question line shown in the choice box when a long question needs scrolling.
     choice_scroll: usize,
     /// How many question lines the choice box shows at once, and how far it can scroll (set by draw).
@@ -669,8 +679,12 @@ impl State {
             since: Instant::now(),
             queued: Vec::new(),
             steering: Vec::new(),
+            reply_snapshot: None,
+            reply_streamed: false,
             question: None,
             choice: None,
+            choices_open: Vec::new(),
+            question_wait: None,
             choice_scroll: 0,
             choice_visible: 0,
             choice_max_scroll: 0,
@@ -789,6 +803,10 @@ impl State {
 
     /// What the completion menu offers: `@` file mentions, or entries of the path being typed.
     fn completion_choices(&mut self) -> Vec<FileChoice> {
+        // The files on this computer are not the ones a path means.
+        if crate::ssh::active().is_some() {
+            return Vec::new();
+        }
         let files = self.file_matches();
         if !files.is_empty() {
             let cwd = std::env::current_dir().unwrap_or_default();
@@ -941,12 +959,36 @@ fn path_matches_in(word: &str, cwd: &std::path::Path) -> Vec<PathChoice> {
         .collect()
 }
 
+/// Where a line came from: typing (including commands and steering) or the microphone's transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputOrigin {
+    Keyboard,
+    Voice,
+}
+
+/// A line handed to the chat loop, with its origin so voice transcripts cannot run local commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserInput {
+    pub text: String,
+    pub origin: InputOrigin,
+}
+
+impl UserInput {
+    pub fn keyboard(text: impl Into<String>) -> UserInput {
+        UserInput { text: text.into(), origin: InputOrigin::Keyboard }
+    }
+
+    pub fn voice(text: impl Into<String>) -> UserInput {
+        UserInput { text: text.into(), origin: InputOrigin::Voice }
+    }
+}
+
 /// The main thread's side of the screen.
 pub struct Screen {
     state: Arc<Mutex<State>>,
-    lines: Receiver<Option<String>>,
+    lines: Receiver<Option<UserInput>>,
     /// The keyboard thread's end of the same channel, for voice mode to speak into.
-    send: Sender<Option<String>>,
+    send: Sender<Option<UserInput>>,
     /// Set while the user is talking instead of typing.
     voice: Option<crate::voice::Voice>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1008,8 +1050,12 @@ impl Screen {
             since: Instant::now(),
             queued: Vec::new(),
             steering: Vec::new(),
+            reply_snapshot: None,
+            reply_streamed: false,
             question: None,
             choice: None,
+            choices_open: Vec::new(),
+            question_wait: None,
             choice_scroll: 0,
             choice_visible: 0,
             choice_max_scroll: 0,
@@ -1074,8 +1120,10 @@ impl Screen {
     }
 
     /// The header: the logo, the version, the model and the folder, and lines under it.
-    pub fn welcome(&self, lines: Vec<String>) {
-        self.with(|s| s.push(Item::new(Kind::Welcome, lines.join("\n"))));
+    pub fn welcome(&self, lines: Vec<String>, update: Option<String>) {
+        let mut item = Item::new(Kind::Welcome, lines.join("\n"));
+        item.update = update;
+        self.with(|s| s.push(item));
     }
 
     /// Shows the folder's open pull request on the status line, if it has one, and keeps it up to date:
@@ -1155,6 +1203,11 @@ impl Screen {
         let mut out = std::io::stdout();
         let _ = write!(out, "\x1b]2;{clean} — bla\x07");
         let _ = out.flush();
+    }
+
+    /// How long the model's question may hold up the work.
+    pub fn set_question_wait(&self, wait: Option<Duration>) {
+        self.state.lock().unwrap().question_wait = wait;
     }
 
     /// The commands that run at once, also while an answer is being written.
@@ -1275,6 +1328,11 @@ impl Screen {
         self.with(|s| s.push(Item::new(Kind::Output, clean(text))));
     }
 
+    /// A command's output that is markdown.
+    pub fn say_markdown(&self, text: &str) {
+        self.with(|s| s.push(Item::new(Kind::Markdown, clean(text))));
+    }
+
     /// Prints a panel into the transcript instead of opening a window, so a script never waits on a key.
     pub fn show_page(&self, page: crate::picker::Panel) {
         let mut item = Item::new(Kind::Page, String::new());
@@ -1296,6 +1354,9 @@ impl Screen {
             s.viewing = None;
             s.agent_row = 0;
             s.delivering.clear();
+            // Its open questions were the old conversation's.
+            s.choice = None;
+            s.choices_open.clear();
             s.silent.clear();
             s.inbox_for.clear();
             s.inbox_at = 0;
@@ -1362,7 +1423,7 @@ impl Screen {
     }
 
     /// Waits for the next line the user sends; None when they quit.
-    pub fn read_line(&mut self) -> Option<String> {
+    pub fn read_line(&mut self) -> Option<UserInput> {
         // A quit asked for during the turn that just ended: no queued message is sent after it.
         if QUIT.load(Ordering::Relaxed) {
             QUIT_SEEN.store(true, Ordering::Relaxed);
@@ -1376,12 +1437,12 @@ impl Screen {
             }
             (!s.steering.is_empty()).then(|| s.steering.remove(0))
         });
-        let line = match late {
-            Some(line) => line,
+        let input = match late {
+            Some(line) => UserInput::keyboard(line),
             None => loop {
-                let line = self.lines.recv().ok().flatten()?;
+                let input = self.lines.recv().ok().flatten()?;
                 // A queued message taken back to edit, or already sent with Ctrl-X Ctrl-S, is not sent again.
-                let taken = self.with(|s| match s.withdrawn.iter().position(|w| *w == line) {
+                let taken = self.with(|s| match s.withdrawn.iter().position(|w| *w == input.text) {
                     Some(i) => {
                         s.withdrawn.remove(i);
                         true
@@ -1389,10 +1450,11 @@ impl Screen {
                     None => false,
                 });
                 if !taken {
-                    break line;
+                    break input;
                 }
             },
         };
+        let line = input.text.clone();
         self.with(|s| {
             if let Some(i) = s.queued.iter().position(|q| *q == line) {
                 s.queued.remove(i);
@@ -1431,7 +1493,7 @@ impl Screen {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = crate::vault::write(&self.history_file, text.as_bytes());
-        Some(line)
+        Some(input)
     }
 
     /// Gives the terminal back for a moment, for something that talks to the user in the ordinary way (`/login`
@@ -1507,9 +1569,19 @@ impl Ui for Screen {
         self.with(|s| {
             let steer = std::mem::take(&mut s.steering);
             for line in &steer {
-                s.history.retain(|h| h != line);
-                s.history.push(line.clone());
-                s.push(Item::new(Kind::User, clean(line)));
+                // A late answer to a question was shown as a notice already; it is not something the user typed.
+                let silent = match s.silent.iter().position(|q| q == line) {
+                    Some(i) => {
+                        s.silent.remove(i);
+                        true
+                    }
+                    None => false,
+                };
+                if !silent {
+                    s.history.retain(|h| h != line);
+                    s.history.push(line.clone());
+                    s.push(Item::new(Kind::User, clean(line)));
+                }
             }
             s.top = None;
             steer
@@ -1521,6 +1593,7 @@ impl Ui for Screen {
             v.feed(text);
         }
         self.with(|s| {
+            s.reply_streamed = true;
             if let Some(t) = s.last_mut(Kind::Thinking) {
                 t.done = true;
                 t.took = t.started.elapsed();
@@ -1539,6 +1612,7 @@ impl Ui for Screen {
     }
 
     fn thinking(&mut self, text: &str) {
+        self.with(|s| s.reply_streamed = true);
         self.with(|s| match s.last_mut(Kind::Thinking) {
             Some(item) => item.text.push_str(text),
             None => {
@@ -1552,6 +1626,40 @@ impl Ui for Screen {
                 s.verb = next_verb(&mut s.last_verb);
                 s.push(item);
             }
+        });
+    }
+
+    fn start_reply(&mut self) {
+        self.with(|s| {
+            // Capture the baseline before any delta: a reply that streams nothing must be a no-op when discarded.
+            let answer_len = s.items.last().filter(|i| i.kind == Kind::Answer).map(|i| i.text.len());
+            s.reply_snapshot = Some((s.items.len(), answer_len));
+            s.reply_streamed = false;
+        });
+    }
+
+    fn discard_reply(&mut self) {
+        self.with(|s| {
+            let streamed = s.reply_streamed;
+            s.reply_streamed = false;
+            if !streamed {
+                s.reply_snapshot = None;
+                return;
+            }
+            // The reply just streamed is being asked for again: take back only what this reply added (and
+            // truncate an earlier answer it continued), leaving the conversation before it as it was.
+            if let Some((len, answer_len)) = s.reply_snapshot.take() {
+                while s.items.len() > len {
+                    s.items.pop();
+                }
+                if let Some(n) = answer_len {
+                    if let Some(item) = s.items.last_mut().filter(|i| i.kind == Kind::Answer) {
+                        item.text.truncate(n);
+                        item.cache = None;
+                    }
+                }
+            }
+            s.top = None;
         });
     }
 
@@ -1572,6 +1680,10 @@ impl Ui for Screen {
         });
     }
 
+    fn model(&mut self, name: &str) {
+        self.with(|s| s.info.switch_model(name));
+    }
+
     fn tool_start(&mut self, name: &str, summary: &str) {
         self.with(|s| {
             let mut item = Item::new(Kind::Tool, name);
@@ -1590,7 +1702,7 @@ impl Ui for Screen {
                 Some(item) => {
                     // A plan is always shown in full.
                     item.open = name == "update_plan";
-                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None });
+                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None, cwd: None, timed_out: false, structured: false });
                     // Only a terminal that can draw it decodes it, and only a copy the size of the screen is kept.
                     item.picture = if s.graphics.is_some() {
                         output
@@ -1612,7 +1724,7 @@ impl Ui for Screen {
                 None => {
                     let mut item = Item::new(Kind::Tool, name);
                     s.verb = next_verb(&mut s.last_verb);
-                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None });
+                    item.output = Some(ToolOutput { content: clean(&output.content), is_error: output.is_error, images: Vec::new(), shown: None, cwd: None, timed_out: false, structured: false });
                     s.push(item);
                 }
             }
@@ -1621,18 +1733,39 @@ impl Ui for Screen {
 
     fn choose(&mut self, question: &str, options: &[String]) -> Option<String> {
         let (send, receive) = channel();
-        let options = options.to_vec();
-        self.with(|s| {
-            s.choice = Some(Choice { text: question.to_string(), options, answer: send });
-            s.choice_scroll = 0;
-            s.choice_visible = 0;
-            s.choice_max_scroll = 0;
-            s.selected_button = 0;
-            s.top = None;
-        });
+        self.with(|s| put_question(s, Asked::plain(question, options.to_vec(), send)));
         // Blocks this turn until the user answers, exactly as the approval prompt does. A closed channel means
         // the screen went away, which is the same as nobody answering.
-        receive.recv().unwrap_or(None)
+        match receive.recv() {
+            Ok(Answer::Said(option)) => Some(option),
+            _ => None,
+        }
+    }
+
+    fn ask_user(&mut self, question: &Wanted) -> Answer {
+        let (send, receive) = channel();
+        self.with(|s| {
+            let asked = Asked::new(question, s.question_wait, send);
+            put_question(s, asked)
+        });
+        loop {
+            match receive.recv_timeout(Duration::from_millis(200)) {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Disconnected) => return Answer::Nobody,
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut over = false;
+                    self.with(|s| {
+                        over = s.choice.as_mut().is_some_and(Asked::give_up);
+                        if over {
+                            s.push(Item::new(Kind::Notice, "No answer yet, so bla goes on with other work. The question stays open."));
+                        }
+                    });
+                    if over {
+                        return Answer::Later;
+                    }
+                }
+            }
+        }
     }
 
     fn approve(&mut self, name: &str, summary: &str, reason: &str) -> Approval {
@@ -1699,6 +1832,12 @@ impl Ui for Screen {
     }
 }
 
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}')
+        || ('\u{202A}'..='\u{202E}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+}
+
 /// Text without terminal escape codes or control characters, tabs as spaces.
 pub fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -1735,7 +1874,7 @@ pub fn clean(text: &str) -> String {
                 }
             }
             '\n' => out.push('\n'),
-            c if c.is_control() => {}
+            c if c.is_control() || invisible(c) => {}
             c => out.push(c),
         }
     }
@@ -1992,6 +2131,8 @@ fn wrapped(text: &str, width: usize, first: (&str, Style), rest: (&str, Style), 
 
 #[path = "markdown.rs"]
 mod md;
+#[path = "latex.rs"]
+mod latex;
 use md::markdown;
 
 fn blank() -> Row {
@@ -2007,10 +2148,14 @@ fn elapsed(d: Duration) -> String {
     }
 }
 
-fn welcome(text: &str, width: usize) -> Vec<Row> {
+fn welcome(text: &str, width: usize, update: Option<&str>) -> Vec<Row> {
     let dim = Style::default().fg(Color::DarkGray);
+    let mut version = format!("bla {}", env!("CARGO_PKG_VERSION"));
+    if let Some(latest) = update {
+        version.push_str(&format!(" · {latest} is out"));
+    }
     let mut info: Vec<(String, Style)> = vec![
-        (format!("bla {}", env!("CARGO_PKG_VERSION")), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        (version, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
         ("BLABLADOR on the command line".into(), Style::default()),
         (String::new(), Style::default()),
     ];
@@ -2088,7 +2233,7 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
     let dim = Style::default().fg(Color::DarkGray);
     let mut rows = vec![blank()];
     match item.kind {
-        Kind::Welcome => return welcome(&item.text, width),
+        Kind::Welcome => return welcome(&item.text, width, item.update.as_deref()),
         Kind::User => rows.extend(wrapped(
             &item.text,
             width,
@@ -2188,6 +2333,17 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             }
         }
         Kind::Output => rows.extend(wrapped(&item.text, width, ("", Style::default()), ("", Style::default()), Style::default())),
+        Kind::Markdown => {
+            let lines: Vec<&str> = item.text.trim_end().lines().collect();
+            let shown = if item.open { lines.len() } else { preview().min(lines.len()) };
+            let text = lines[..shown].join("\n");
+            rows.extend(markdown(&text, width, "", Style::default()));
+            if lines.len() > shown {
+                rows.extend(wrapped(&format!("… {} more lines (click to show)", lines.len() - shown), width, ("    ", dim), ("    ", dim), dim));
+            } else if item.open && lines.len() > preview() {
+                rows.extend(wrapped("(click to hide)", width, ("    ", dim), ("    ", dim), dim));
+            }
+        }
         Kind::Page => {
             if let Some(page) = &item.page {
                 for line in crate::picker::body_lines(page, width, false, None) {
@@ -2272,6 +2428,9 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     // Who is working, re-read about once a second: it comes off disk and only changes when an agent does.
     if s.looked.is_none_or(|at| at.elapsed() > Duration::from_millis(900)) {
         s.looked = Some(Instant::now());
+        // Anything that was let go and has since ended says so, into the mailbox of whoever started it. Done from
+        // here because the screen already beats once a second, so no job needs a thread sitting and waiting.
+        crate::jobs::table().reap();
         // The mode, which /yolo and /safe change as well as Shift+Tab.
         if let Some(Ok(mode)) = s.now.clone().and_then(|now| now("permission-mode", "")) {
             s.info.yolo_ok |= mode == "yolo";
@@ -2327,9 +2486,6 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             .collect();
         s.agent_row = s.agent_row.min(strip(s).len());
     }
-    // Anything that was let go and has since ended says so, into the mailbox of whoever started it. Done from
-    // here because the screen already beats once a second, so no job needs a thread sitting and waiting.
-    crate::jobs::table().reap();
     // What the command in hand has written so far, under the tool call that is running. Read every frame and
     // never consumed, so what the model later reads with bash_output is untouched.
     if let Some(job) = crate::jobs::foreground() {
@@ -2391,7 +2547,7 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         .as_ref()
         .map(|c| wrap_question(&c.text, choice_width))
         .unwrap_or_default();
-    let choice_options = s.choice.as_ref().map(|c| c.options.len()).unwrap_or(0);
+    let choice_options = s.choice.as_ref().map(|c| c.rows().len()).unwrap_or(0);
     let queue_h = (s.queued.len() + s.steering.len()).min(3) as u16;
     // main, plus whatever agents are working right now. Nothing is shown when nothing is running: a strip that
     // is always there is furniture, and the point is to notice when something else is going on.
@@ -2792,16 +2948,17 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         let r = Rect { x: 0, y, width: area.width, height: choice_h };
         let inner = block_inner(r);
         let lines = wrap_question(&c.text, inner.width.max(10) as usize);
-        let shown = (inner.height.saturating_sub(c.options.len() as u16 + 1)).max(1) as usize;
+        let rows = c.rows();
+        let shown = (inner.height.saturating_sub(rows.len() as u16 + 1)).max(1) as usize;
         let max_scroll = lines.len().saturating_sub(shown);
         let scroll = s.choice_scroll.min(max_scroll);
         s.choice_scroll = scroll;
         s.choice_visible = shown;
         s.choice_max_scroll = max_scroll;
         let title = if max_scroll > 0 {
-            format!(" Which? ({}-{} of {}, PgUp/PgDn) ", scroll + 1, scroll + shown, lines.len())
+            format!("{}({}-{} of {}, PgUp/PgDn) ", c.title(), scroll + 1, scroll + shown, lines.len())
         } else {
-            " Which? ".to_string()
+            c.title()
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -2815,12 +2972,16 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             frame.render_widget(Paragraph::new(Span::styled(line.clone(), Style::default().add_modifier(Modifier::BOLD))), rect);
         }
         let options_y = inner.y + shown as u16 + 1;
-        for (i, option) in c.options.iter().enumerate() {
-            let style = if i == s.selected_button { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
+        for (i, option) in rows.iter().enumerate() {
+            let style = if i == c.at { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
             let row = Rect { y: options_y + i as u16, height: 1, ..inner };
             if row.y < inner.bottom() {
-                let label = format!(" {}. {} ", i + 1, clean(option));
-                frame.buffer_mut().set_string(row.x, row.y, &label, style);
+                let mut label = clean(option);
+                // One's own words can be longer than the row: their end is what is being typed.
+                while i == c.at && i + 1 == rows.len() && label.width() > inner.width as usize {
+                    label.remove(0);
+                }
+                frame.buffer_mut().set_stringn(row.x, row.y, &label, inner.width as usize, style);
                 hits.choices.push((Rect { width: label.width() as u16, ..row }, i));
             }
         }
@@ -3512,20 +3673,49 @@ fn answer(s: &mut State, a: Approval) {
     }
 }
 
-/// Answers an open question, by the index of an option or not at all.
-fn chose(s: &mut State, which: Option<usize>) {
+/// Puts a question on the screen. One that is still open there, unanswered, waits behind it.
+fn put_question(s: &mut State, asked: Asked) {
     s.choice_scroll = 0;
     s.choice_visible = 0;
     s.choice_max_scroll = 0;
-    if let Some(c) = s.choice.take() {
-        let picked = which.and_then(|i| c.options.get(i).cloned());
-        let said = picked.clone().unwrap_or_else(|| "left to the model".to_string());
-        let _ = c.answer.send(picked);
-        s.push(Item::new(Kind::Notice, format!("{} — {said}", clean(&c.text))));
+    s.top = None;
+    if let Some(open) = s.choice.replace(asked) {
+        s.choices_open.push(open);
     }
 }
 
-fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &AtomicBool) {
+/// Whether the question box takes the keys. One the work went on without gives way to a permission prompt, which holds it
+/// up now.
+fn asks_first(s: &State) -> bool {
+    s.question.is_none() || s.choice.as_ref().is_some_and(|c| !c.is_late())
+}
+
+/// Answers the open question.
+fn chose(s: &mut State, answer: Answer) {
+    s.choice_scroll = 0;
+    s.choice_visible = 0;
+    s.choice_max_scroll = 0;
+    let Some(c) = s.choice.take() else { return };
+    s.choice = s.choices_open.pop();
+    let text = c.text.clone();
+    let said = match &answer {
+        Answer::Said(said) => clean(said),
+        _ => "left to the model".to_string(),
+    };
+    s.push(Item::new(Kind::Notice, format!("{} — {said}", clean(&text))));
+    // The model went on without it: the answer reaches it as a message, in the middle of its work if it is at it.
+    if let Some(answer) = c.deliver(answer) {
+        let message = crate::question::late(&text, &answer);
+        s.silent.push(message.clone());
+        if s.busy {
+            s.steering.push(message);
+        } else {
+            s.delivering.push(message);
+        }
+    }
+}
+
+fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<UserInput>>, cancel: &AtomicBool) {
     if let Some((picker, send)) = &mut s.sessions {
         match picker.key(k) {
             crate::picker::Action::Stay => {}
@@ -3550,19 +3740,17 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
     if !(ctrl && k.code == KeyCode::Char('c')) {
         s.quit_armed = None;
     }
-    if let Some(c) = &s.choice {
-        let most = c.options.len().saturating_sub(1);
-        match k.code {
-            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => s.selected_button = s.selected_button.saturating_sub(1),
-            KeyCode::Down | KeyCode::Right | KeyCode::Tab => s.selected_button = (s.selected_button + 1).min(most),
-            // The number of an option, so a question with three answers takes 1, 2 or 3.
-            KeyCode::Char(d) if d.is_ascii_digit() && d != '0' => {
-                let i = d as usize - '1' as usize;
-                if i <= most {
-                    s.selected_button = i;
-                    chose(s, Some(i));
-                }
+    let asked = asks_first(s);
+    if let Some(c) = s.choice.as_mut().filter(|_| asked) {
+        match c.key(k) {
+            Step::Done(answer) => {
+                chose(s, answer);
+                return;
             }
+            Step::Stay => return,
+            Step::Other => {}
+        }
+        match k.code {
             KeyCode::PageUp if s.choice_max_scroll > 0 => {
                 s.choice_scroll = s.choice_scroll.min(s.choice_max_scroll).saturating_sub(s.choice_visible.max(1))
             }
@@ -3571,13 +3759,6 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             }
             KeyCode::PageUp => scroll(s, -(s.hits.transcript.height as isize - 2)),
             KeyCode::PageDown => scroll(s, s.hits.transcript.height as isize - 2),
-            KeyCode::Enter => {
-                let i = s.selected_button.min(most);
-                chose(s, Some(i))
-            }
-            // Declining is an answer too: the model is told to decide for itself rather than left waiting.
-            KeyCode::Esc => chose(s, None),
-            KeyCode::Char('c') if ctrl => chose(s, None),
             _ => {}
         }
         return;
@@ -3628,7 +3809,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 if let Some(line) = p.choose(p.selected) {
                     s.picker = None;
                     s.top = None;
-                    let _ = lines.send(Some(line));
+                    let _ = lines.send(Some(UserInput::keyboard(line)));
                 }
             }
             _ => {}
@@ -3693,7 +3874,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 s.toast("Sent now: the model reads it before its next step.");
             }
             Some(text) => {
-                let _ = lines.send(Some(text));
+                let _ = lines.send(Some(UserInput::keyboard(text)));
             }
             None => s.toast("Nothing to send."),
         }
@@ -3803,7 +3984,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             // on that job's own page, not on the list, because you already said which one you meant.
             if agent.job.is_some() {
                 // By its id, so the page lands on exactly that job with the cursor on it.
-                let _ = lines.send(Some(format!("/jobs {}", agent.id)));
+                let _ = lines.send(Some(UserInput::keyboard(format!("/jobs {}", agent.id))));
                 return;
             }
             s.viewing = Some(Viewed {
@@ -3863,7 +4044,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 if run_now(s, &format!("/{name}")) {
                     return;
                 }
-                let _ = lines.send(Some(format!("/{name}")));
+                let _ = lines.send(Some(UserInput::keyboard(format!("/{name}"))));
                 if s.busy {
                     s.queued.push(format!("/{name}"));
                 }
@@ -3907,7 +4088,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 if !text.trim_start().starts_with('/') {
                     // Every agent has a mailbox, a team's included: what you type goes there, and for a team's agent
                     // a private copy goes on the team's board, so its record shows what it was told.
-                    let _ = lines.send(Some(format!("/send {} {}", seen.id, text.trim())));
+                    let _ = lines.send(Some(UserInput::keyboard(format!("/send {} {}", seen.id, text.trim()))));
                     s.top = None;
                     return;
                 }
@@ -3922,7 +4103,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                     s.top = None;
                 } else {
                     s.top = None;
-                    let _ = lines.send(Some(steer));
+                    let _ = lines.send(Some(UserInput::keyboard(steer)));
                 }
                 return;
             }
@@ -3947,7 +4128,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 s.queued.push(text.clone());
             }
             s.top = None;
-            let _ = lines.send(Some(text));
+            let _ = lines.send(Some(UserInput::keyboard(text)));
         }
         // Ctrl-B: let the command in hand carry on without waiting for it. The turn goes on, the job keeps its
         // id, and /jobs has it. Esc still stops it outright — stopping and letting go are different wishes and
@@ -4229,7 +4410,7 @@ fn pr_click(s: &State, x: u16, y: u16) -> Option<(String, u64)> {
     Some((pr.url.clone(), pr.number))
 }
 
-fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
+fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<UserInput>>) {
     let (x, y) = (m.column, m.row);
     // An open page covers the whole screen: the mouse is its own, for scrolling and for selecting.
     if let Some((picker, send)) = &mut s.sessions {
@@ -4260,7 +4441,7 @@ fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
                     if let Some(line) = p.choose(n) {
                         s.picker = None;
                         s.top = None;
-                        let _ = lines.send(Some(line));
+                        let _ = lines.send(Some(UserInput::keyboard(line)));
                     }
                 }
             }
@@ -4284,7 +4465,7 @@ fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
                 if s.busy || s.question.is_some() {
                     s.toast("Open /jobs when this turn finishes.");
                 } else {
-                    let _ = lines.send(Some(format!("/jobs job:{id}")));
+                    let _ = lines.send(Some(UserInput::keyboard(format!("/jobs job:{id}"))));
                 }
                 return;
             }
@@ -4411,7 +4592,7 @@ const REPAINT_EVERY: Duration = Duration::from_secs(20);
 const PR_REFRESH: Duration = Duration::from_secs(15);
 
 /// The screen's thread: draws and handles keys and the mouse until the main thread closes it.
-fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<AtomicBool>) {
+fn run(state: Arc<Mutex<State>>, lines: Sender<Option<UserInput>>, cancel: Arc<AtomicBool>) {
     let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
     let Ok(mut terminal) = ratatui::Terminal::new(backend) else {
         restore();
@@ -4462,9 +4643,9 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
             // Mail that arrived goes to the model, but only while this conversation is free: never into the
             // middle of an answer, a question waiting to be answered, or anything else holding the loop. It
             // waits here until then rather than being dropped.
-            if !s.delivering.is_empty() && !s.busy && s.question.is_none() && s.choice.is_none() && s.sessions.is_none() {
+            if !s.delivering.is_empty() && !s.busy && s.question.is_none() && s.choice.as_ref().is_none_or(Asked::is_late) && s.sessions.is_none() {
                 for message in std::mem::take(&mut s.delivering) {
-                    let _ = lines.send(Some(message));
+                    let _ = lines.send(Some(UserInput::keyboard(message)));
                 }
                 // Written down only now: it has been handed over, so it will not be handed over again.
                 if let Some(me) = crate::registry::self_id() {
@@ -4535,8 +4716,12 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
                 Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => key(&mut s, k, &lines, &cancel),
                 Ok(Event::Mouse(m)) => mouse(&mut s, m, &lines),
                 Ok(Event::Paste(text)) => {
+                    let asked = asks_first(&s);
                     if let Some((picker, _)) = &mut s.sessions {
                         picker.paste(&text);
+                    } else if let Some(c) = s.choice.as_mut().filter(|_| asked) {
+                        c.paste(&text);
+                        s.changed();
                     } else if s.question.is_none() {
                         delete_input_selection(&mut s);
                         insert(&mut s, &text);
@@ -4602,7 +4787,7 @@ const QUIT_GRACE: Duration = Duration::from_secs(10);
 /// a turn was queued like a message, so bla waited for the whole turn first. Now the turn is stopped (its foreground
 /// command with it: tools stop on the same flag Esc sets), and once it has returned the chat loop ends the ordinary way.
 /// A tool that ignores the stop does not get to hold bla open: after `QUIT_GRACE` everything is stopped and bla exits.
-fn request_quit(s: &mut State, cancel: &AtomicBool, lines: &Sender<Option<String>>) {
+fn request_quit(s: &mut State, cancel: &AtomicBool, lines: &Sender<Option<UserInput>>) {
     if QUIT.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -4694,7 +4879,7 @@ mod tests {
         let question = "Should I file sanitized issues and push fixes publicly to the repository for audit \
             20261222-181826-4aaf, or keep the report local? This is the last sentence marker.";
         let mut s = State::empty();
-        s.choice = Some(Choice { text: question.into(), options: vec!["Yes, publish".into(), "No, keep local".into()], answer: tx });
+        s.choice = Some(Asked::plain(question, vec!["Yes, publish".into(), "No, keep local".into()], tx));
         let (w, h) = (60u16, 24u16);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         terminal.draw(|f| draw(f, &mut s, 0)).unwrap();
@@ -4789,11 +4974,7 @@ mod tests {
     fn a_long_question_scrolls_while_options_stay_on_screen() {
         let (tx, _rx) = channel();
         let mut s = State::empty();
-        s.choice = Some(Choice {
-            text: format!("{} FINAL_MARKER", "a long question that keeps going ".repeat(20)),
-            options: vec!["Yes, publish".into(), "No, keep local".into()],
-            answer: tx,
-        });
+        s.choice = Some(Asked::plain(&format!("{} FINAL_MARKER", "a long question that keeps going ".repeat(20)), vec!["Yes, publish".into(), "No, keep local".into()], tx));
         let (w, h) = (40u16, 16u16);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         let screen = |s: &mut State, terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>| -> String {
@@ -4823,7 +5004,7 @@ mod tests {
     fn page_keys_scroll_the_transcript_when_the_question_fits() {
         let (tx, _rx) = channel();
         let mut s = State::empty();
-        s.choice = Some(Choice { text: "Short?".into(), options: vec!["Yes".into(), "No".into()], answer: tx });
+        s.choice = Some(Asked::plain("Short?", vec!["Yes".into(), "No".into()], tx));
         let (w, h) = (40u16, 16u16);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         terminal.draw(|f| draw(f, &mut s, 0)).unwrap();
@@ -4835,6 +5016,38 @@ mod tests {
         key(&mut s, KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), &lines, &cancel);
         assert!(s.top.is_some(), "PageUp still scrolls the conversation behind a short question");
         assert_eq!(s.choice_scroll, 0);
+    }
+
+    /// The work goes on without an answer, and the answer still reaches the model when it comes: in the middle of its
+    /// work, or as the next message when it is done.
+    #[test]
+    fn a_late_answer_is_sent_as_a_message_and_a_permission_prompt_comes_first() {
+        let q = Wanted { text: "Which name?".into(), options: vec!["alpha".into(), "beta".into()], ..Default::default() };
+        let (lines, _rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let press = |s: &mut State, c: char| key(s, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &lines, &cancel);
+        for busy in [true, false] {
+            let mut s = State::empty();
+            s.busy = busy;
+            let (tx, _rx) = channel();
+            put_question(&mut s, Asked::new(&q, Some(Duration::ZERO), tx));
+            assert!(s.choice.as_mut().unwrap().give_up());
+            // A newer question comes on top, and the open one is back after it.
+            let (tx, newer) = channel();
+            put_question(&mut s, Asked::plain("Install?", vec!["Yes".into(), "No".into()], tx));
+            press(&mut s, '1');
+            assert_eq!(newer.try_recv(), Ok(Answer::Said("Yes".into())));
+            assert!(s.choice.as_ref().is_some_and(|c| c.text == "Which name?"));
+            // A command waits for permission: its keys are not taken by the question nobody waits for.
+            let (tx, allowed) = channel();
+            s.question = Some(Question { name: "bash".into(), summary: "make".into(), reason: String::new(), answer: tx, once: false });
+            press(&mut s, 'y');
+            assert_eq!(allowed.try_recv(), Ok(Approval::Once));
+            press(&mut s, '2');
+            let sent = if busy { &s.steering } else { &s.delivering };
+            assert_eq!(sent, &["My answer to your question \"Which name?\": beta"]);
+            assert!(s.choice.is_none());
+        }
     }
 
     #[test]
@@ -4910,11 +5123,7 @@ mod tests {
     fn wide_characters_wrap_by_display_width_in_the_choice_box() {
         let (tx, _rx) = channel();
         let mut s = State::empty();
-        s.choice = Some(Choice {
-            text: format!("{} END", "这是一个很长的问题，用来检查宽字符换行是否按显示列计算。".repeat(3)),
-            options: vec!["Yes".into(), "No".into()],
-            answer: tx,
-        });
+        s.choice = Some(Asked::plain(&format!("{} END", "这是一个很长的问题，用来检查宽字符换行是否按显示列计算。".repeat(3)), vec!["Yes".into(), "No".into()], tx));
         let (w, h) = (30u16, 20u16);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         terminal.draw(|f| draw(f, &mut s, 0)).unwrap();
@@ -4945,8 +5154,10 @@ mod tests {
     #[test]
     fn header_and_logo() {
         // The header is text now; the logo is pinned in the corner of the transcript.
-        let rows = welcome("model\nfolder", 80);
+        let rows = welcome("model\nfolder", 80, None);
         assert!(rows.iter().any(|r| r.plain.contains("bla ")));
+        let rows = welcome("model\nfolder", 80, Some("4.2.3"));
+        assert!(rows.iter().any(|r| r.plain.contains("bla ") && r.plain.contains("4.2.3 is out")));
         assert!(rows.iter().any(|r| r.plain.contains("BLABLADOR on the command line")));
         assert!(!rows.iter().any(|r| r.plain.contains('█')), "the logo should not scroll with the chat");
         assert_eq!(SMALL_LOGO.len(), 6);
@@ -5259,7 +5470,7 @@ mod tests {
         s.hits.jobs.push((Rect::new(2, 30, 120, 1), 7));
         let click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 8, row: 30, modifiers: KeyModifiers::NONE };
         mouse(&mut s, click, &tx);
-        assert_eq!(rx.try_recv().unwrap().as_deref(), Some("/jobs job:7"));
+        assert_eq!(rx.try_recv().unwrap().map(|i| i.text).as_deref(), Some("/jobs job:7"));
         assert_eq!(s.input.iter().collect::<String>(), "draft");
         s.busy = true;
         mouse(&mut s, click, &tx);
@@ -5441,13 +5652,13 @@ mod tests {
 
         s.set_input("/jobs");
         press(&mut s, KeyCode::Enter);
-        assert_eq!(rx.try_recv().ok().flatten().as_deref(), Some("/jobs"), "a command still works from here");
+        assert_eq!(rx.try_recv().ok().flatten().map(|i| i.text).as_deref(), Some("/jobs"), "a command still works from here");
 
         // The same view of one that is not retired sends, as before.
         s.viewing.as_mut().unwrap().retired = false;
         s.set_input("are you there?");
         press(&mut s, KeyCode::Enter);
-        assert_eq!(rx.try_recv().ok().flatten().as_deref(), Some("/send gone are you there?"));
+        assert_eq!(rx.try_recv().ok().flatten().map(|i| i.text).as_deref(), Some("/send gone are you there?"));
     }
 
     /// A conversation opened from /jobs' Work tab is only read there: nothing typed is sent to it (it would start it in the

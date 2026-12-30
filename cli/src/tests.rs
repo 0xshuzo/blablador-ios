@@ -441,6 +441,171 @@ fn telegram_refuses_a_group_chat() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A fake Telegram the test drives: updates are queued by the test, and every message sent gets a rising id.
+#[derive(Default)]
+struct TelegramScript {
+    calls: Vec<(String, Value)>,
+    inbox: std::collections::VecDeque<Value>,
+    next_id: i64,
+}
+
+fn scripted_telegram() -> (String, Arc<Mutex<TelegramScript>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let script = Arc::new(Mutex::new(TelegramScript::default()));
+    let shared = script.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let method = first.split('/').nth(2).unwrap_or("").split_whitespace().next().unwrap_or("").to_string();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let result = {
+                let mut s = shared.lock().unwrap();
+                s.calls.push((method.clone(), body));
+                match method.as_str() {
+                    "getMe" => json!({"username": "bla_test_bot"}),
+                    "getUpdates" => {
+                        if s.inbox.is_empty() {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        let mut updates = Vec::new();
+                        while let Some(m) = s.inbox.pop_front() {
+                            updates.push(json!({"update_id": updates.len() + 1, "message": m}));
+                        }
+                        Value::Array(updates)
+                    }
+                    "sendMessage" => {
+                        s.next_id += 1;
+                        json!({"message_id": s.next_id})
+                    }
+                    _ => json!([]),
+                }
+            };
+            let payload = json!({"ok": true, "result": result}).to_string();
+            let out = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+            let _ = stream.write_all(out.as_bytes());
+        }
+    });
+    (base, script)
+}
+
+/// Waits for the bridge to have sent a message the predicate accepts, then returns it.
+fn wait_sent(script: &Arc<Mutex<TelegramScript>>, accept: impl Fn(&str) -> bool) -> Option<String> {
+    for _ in 0..400 {
+        let text = script.lock().unwrap().calls.iter().find_map(|(m, b)| {
+            (m == "sendMessage").then(|| b.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string()).filter(|t| accept(t))
+        });
+        if text.is_some() {
+            return text;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    None
+}
+
+/// "Always" answered in the chat lasts for the bridge run: the next message does not ask again for the same
+/// thing, and a plain "always" sent after the question counts as the answer.
+#[test]
+fn telegram_always_lasts_across_messages() {
+    let dir = temp();
+    let (address, _) = fake_server(vec![
+        vec![call("c1", "write", json!({"path": "a.txt", "content": "one\n"}))],
+        vec![text("Wrote it once.")],
+        vec![call("c2", "write", json!({"path": "a.txt", "content": "two\n"}))],
+        vec![text("Wrote it twice.")],
+    ]);
+    let mut agent = agent(&address, &dir, permissions::Mode::Careful);
+    let (base, script) = scripted_telegram();
+    script.lock().unwrap().inbox.push_back(json!({"chat": {"id": 4242}, "message_id": 1, "text": "write a.txt"}));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let options = crate::telegram::Options {
+        token: "test-token".into(),
+        allowed: vec![4242],
+        groups: false,
+        speak: false,
+        language: None,
+        endpoint: "http://127.0.0.1:1/v1".into(),
+        key: "k".into(),
+        stop: stop.clone(),
+        api: base,
+    };
+    let worker = std::thread::spawn(move || crate::telegram::serve(&mut agent, options).unwrap());
+    let question = wait_sent(&script, |t| t.starts_with("May I?")).expect("the write should have asked first");
+    assert!(question.contains("write"), "{question}");
+    // The question's own message id is the last one the bot sent; answer it plainly after it.
+    let asked_id = script.lock().unwrap().next_id;
+    script.lock().unwrap().inbox.push_back(json!({"chat": {"id": 4242}, "message_id": asked_id + 1, "text": "always"}));
+    wait_sent(&script, |t| t == "Wrote it once.").expect("the first turn should finish");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+    let before = script.lock().unwrap().next_id;
+    script.lock().unwrap().inbox.push_back(json!({"chat": {"id": 4242}, "message_id": before + 1, "text": "write it again"}));
+    wait_sent(&script, |t| t == "Wrote it twice.").expect("the second turn should finish");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    worker.join().unwrap();
+    let calls = script.lock().unwrap().calls.clone();
+    let asked: Vec<&str> = calls
+        .iter()
+        .filter(|(m, _)| m == "sendMessage")
+        .filter_map(|(_, b)| b.get("text").and_then(|t| t.as_str()))
+        .filter(|t| t.starts_with("May I?"))
+        .collect();
+    assert_eq!(asked.len(), 1, "the second write should not ask again: {asked:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `/yolo` in the chat turns the questions off, as in the terminal.
+#[test]
+fn telegram_obeys_yolo() {
+    let dir = temp();
+    let (address, _) = fake_server(vec![
+        vec![call("c1", "write", json!({"path": "a.txt", "content": "one\n"}))],
+        vec![text("Wrote it.")],
+    ]);
+    let mut agent = agent(&address, &dir, permissions::Mode::Careful);
+    let (base, script) = scripted_telegram();
+    script.lock().unwrap().inbox.push_back(json!({"chat": {"id": 4242}, "message_id": 1, "text": "/yolo"}));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let options = crate::telegram::Options {
+        token: "test-token".into(),
+        allowed: vec![4242],
+        groups: false,
+        speak: false,
+        language: None,
+        endpoint: "http://127.0.0.1:1/v1".into(),
+        key: "k".into(),
+        stop: stop.clone(),
+        api: base,
+    };
+    let worker = std::thread::spawn(move || crate::telegram::serve(&mut agent, options).unwrap());
+    wait_sent(&script, |t| t.starts_with("Yolo:")).expect("/yolo should be answered in the chat");
+    let before = script.lock().unwrap().next_id;
+    script.lock().unwrap().inbox.push_back(json!({"chat": {"id": 4242}, "message_id": before + 1, "text": "write a.txt"}));
+    wait_sent(&script, |t| t == "Wrote it.").expect("the turn should finish");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    worker.join().unwrap();
+    let calls = script.lock().unwrap().calls.clone();
+    assert!(!calls.iter().any(|(m, b)| m == "sendMessage" && b.get("text").and_then(|t| t.as_str()).is_some_and(|t| t.starts_with("May I?"))), "yolo must not ask");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Long answers are cut where a line ends, not in the middle of a word.
 #[test]
 fn long_answers_are_split() {
@@ -1130,5 +1295,91 @@ fn tools_turned_on_mid_turn_are_sent_on_the_next_step() {
     };
     assert!(!names(0).contains(&"artifact_write".to_string()), "off until asked for");
     assert!(names(1).contains(&"artifact_write".to_string()), "{:?}", names(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A server with these models. `down` gives the error a model answers with; the others answer with their name, after one
+/// tool call. What each request asked: the model and its messages.
+fn models_server(models: &'static [&'static str], down: fn(&str) -> Option<&'static str>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut length, mut first) = (0, String::new());
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let (status, kind, out) = if first.starts_with("GET") {
+                let data: Vec<Value> = models.iter().map(|m| json!({"id": m})).collect();
+                ("200 OK", "application/json", json!({"data": data}).to_string())
+            } else {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                log.lock().unwrap().push(body.clone());
+                let model = body["model"].as_str().unwrap();
+                let after_tool = body["messages"].as_array().unwrap().last().unwrap()["role"] == "tool";
+                match down(model) {
+                    // It breaks in the middle of the work, not at its first step.
+                    Some(status) if after_tool || models.len() == 1 => (status, "application/json", "{}".to_string()),
+                    _ => {
+                        let part = if after_tool { text(&format!("said by {model}")) } else { call("c1", "write", json!({"path": "a.txt", "content": "a"})) };
+                        ("200 OK", "text/event-stream", format!("data: {part}\n\ndata: [DONE]\n\n"))
+                    }
+                }
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+        }
+    });
+    (address, seen)
+}
+
+#[test]
+fn another_model_carries_on_where_the_chosen_one_broke() {
+    let dir = temp();
+    let (address, seen) = models_server(&["first", "second"], |m| (m == "first").then_some("500 Internal Server Error"));
+    let mut agent = agent(&address, &dir, permissions::Mode::Default);
+    agent.model = "first".into();
+    agent.backups = crate::backup::Backups::new(vec!["not-served".into(), "second".into()]);
+    let mut ui = Recorder::default();
+    agent.turn("write it", &mut ui).unwrap();
+    assert!(ui.text.contains("said by second"), "{}", ui.text);
+    assert_eq!(agent.model, "second");
+    assert!(agent.system_prompt().contains("running as the model second"));
+    let asked = |seen: &[Value]| seen.iter().map(|r| r["model"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(asked(&seen.lock().unwrap()), ["first", "first", "second"]);
+    // The second gets the first one's work, once: the tool it ran is not run again.
+    assert_eq!(seen.lock().unwrap()[2]["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(ui.tools.len(), 1);
+    // The next message goes straight to it, and /model puts the user's choice first again.
+    agent.turn("and again", &mut ui).unwrap();
+    assert_eq!(asked(&seen.lock().unwrap())[3..], ["second", "second"]);
+    agent.choose_model("first");
+    let _ = agent.turn("once more", &mut ui);
+    assert_eq!(asked(&seen.lock().unwrap())[5], "first");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn without_a_backup_the_error_ends_the_turn() {
+    let dir = temp();
+    let (address, seen) = models_server(&["first"], |_| Some("500 Internal Server Error"));
+    let mut agent = agent(&address, &dir, permissions::Mode::Default);
+    agent.model = "first".into();
+    agent.backups = crate::backup::Backups::new(vec!["not-served".into()]);
+    assert!(agent.turn("hi", &mut Recorder::default()).unwrap_err().contains("HTTP 500"));
+    assert_eq!((seen.lock().unwrap().len(), agent.model.as_str()), (1, "first"));
     let _ = std::fs::remove_dir_all(dir);
 }

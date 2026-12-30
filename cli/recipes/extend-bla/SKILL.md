@@ -34,7 +34,7 @@ argument-hint: "[version]"
 ```
 
 - `name`: lowercase letters, digits and hyphens; the folder has the same name. Not the name of one of bla's own
-  (`review`, `proof`, `proof-paper`, `swarm`, `extend-bla`) unless the user means to replace it.
+  (`review`, `proof`, `proof-paper`, `paper`, `swarm`, `extend-bla`) unless the user means to replace it.
 - `description`: what it does and when to use it, specific. The model decides from this line alone whether to load
   it, so "Helps with docs" is useless and "Checks that every setting in docs/configuration.md matches src/config.rs"
   is right.

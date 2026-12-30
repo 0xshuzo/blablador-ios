@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_ENDPOINT: &str = "https://api.blablador.fz-juelich.de/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-v4.1-flash-at-hzdr";
+/// The default of `rateLimitRetries`: as often as Claude Code tries again.
+pub const RATE_LIMIT_RETRIES: usize = 10;
+/// The default of `skillList`: what Claude Code gives its list of skills.
+pub const SKILL_LIST_PERCENT: f64 = 1.0;
 
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(default)]
@@ -88,8 +92,20 @@ pub struct Settings {
     /// reads as `user`. `teamStart` in settings.json.
     pub team_start: String,
     /// Tool groups sent from the start of every session (`images`, `audio`, `models`, `lean`, `timers`, `messages`,
-    /// `teams`, `artifacts`, `chats`, or `all`). Empty: only the core tools, the rest when asked for. `toolGroups`.
+    /// `teams`, `artifacts`, `chats`, `tasks`, a connected MCP server's name, or `all`). Empty: only the core tools, the rest when asked for. `toolGroups`.
     pub tool_groups: Vec<String>,
+    /// How often a request refused over the rate limit is sent again, each time after the wait the server names. 0: never,
+    /// the turn ends there. `rateLimitRetries` in settings.json.
+    pub rate_limit_retries: usize,
+    /// The models that stand in, in this order, when the chosen one cannot answer (down, or over its rate limit for long).
+    /// Unset: the usual ones on Blablador, none on another endpoint. Empty: none. `backupModels` in settings.json.
+    pub backup_models: Option<Vec<String>>,
+    /// How many minutes a question the model asks may hold up its work. After that it goes on with something else, and the
+    /// question stays open. 0: until it is answered. `questionWait` in settings.json.
+    pub question_wait: f64,
+    /// How much of the model's window the list of skills in the system prompt may take, in percent. Every name is listed;
+    /// long descriptions are cut to fit. The model reads the whole skill when it loads one. `skillList` in settings.json.
+    pub skill_list: f64,
     /// How many requests a team (across its whole tree of sub-teams) sends to one model at once. 0, the default: no limit
     /// of bla's own. A rate limit (HTTP 429) still drops that model to one at a time until it answers again, so the
     /// account's limit decides, not a number bla guessed. An audit keeps its own 2 unless this is set. `perModel` in
@@ -147,6 +163,10 @@ impl Default for Settings {
             team_models: Vec::new(),
             team_start: "user".into(),
             tool_groups: Vec::new(),
+            rate_limit_retries: RATE_LIMIT_RETRIES,
+            backup_models: None,
+            question_wait: 5.0,
+            skill_list: SKILL_LIST_PERCENT,
             per_model: 0,
             team_budget: 0,
             preview_lines: 3,
@@ -266,6 +286,12 @@ fn untrusted_subset(project: &Value) -> Value {
 }
 
 impl Settings {
+    /// The models that stand in for the chosen one (`backupModels`).
+    pub fn backups(&self) -> Vec<String> {
+        let blablador = self.endpoint.trim().trim_end_matches('/') == DEFAULT_ENDPOINT;
+        self.backup_models.clone().unwrap_or_else(|| if blablador { crate::backup::models_for("", "", None) } else { Vec::new() })
+    }
+
     /// How many requests go to one model at once (`perModel`): 0 for no limit.
     pub fn per_model(&self) -> usize {
         self.per_model
@@ -290,10 +316,15 @@ impl Settings {
     }
 
     /// The budget actually applied: never more than this share of what the model itself can hold, so a
-    /// window set on a large model cannot survive a switch to a small one.
+    /// window set on a large model cannot survive a switch to a small one, and never leaving less than the
+    /// reserve the next reply needs (derived from the model's published output budget when it has one).
+    pub fn compact_limit_with_output(&self, model_window: u64, output_budget: Option<u64>) -> u64 {
+        blablador_engine::compaction::compaction_limit(model_window, self.auto_compact_ratio, self.compact_window(), output_budget)
+    }
+
+    /// As [Settings::compact_limit_with_output], with no reply budget known.
     pub fn compact_limit(&self, model_window: u64) -> u64 {
-        let ceiling = (model_window as f64 * self.auto_compact_ratio.clamp(0.1, 0.99)) as u64;
-        self.compact_window().map_or(ceiling, |asked| asked.min(ceiling))
+        self.compact_limit_with_output(model_window, None)
     }
 
     pub fn load(cwd: &Path) -> Result<Settings, String> {
@@ -415,6 +446,15 @@ mod tests {
     }
 
     #[test]
+    fn backup_models_are_the_usual_ones_only_on_blablador() {
+        let of = |v: Value| serde_json::from_value::<Settings>(v).unwrap().backups();
+        assert_eq!(of(json!({})), crate::backup::models_for("", "", None));
+        assert!(of(json!({"endpoint": "http://localhost:1234/v1"})).is_empty());
+        assert!(of(json!({"backupModels": []})).is_empty());
+        assert_eq!(of(json!({"endpoint": "http://localhost:1234/v1", "backupModels": ["b"]})), ["b"]);
+    }
+
+    #[test]
     fn merges_lists_and_objects() {
         let mut base = json!({"model": "a", "permissions": {"deny": ["bash(rm *)"]}});
         merge(&mut base, json!({"model": "b", "permissions": {"deny": ["read(.env)"], "mode": "plan"}}));
@@ -499,7 +539,7 @@ mod tests {
     #[test]
     fn a_silly_ratio_cannot_switch_compaction_off_or_overflow_the_window() {
         let greedy: Settings = serde_json::from_value(json!({"autoCompactRatio": 5.0})).unwrap();
-        assert_eq!(greedy.compact_limit(100_000), 99_000, "never past what the model holds");
+        assert_eq!(greedy.compact_limit(100_000), 83_616, "never past the window minus room for the next reply");
         let tiny: Settings = serde_json::from_value(json!({"autoCompactRatio": 0.0})).unwrap();
         assert_eq!(tiny.compact_limit(100_000), 10_000, "still leaves a usable budget");
     }

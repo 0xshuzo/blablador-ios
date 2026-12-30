@@ -1373,7 +1373,7 @@ mod tests {
         let key = "k".to_string();
         let tool = TeamPlan { dir: dir.clone(), key: key.clone() };
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: Path::new("."), cancel: &cancel };
+        let ctx = ToolCtx { cwd: Path::new("."), root: Path::new("."), cancel: &cancel, interactive: false };
         let add = |ids: &[&str]| {
             tool.run(&json!({"units": ids.iter().map(|i| json!({"id": i, "goal": "read", "kind": "explore", "check": "evidence"})).collect::<Vec<_>>()}), &ctx)
         };

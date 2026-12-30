@@ -7,7 +7,7 @@ use crate::util::Style;
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Write};
 
-pub use blablador_engine::turn::Approval;
+pub use blablador_engine::turn::{Answer, Approval, Question};
 
 pub trait Ui {
     fn text(&mut self, text: &str);
@@ -25,22 +25,43 @@ pub trait Ui {
     fn notice(&mut self, text: &str);
     fn error(&mut self, text: &str);
     fn usage(&mut self, _usage: &Usage) {}
+    /// Another model answers from here on.
+    fn model(&mut self, _name: &str) {}
     /// The turn's time to first token and throughput, with how congested the model looks.
     fn speed(&mut self, _speed: &crate::speed::Speed, _congestion: Option<crate::speed::Congestion>) {}
     /// Messages the user typed to steer the answer while it runs; the agent reads them between steps.
     fn steer(&mut self) -> Vec<String> {
         Vec::new()
     }
-    /// Puts a question with a few options to the user and waits. None where there is nobody to ask — a `--json`
-    /// run, a Telegram chat, a subagent — so the model is told to decide for itself instead of hanging.
+    /// The reply just streamed is being thrown away and asked for again (a degenerate reply). Hosts that can
+    /// erase what they showed do; the rest leave it, and the notice that follows says why.
+    fn discard_reply(&mut self) {}
+    /// A new model reply starts streaming; hosts that track per-reply state reset it here.
+    fn start_reply(&mut self) {}
+    /// bla's own question with a few options, waited for however long it takes. None where there is nobody to ask.
     fn choose(&mut self, _question: &str, _options: &[String]) -> Option<String> {
         None
+    }
+    /// The model's question. `Nobody` where there is no one to ask — a `--json` run, a Telegram chat, a subagent — so the
+    /// model is told to decide for itself instead of hanging.
+    fn ask_user(&mut self, _question: &Question) -> Answer {
+        Answer::Nobody
     }
 }
 
 /// Text safe to print on one line of the terminal: no escape codes, no control characters, no line breaks.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     crate::tui::clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A typed line as an answer: the options its numbers name, or the words themselves.
+fn picked(typed: &str, q: &Question) -> String {
+    let numbers: Option<Vec<usize>> = typed.split([',', ' ']).filter(|p| !p.is_empty()).map(|p| p.parse().ok()).collect();
+    let named: Option<Vec<String>> = numbers.and_then(|ns| ns.iter().map(|n| n.checked_sub(1).and_then(|i| q.options.get(i)).cloned()).collect());
+    match named {
+        Some(list) if list.len() == 1 || (q.several && !list.is_empty()) => list.join("; "),
+        _ => typed.to_string(),
+    }
 }
 
 pub struct Terminal {
@@ -94,7 +115,8 @@ impl Terminal {
 
 /// The first lines of a tool's output, dimmed, for the chat view.
 fn preview(text: &str, lines: usize) -> String {
-    let all: Vec<&str> = text.lines().collect();
+    let clean = crate::tui::clean(text);
+    let all: Vec<&str> = clean.lines().collect();
     let mut shown: Vec<String> = all.iter().take(lines).map(|l| crate::util::clip(l, 160).to_string()).collect();
     if all.len() > lines {
         shown.push(format!("… {} more lines", all.len() - lines));
@@ -107,20 +129,22 @@ impl Ui for Terminal {
         if self.in_thinking {
             self.close_line();
         }
+        let clean = crate::tui::clean(text);
         if self.out.on {
-            print!("{}", crate::colours::strong_text(text));
+            print!("{}", crate::colours::strong_text(&clean));
         } else {
-            print!("{text}");
+            print!("{clean}");
         }
         let _ = std::io::stdout().flush();
-        self.line_open = !text.ends_with('\n');
+        self.line_open = !clean.ends_with('\n');
     }
 
     fn thinking(&mut self, text: &str) {
         if !self.show_thinking {
             return;
         }
-        let styled = self.side_style().dim(text);
+        let clean = crate::tui::clean(text);
+        let styled = self.side_style().dim(&clean);
         if self.chat {
             print!("{styled}");
             let _ = std::io::stdout().flush();
@@ -128,7 +152,7 @@ impl Ui for Terminal {
             eprint!("{styled}");
         }
         self.in_thinking = true;
-        self.line_open = !text.ends_with('\n');
+        self.line_open = !clean.ends_with('\n');
     }
 
     fn end_reply(&mut self) {
@@ -137,7 +161,8 @@ impl Ui for Terminal {
 
     fn tool_start(&mut self, name: &str, summary: &str) {
         let s = self.side_style();
-        let line = format!("{} {} {}", s.cyan("●"), s.bold(name), crate::util::clip(summary, 200));
+        let summary = one_line(summary);
+        let line = format!("{} {} {}", s.cyan("●"), s.bold(name), crate::util::clip(&summary, 200));
         self.side(&line);
     }
 
@@ -161,6 +186,8 @@ impl Ui for Terminal {
         if !reason.is_empty() {
             eprintln!("  {}", s.dim(&reason));
         }
+        // Reset styling and erase the line before the genuine input prompt, so model output cannot leave one behind.
+        eprint!("\x1b[0m\r\x1b[K");
         eprint!("  Allow? [y]es  [a]lways here  [n]o › ");
         let _ = std::io::stderr().flush();
         let answer = read_answer();
@@ -182,6 +209,7 @@ impl Ui for Terminal {
         for (i, option) in options.iter().enumerate() {
             eprintln!("  {}. {}", i + 1, one_line(option));
         }
+        eprint!("\x1b[0m\r\x1b[K");
         eprint!("  Which? [1-{}] › ", options.len());
         let _ = std::io::stderr().flush();
         let answer = read_answer();
@@ -199,14 +227,40 @@ impl Ui for Terminal {
             .or_else(|| options.iter().find(|o| o.to_lowercase().starts_with(&typed)).cloned())
     }
 
+    fn ask_user(&mut self, q: &Question) -> Answer {
+        self.close_line();
+        // The question comes from the model, so it must not be able to hide or redraw this prompt.
+        let s = Style::stderr();
+        eprintln!("{} {}", s.yellow("?"), s.bold(&one_line(&q.text)));
+        for (i, option) in q.options.iter().enumerate() {
+            eprintln!("  {}. {}", i + 1, one_line(option));
+        }
+        let how = match (q.options.is_empty(), q.several) {
+            (true, _) => "Your answer",
+            (false, false) => "A number, or your own words",
+            (false, true) => "Numbers (1,3), or your own words",
+        };
+        eprint!("\x1b[0m\r\x1b[K");
+        eprint!("  {how} › ");
+        let _ = std::io::stderr().flush();
+        let typed = read_answer();
+        if typed.trim().is_empty() {
+            eprintln!("(no one to answer)");
+            return Answer::Nobody;
+        }
+        Answer::Said(picked(typed.trim(), q))
+    }
+
     fn notice(&mut self, text: &str) {
-        let line = self.side_style().dim(text);
+        let clean = crate::tui::clean(text);
+        let line = self.side_style().dim(&clean);
         self.side(&line);
     }
 
     fn error(&mut self, text: &str) {
         self.close_line();
-        eprintln!("{}", Style::stderr().red(text));
+        let clean = crate::tui::clean(text);
+        eprintln!("{}", Style::stderr().red(&clean));
     }
 
     fn usage(&mut self, usage: &Usage) {
@@ -251,6 +305,9 @@ impl Ui for Json {
     }
     fn end_reply(&mut self) {
         self.emit(json!({"type": "reply_end"}));
+    }
+    fn discard_reply(&mut self) {
+        self.emit(json!({"type": "reply_discard"}));
     }
     fn tool_start(&mut self, name: &str, summary: &str) {
         self.emit(json!({"type": "tool_start", "name": name, "summary": summary}));
@@ -298,6 +355,14 @@ pub fn json_answer(line: &str) -> Approval {
 
 #[cfg(test)]
 mod json_approval_tests {
+    #[test]
+    fn terminal_text_strips_escapes_and_bidi() {
+        let line = one_line("ok \u{1b}[2J\u{1b}]0;title\u{7}\u{202E}evil\nnext");
+        assert_eq!(line, "ok evil next");
+        let preview = preview("a\u{1b}[31mb\u{202E}c", 1);
+        assert_eq!(preview, "  abc");
+    }
+
     use super::*;
 
     #[test]

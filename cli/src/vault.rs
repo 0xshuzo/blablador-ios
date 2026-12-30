@@ -54,9 +54,26 @@ fn cipher() -> Option<&'static Aes256Gcm> {
     CIPHER.get()
 }
 
+/// Whether a line can be sealed now. Asked once for a batch of lines: without a key every line would
+/// otherwise ask the keyring again.
+pub fn can_seal() -> bool {
+    cipher().is_some()
+}
+
 /// A line for a log, sealed. Without a key the line goes in as it is rather than not at all.
 pub fn seal_line(line: &str) -> String {
     cipher().and_then(|cipher| seal_line_with(cipher, line)).unwrap_or_else(|| line.to_string())
+}
+
+/// Opens one sealed line, for callers that also keep plaintext or binary records in the same file.
+pub fn unseal_line(line: &str) -> Option<String> {
+    let body = line.strip_prefix(MAGIC_STR)?;
+    cipher().and_then(|cipher| unseal_line_with(cipher, body))
+}
+
+/// Whether a file starts with the sealed-file marker.
+pub fn file_is_sealed(path: &Path) -> bool {
+    blablador_vault::is_sealed(path)
 }
 
 /// The lines of a file, opened where they are sealed. A line that cannot be read — torn by a crash, or sealed

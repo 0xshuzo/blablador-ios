@@ -32,20 +32,45 @@ final class ShareModel: ObservableObject {
         files.append((name, data))
     }
 
+    private func acceptText(_ value: String, name: String) {
+        let count = value.utf8.count
+        guard count <= Self.maxItemBytes, totalBytes + count <= Self.maxTotalBytes else {
+            error = "\(name) is too large to share (limit 20 MB per item)."
+            return
+        }
+        totalBytes += count
+        text.append(value)
+    }
+
+    /// Reads at most `limit` bytes from a file, failing on the first byte past the cap.
+    nonisolated private static func readBounded(_ url: URL, limit: Int) throws -> Data {
+        guard limit >= 0 else { throw CocoaError(.fileReadTooLarge) }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var data = Data()
+        let cap = limit + 1
+        while data.count < cap {
+            let chunk = try handle.read(upToCount: min(64 * 1024, cap - data.count)) ?? Data()
+            if chunk.isEmpty { break }
+            data.append(chunk)
+            if data.count > limit { throw CocoaError(.fileReadTooLarge) }
+        }
+        return data
+    }
+
     func load(_ items: [NSExtensionItem]) async {
         for provider in items.flatMap({ $0.attachments ?? [] }) {
             do {
                 if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
                    let url = try await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) as? URL {
+                    let remaining = min(Self.maxItemBytes, Self.maxTotalBytes - totalBytes)
                     let data = try await Task.detached(priority: .userInitiated) {
-                        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                        guard size <= Self.maxItemBytes else { throw CocoaError(.fileReadTooLarge) }
-                        return try Data(contentsOf: url)
+                        try Self.readBounded(url, limit: max(0, remaining))
                     }.value
                     accept(url.lastPathComponent, data)
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
                           let url = try await provider.loadItem(forTypeIdentifier: UTType.url.identifier) as? URL {
-                    text.append(url.absoluteString)
+                    acceptText(url.absoluteString, name: "link")
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                     let data = try await loadData(provider, UTType.image.identifier)
                     accept("Photo \(files.count + 1).\(provider.registeredContentTypes.first(where: { $0.conforms(to: .image) })?.preferredFilenameExtension ?? "jpg")", data)
@@ -54,7 +79,7 @@ final class ShareModel: ObservableObject {
                     accept(provider.suggestedName.map { $0.hasSuffix(".pdf") ? $0 : $0 + ".pdf" } ?? "Document.pdf", data)
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
                           let string = try await provider.loadItem(forTypeIdentifier: UTType.plainText.identifier) as? String {
-                    text.append(string)
+                    acceptText(string, name: "text")
                 }
             } catch {
                 self.error = error.localizedDescription
@@ -77,7 +102,14 @@ final class ShareModel: ObservableObject {
     }
 
     func send() {
-        let combined = ([question.trimmingCharacters(in: .whitespacesAndNewlines)] + text).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let capacity = trimmed.utf8.count + text.reduce(0) { $0 + $1.utf8.count } + max(0, text.count - 1) * 2
+        var combined = trimmed
+        combined.reserveCapacity(capacity)
+        for part in text where !part.isEmpty {
+            if !combined.isEmpty { combined += "\n\n" }
+            combined += part
+        }
         do {
             try ShareInbox.put(text: combined, files: files)
             done(true)

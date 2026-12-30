@@ -71,9 +71,11 @@ final class KeyHandoffTests: XCTestCase {
         XCTAssertFalse(settingsOpen)
         XCTAssertTrue(KeyHandoff.settingsStaysOpen(openedForMissingKey: false))
         XCTAssertEqual(opened.map(\.absoluteString), ["https://t/key-requests/WDJB-MJHT"])
-        XCTAssertEqual(MockServer.requests.first?.body.json["name"] as? String, "Blablador for Mac (Lab)")
-        XCTAssertEqual(MockServer.requests.last?.body.json["request_id"] as? String, "secret")
-        XCTAssertEqual(MockServer.requests.count, 4)
+        // Other tests' background name lookups can land in the shared mock server at the same time.
+        let requests = MockServer.requests.filter { $0.request.url?.host == "token.test" }
+        XCTAssertEqual(requests.first?.body.json["name"] as? String, "Blablador for Mac (Lab)")
+        XCTAssertEqual(requests.last?.body.json["request_id"] as? String, "secret")
+        XCTAssertEqual(requests.count, 4)
     }
 
     func testDeniedOffersTryAgain() async throws {

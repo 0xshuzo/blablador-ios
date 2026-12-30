@@ -12,6 +12,47 @@ struct WhatsNewItem: Identifiable, Hashable {
 
 enum WhatsNew {
     static let releases: [(version: String, items: [WhatsNewItem])] = [
+        ("4.3.0", [
+            WhatsNewItem(icon: "terminal", title: "bla on another machine",
+                         text: "In the terminal, bla --ssh HOST:PATH keeps the chat and your key on this computer while "
+                         + "reading, editing, searching and running commands on the other machine. Your own ssh "
+                         + "settings, keys and codes work as usual."),
+            WhatsNewItem(icon: "bolt", title: "Another model carries on",
+                         text: "When the chosen model is down or over its rate limit for long, the next model takes over "
+                         + "where it stopped and bla says so. On Blablador this is on by default; set backupModels to [] "
+                         + "to stay on one model."),
+            WhatsNewItem(icon: "clock", title: "Commands left running keep running",
+                         text: "A background command you leave running when bla closes no longer dies on its next "
+                         + "output: a small bla helper keeps writing its log until the job ends."),
+            WhatsNewItem(icon: "arrow.triangle.branch", title: "Go back with the files",
+                         text: "/tree and /undo now put back what bla changed in the project's files as well as the "
+                         + "chat, and /fork carries on in a copy of the conversation. Your own changes stay; files "
+                         + "changed again after bla are named first."),
+            WhatsNewItem(icon: "questionmark.bubble", title: "Questions your way",
+                         text: "Questions from the model can offer several answers or be answered in your own words, "
+                         + "and stop holding up the work after five minutes while staying open for an answer later."),
+            WhatsNewItem(icon: "doc.text", title: "See what changed",
+                         text: "/diff shows what changed in the project since the last commit, new files included; "
+                         + "/diff PATH narrows it. What it shows never goes to the model."),
+        ]),
+        ("4.2.5", [
+            WhatsNewItem(icon: "key", title: "Keychain restored",
+                         text: "bla and the desktop app read the vault and API keys from the system keychain again; "
+                         + "sessions and job logs are sealed again and the API key is no longer left in a file."),
+        ]),
+        ("4.2.4", [
+            WhatsNewItem(icon: "bolt", title: "Faster startup",
+                         text: "bla no longer re-wraps old background job logs on every start when the vault key is "
+                         + "unavailable, which could make startup take 25–50 seconds and grow ~/.bla/jobs to gigabytes. "
+                         + "Old job output reads correctly again."),
+        ]),
+        ("4.2.3", [
+            WhatsNewItem(icon: "lock.shield", title: "Security hardening",
+                         text: "Audit fixes across the apps and bla: fresh approval after outside content, sealed job logs, "
+                         + "bounded web, package and MCP parsing, stricter keychain and endpoint handling, and safer links."),
+            WhatsNewItem(icon: "lock", title: "Private job logs",
+                         text: "Background job logs are encrypted at rest, and old plaintext logs are sealed when bla starts."),
+        ]),
         ("4.2.2", [
             WhatsNewItem(icon: "folder.badge.plus", title: "Extra folders in audits",
                          text: "Audits can include config files and other folders outside the project. In the apps the "

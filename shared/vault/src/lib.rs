@@ -14,6 +14,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use rand::RngCore;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 pub use aes_gcm::aead::KeyInit;
 pub use aes_gcm::Aes256Gcm;
 
@@ -115,6 +116,13 @@ fn keyring_allowed(keyring: bool) -> bool {
     keyring && std::env::var_os("BLABLADOR_NO_KEYRING").is_none()
 }
 
+/// Keyring 5 needs its platform store registered before `Entry::new` works: until one is the default, every
+/// lookup fails with `NoDefaultStore`. Register the preferred store once, on first use.
+fn keyring_ready() -> bool {
+    static READY: OnceLock<bool> = OnceLock::new();
+    *READY.get_or_init(|| keyring::use_preferred_store_as_default().is_ok())
+}
+
 enum Found {
     Key([u8; 32]),
     Unusable(Why),
@@ -185,7 +193,7 @@ impl Store {
     }
 
     fn entry(&self) -> Option<keyring::Entry> {
-        if !keyring_allowed(self.keyring) {
+        if !keyring_allowed(self.keyring) || !keyring_ready() {
             return None;
         }
         keyring::Entry::new(SERVICE, self.account).ok()
@@ -303,7 +311,7 @@ impl Secret {
     }
 
     fn entry(&self) -> Option<keyring::Entry> {
-        if !keyring_allowed(self.keyring) {
+        if !keyring_allowed(self.keyring) || !keyring_ready() {
             return None;
         }
         keyring::Entry::new(SERVICE, self.account).ok()

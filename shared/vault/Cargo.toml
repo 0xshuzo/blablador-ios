@@ -10,4 +10,4 @@ license = "MIT"
 aes-gcm = "0.10"
 rand = "0.8"
 base64 = "0.23"
-keyring = "4"
+keyring = { version = "5.0.0-alpha.2", default-features = false, features = ["keychain", "windows", "android", "keyutils"] }

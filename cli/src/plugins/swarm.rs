@@ -69,29 +69,6 @@ pub const MODELS: &[(&str, &str)] = &[
     (blablador_models::DEFAULT_MODEL, "the default: research, long documents and broad reading, writing, and general work"),
 ];
 
-/// The models a member tries in order: the one asked for (deepseek at HZDR when none is), then the aliases that
-/// suit its job, so a model that is down or out of quota hands the work on instead of stopping it.
-pub fn models_for(name: &str, mode: &str, asked: Option<&str>) -> Vec<String> {
-    let by_role: &[&str] = if name == "verifier" || group(name) == Some("verifier") {
-        &["alias-large", "alias-huge", "alias-code", "alias-fast"]
-    } else if mode == "plan" {
-        &["alias-large", "alias-code", "alias-huge", "alias-fast"]
-    } else {
-        &["alias-code", "alias-large", "alias-huge", "alias-fast"]
-    };
-    let mut chain = vec![asked.unwrap_or(blablador_models::DEFAULT_MODEL).to_string()];
-    if asked.is_some() {
-        chain.push(blablador_models::DEFAULT_MODEL.to_string());
-    }
-    for m in by_role {
-        if !chain.iter().any(|c| c == m) {
-            chain.push(m.to_string());
-        }
-    }
-    chain.dedup();
-    chain
-}
-
 const MEMBER_GUIDE: &str = "You are an agent of a team working on one task. The team's board is public: the planner, every \
 other agent and the user read it. Post with board_post: facts other units need, each with its evidence (a file and line as \
 path:line, an artifact path, or a check the team recorded); a question to @planner; or, at the end, your handoff. Anything \
@@ -349,11 +326,92 @@ fn to_schema() -> Value {
 
 /// How long a helper started by the `agent` tool may run.
 const TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// Default model-request limit for a helper started by the `agent` tool.
+pub const DEFAULT_SUBAGENT_MAX_TURNS: usize = 200;
+/// A helper report longer than this is written to a file and only a preview is delivered.
+pub const REPORT_FILE_OVER: usize = 1_500;
+/// How much of a long report the parent's context gets.
+pub const REPORT_PREVIEW_CHARS: usize = 512;
 
-const AGENT_GUIDE: &str = "The agent tool hands a self-contained job to a fresh copy of you with its own context: a helper. Write \
-the prompt as a full brief: the goal, what you already know, where to look, and what to report back. Don't use it for a single file read or a \
-quick command, and if the answer will be long tell it to write an artifact and report the path. Kind explore is read-only and several in \
-one reply run at the same time; kind general may edit files. Your own context stays small either way.";
+/// The helper turn limit from `BLA_SUBAGENT_MAX_TURNS`, default 200; invalid or zero falls back to the default.
+pub fn subagent_max_turns(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS)
+}
+
+/// Whether an answer is long enough to live in its own file rather than in the parent's context.
+pub fn report_file_needed(answer: &str) -> bool {
+    answer.chars().count() > REPORT_FILE_OVER
+}
+
+/// The preview delivered for a long report.
+pub fn report_preview(answer: &str) -> String {
+    let mut preview: String = answer.chars().take(REPORT_PREVIEW_CHARS).collect();
+    if answer.chars().count() > REPORT_PREVIEW_CHARS {
+        preview.push('…');
+    }
+    preview
+}
+
+/// The environment a helper runs with: its own turn budget from BLA_SUBAGENT_MAX_TURNS.
+pub fn subagent_env() -> Vec<(String, String)> {
+    vec![("BLA_MAX_STEPS".to_string(), subagent_max_turns(std::env::var("BLA_SUBAGENT_MAX_TURNS").ok().as_deref()).to_string())]
+}
+
+/// Delivers a helper's report to its parent: a long answer goes to the helper's output file and only a preview
+/// and the path reach the parent's context.
+pub fn deliver_report(parent: &str, agent_id: &str, told: &str, header: &str, full: &str, answer_for_preview: &str, outside: bool) {
+    let note = if report_file_needed(answer_for_preview) {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let path = crate::registry::output_of(agent_id).with_file_name(format!("output-{stamp}-{}.txt", crate::util::random_hex(4)));
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(&path, full.as_bytes()).is_ok() {
+            format!("{header}\n\n{}\n\n[full report: {}]", report_preview(answer_for_preview), path.display())
+        } else {
+            full.to_string()
+        }
+    } else {
+        full.to_string()
+    };
+    let _ = crate::registry::deliver(parent, agent_id, told, note.trim(), outside);
+}
+/// The share of that time after which the helper is asked to wrap up, so a hard stop does not throw away
+/// everything it learned. 0.6 leaves it time to finish the step in flight and write a report.
+const SOFT_TIMEOUT_RATIO: f64 = 0.6;
+
+/// The helper's time limit, overridable with BLA_SUBAGENT_TIMEOUT_MS for a longer or shorter job.
+fn subagent_timeout() -> Duration {
+    std::env::var("BLA_SUBAGENT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(TIMEOUT)
+}
+
+/// What a helper is told when its wall-clock budget is nearly spent, injected through its mailbox between steps.
+pub fn soft_deadline_note(remaining: Duration) -> String {
+    format!(
+        "[harness] Time check: about {}s of your wall-clock budget remain. When it runs out this run is stopped and \
+         anything you have not written down is lost — including work you have already done.\n\nStop starting new work \
+         now. Finish only the step already in flight, then write your final report from what you have: what you did, \
+         what you established and with what evidence, and explicitly which parts you could not finish and why.",
+        remaining.as_secs()
+    )
+}
+
+const AGENT_GUIDE: &str = "The agent tool hands a self-contained job to a fresh copy of you with its own context: a helper. A fresh \
+agent costs more than it looks: it knows only your brief, you see only its report, and both handoffs drop detail — its \
+mistakes come back in the same confident register as its findings. Do the work yourself when it is a handful of tool calls or a \
+lookup you already know; when in doubt, don't spawn. Write the prompt as a full brief: the goal, what you already know, where to \
+look, and what to report back; a slice is one question (explore) or one scoped change or read-only review with a done-condition \
+(general), and never 'based on your findings, implement it'. Don't use it for a single file read or a quick command, and if the \
+answer will be long tell it to write an artifact and report the path. Explore is for read-only search — not code review, audit or \
+open-ended analysis; for an independent read-only review use general with the code and the question, not your conclusion. Never \
+use general for pure exploration. Trust but verify: a report says what the helper intended, not necessarily what it did, so check \
+the actual changes before reporting the work as done. Kind explore is read-only and several in one reply run at the same time; \
+kind general may edit files. Your own context stays small either way.";
 
 /// `/agents`: the types there are, what each may do and see, and where each comes from — a file that would not
 /// load is named with the reason, since otherwise a type the user wrote simply never appears.
@@ -397,8 +455,13 @@ impl Tool for AgentTool {
          general may edit files). It runs in the background and this returns at once with a job id, so you and the user can \
          carry on: bash_output reads what it has said so far, bash_kill stops it, /jobs shows it. There is no waiting for \
          one — when it finishes, its answer arrives as a message to you, so start it, get on with something else, and read \
-         the answer when it comes. For a team of agents on one job, team_start — only after the user typed /swarm in \
-         this conversation; asked in other words, tell them to type /swarm with the task."
+         the answer when it comes. Use it for a bounded slice you will integrate, not as a stand-in for the user's request: \
+         the brief must stand alone (goal, paths, what done looks like), and if the change is not yet specifiable, explore \
+         first. Do not use it to read a known file or search a known symbol — read, grep and glob are faster. Explore is \
+         for read-only search, not code review or audit; a scoped change or an independent read-only review goes to \
+         general. Trust but verify a helper's report against the actual changes. For a team of agents on one job, \
+         team_start — only after the user typed /swarm in this conversation; asked in other words, tell them to type \
+         /swarm with the task."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -447,7 +510,7 @@ impl Tool for AgentTool {
         // An agent is a background job like any other. It is put in the table whichever way it was asked for,
         // so /jobs shows it while it works, bash_output reads what it has said so far, and bash_kill stops it.
         // Waiting for it is then a choice the caller makes, not something the shape of the code forces.
-        let (cwd, prompt_text) = (ctx.cwd.to_path_buf(), prompt.to_string());
+        let (cwd, prompt_text) = (ctx.root.to_path_buf(), prompt.to_string());
         let agent_id = id.clone();
         let watching = handle.clone();
         // Nobody waits on the far end any more; the sender is kept so the closure's shape is unchanged and
@@ -464,6 +527,25 @@ impl Tool for AgentTool {
         // Who to give the answer to when it is ready, and what to call it when doing so.
         let for_whom = crate::registry::self_id();
         let told = described.to_string();
+        let timeout = subagent_timeout();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timer_finished = finished.clone();
+        let timer_id = agent_id.clone();
+        // Ask the helper to wrap up before its hard stop, through the same mailbox any other agent uses; the
+        // hard stop throws away everything not yet written down, so the report has to come first.
+        std::thread::spawn(move || {
+            let soft = Duration::from_secs_f64(timeout.as_secs_f64() * SOFT_TIMEOUT_RATIO);
+            let start = Instant::now();
+            while start.elapsed() < soft {
+                if timer_finished.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if !timer_finished.load(Ordering::Relaxed) {
+                let _ = crate::registry::deliver(&timer_id, "harness", "harness", &soft_deadline_note(timeout.saturating_sub(soft)), false);
+            }
+        });
         let job = crate::jobs::table().start_work(described, prompt, Some(id.clone()), crate::jobs::Sort::Agent, move |stop, say| {
             let spec = crate::child::Spec {
                 prompt: &prompt_text,
@@ -473,8 +555,8 @@ impl Tool for AgentTool {
                 // One job, one answer: a subagent keeps no conversation to come back to.
                 resume: None,
                 system: None,
-                env: Vec::new(),
-                timeout: TIMEOUT,
+                env: subagent_env(),
+                timeout,
                 log: crate::registry::log_of(&agent_id),
                 quiet: false,
             };
@@ -513,14 +595,22 @@ impl Tool for AgentTool {
             // result that gets forgotten. It goes to the mailbox of whoever started it: durable, survives a
             // restart, and arrives in the conversation as an envelope like any other message.
             if let Some(parent) = &for_whom {
-                let note = match (&stopped, outcome.answer.trim().is_empty()) {
-                    (Some(why), _) => format!("Agent @{told} was {why}. {}", outcome.answer.trim()),
-                    (None, true) => format!("Agent @{told} finished without an answer. {}", outcome.errors.last().cloned().unwrap_or_default()),
-                    (None, false) => format!("Agent @{told} finished {}:\n\n{}", outcome.tally(), outcome.answer.trim()),
+                let answer = outcome.answer.trim();
+                let (header, full) = match (&stopped, answer.is_empty()) {
+                    (Some(why), _) => (format!("Agent @{told} was {why}."), format!("Agent @{told} was {why}. {answer}")),
+                    (None, true) => (
+                        format!("Agent @{told} finished without an answer."),
+                        format!("Agent @{told} finished without an answer. {}", outcome.errors.last().cloned().unwrap_or_default()),
+                    ),
+                    (None, false) => (
+                        format!("Agent @{told} finished {}.", outcome.tally()),
+                        format!("Agent @{told} finished {}:\n\n{answer}", outcome.tally()),
+                    ),
                 };
-                let _ = crate::registry::deliver(parent, &agent_id, &told, note.trim(), outcome.outside);
+                deliver_report(parent, &agent_id, &told, &header, &full, answer, outcome.outside);
             }
             let _ = done.send((outcome, session, stopped));
+            finished.store(true, Ordering::Relaxed);
             how
         });
 
@@ -857,6 +947,9 @@ impl Tool for TeamStart {
         if crate::util::json() {
             return ToolOutput::err("A team runs in the terminal: the user can start one with /swarm in bla there.");
         }
+        if crate::ssh::active().is_some() {
+            return ToolOutput::err("A team works in copies of a project on this computer, not over SSH. Do the task yourself, with helpers if they help.");
+        }
         // The user's typed /swarm is what opens this, not the model's judgment.
         if !crate::team::team_allowed(&crate::plugins::skills::gate_key("")) {
             return ToolOutput::err(if self.auto {
@@ -1055,7 +1148,7 @@ mod tests {
     #[test]
     fn team_start_auto_opens_one_team_for_each_message() {
         let cwd = std::env::temp_dir();
-        let session = |id| Session { id, cwd: &cwd, interactive: true, measured: None, measured_at: 0 };
+        let session = |id| Session { id, cwd: &cwd, shell_cwd: &cwd, interactive: true, measured: None, measured_at: 0, window: None };
         let user = Swarm::new("m", 8, 3, &cwd, false, None);
         user.user_prompt(&session("s-teamstart-user"), &mut String::new()).unwrap();
         assert!(!crate::team::team_allowed(&crate::plugins::skills::gate_key("s-teamstart-user")), "user: a message opens nothing");
@@ -1106,10 +1199,6 @@ mod tests {
         assert!(!p("parser", &["all"]).for_member("parser"), "not its own post");
         assert_eq!(group("api-tests"), None);
         assert_eq!(group("verifier-1"), Some("verifier"));
-        let d = blablador_models::DEFAULT_MODEL;
-        assert_eq!(models_for("verifier-2", "yolo", None), [d, "alias-large", "alias-huge", "alias-code", "alias-fast"]);
-        assert_eq!(models_for("scout", "plan", None)[..2], [d, "alias-large"]);
-        assert_eq!(models_for("parser", "accept-edits", Some("alias-huge")), ["alias-huge", d, "alias-code", "alias-large", "alias-fast"]);
     }
 
     #[test]
@@ -1286,7 +1375,7 @@ mod tests {
         assert!(!worker.prompt.to_lowercase().contains("planner") && !worker.prompt.contains("board"), "{}", worker.prompt);
         // A post to @planner is refused, alone or among others; a fact with its evidence still goes on the board.
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let ctx = ToolCtx { cwd: &dir, cancel: &cancel };
+        let ctx = ToolCtx { cwd: &dir, root: &dir, cancel: &cancel, interactive: false };
         let asked = post.run(&json!({"to": ["planner"], "text": "which file is mine?"}), &ctx);
         assert!(asked.is_error && asked.content.contains("no planner"), "{}", asked.content);
         assert!(post.run(&json!({"to": ["b", "planner"], "text": "handoff: done, see src/a.rs:1"}), &ctx).is_error);
@@ -1326,5 +1415,25 @@ mod tests {
         assert_eq!(type_for(&json!({}), cwd, false, None).unwrap().name, "explore");
         assert_eq!(type_for(&json!({"kind": "general"}), cwd, false, Some(Mode::Plan)).unwrap().mode, "plan");
         assert!(type_for(&json!({"kind": "nonesuch"}), cwd, false, None).unwrap_err().contains("/agents"));
+    }
+}
+
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn long_reports_get_a_preview_and_a_file() {
+        let short = "done";
+        assert!(!report_file_needed(short));
+        let long = "x".repeat(REPORT_FILE_OVER + 10);
+        assert!(report_file_needed(&long));
+        let preview = report_preview(&long);
+        assert_eq!(preview.chars().count(), REPORT_PREVIEW_CHARS + 1, "512 chars plus the ellipsis");
+        assert!(preview.ends_with('…'));
+        assert_eq!(subagent_max_turns(Some("50")), 50);
+        assert_eq!(subagent_max_turns(Some("0")), DEFAULT_SUBAGENT_MAX_TURNS);
+        assert_eq!(subagent_max_turns(None), DEFAULT_SUBAGENT_MAX_TURNS);
     }
 }

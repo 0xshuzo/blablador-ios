@@ -10,16 +10,21 @@
 | `-e, --effort LEVEL` | thinking: off, low, medium, high, max |
 | `-s, --system TEXT` | extra instructions |
 | `-t, --thinking` | show the thinking in one-shot mode (a chat always shows it, dimmed) |
-| `-c` / `-r [ID, name or search terms]` | Continue the last session here, or resume by ID or exact name. `bla -r` opens a picker of this project's sessions; `--all` shows every project. In the picker Ctrl+A toggles all projects, Ctrl+B filters by Git branch, Ctrl+P previews, Ctrl+R renames and Ctrl+D deletes after a second Ctrl+D. On Mac it also lists [app chats](../../docs/architecture/storage.md#interactive-cli-history-on-mac). |
+| `-c, --continue` / `-r, --resume [ID, name or search terms]` | Continue the last session here, or resume by ID (its first 8 characters are enough) or exact name. `bla -r` opens a picker of this project's sessions; `--all` shows every project. In the picker Ctrl+A toggles all projects, Ctrl+B filters by Git branch, Ctrl+P previews, Ctrl+R renames and Ctrl+D deletes after a second Ctrl+D. On Mac it also lists [app chats](../../docs/architecture/storage.md#interactive-cli-history-on-mac). |
+| `--ssh HOST[:PATH]` | [work on another machine](#working-on-another-machine): the chat stays here, files and commands are there |
 | `--mode MODE` | default, careful, plan, yolo |
 | `-y, --yes` | approve everything that would ask |
 | `--no-tools` | just answer |
 | `--no-plugin NAME` | turn a plugin off for this run |
 | `--json` | events as JSON lines: text, thinking, tool_start, tool_end, usage, error. With nobody to ask, a command that needs approval is refused (`denied`); with `BLA_JSON_APPROVALS=1` bla sends `approval` and reads one line on stdin: `yes`, `always` or `no` (how the apps' remaining `--json` jobs ask the user) |
 | `--quiet` | no update of bla at the start of a chat |
+| `--no-keyring` | never ask the system keyring; [what that means for the key](configuration.md#the-api-key-and-where-it-lives) |
 | `-l, --models` | list the models |
-| `-v, --version` | the version, and whether a newer one is out (fast: it uses an answer less than six hours old) |
+| `-v, --version` | the version, and whether a newer one is out (fast: a newer version it found is remembered for six hours, "you have the latest" for five minutes) |
 | `--update` | install a newer bla now (same as `bla update`) |
+| `-h, --help` | the options and shell commands |
+
+Formulas the model writes in LaTeX are shown as readable text: `\frac{a}{b}` as a fraction, `\alpha` as α.
 
 In one-shot mode only the answer goes to stdout; tool lines and questions go to stderr, so `bla … > file` works.
 
@@ -30,7 +35,8 @@ In one-shot mode only the answer goes to stdout; tool lines and questions go to 
 | Move through the transcript | Mouse wheel, scroll bar or Page Up and Page Down |
 | Select and copy | Drag over text |
 | Expand a tool call or thinking | Click it, or use Ctrl-O for all |
-| Complete a path | Type `@` and part of the path, then Tab |
+| Complete a path | Type `@` and part of the path, or any path with a `/`, then Tab |
+| Open a web link | Click it, in an answer or in a tool's output |
 | Insert a newline | Shift-Enter or a backslash followed by Enter |
 | Recall an earlier message | Up or Down |
 | Move by a word | Option-Left/Right, Ctrl-Left/Right or Alt-b/f |
@@ -57,7 +63,7 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | --- | --- |
 | Start fresh or return to a conversation | `/new`, `/resume` (a picker, or `/resume ID`); `bla sessions` prints the list for scripts, `bla sessions --delete ID…` or `--delete-all` removes saved sessions |
 | Name the session | A new chat is named from its first message by a fast model (`titleModel`, `alias-fast` on Blablador), shown on the input box at once. `/rename NAME` names it yourself, `/rename --reset` goes back to the first message |
-| Go back and try another way | `/tree` shows every branch of the session, the current one first. ↑/↓ move, ←/→ page, Ctrl+←/→ (or Alt+←/→, Option+←/→ on a Mac) step through your messages and branch starts and fold a branch, Enter carries on from the chosen point (a message of yours comes back into the message box to edit and send as a new branch), Ctrl+X copies, Shift+L labels a point, Shift+T shows when, typing searches, Ctrl+D/T/U/L/A filter (default, no tools, your messages, labelled, everything) and Ctrl+O cycles them. Nothing is deleted: every branch stays in the session's log |
+| Go back and try another way | `/tree` shows every branch of the session, the current one first. ↑/↓ move, ←/→ page, Ctrl+←/→ (or Alt+←/→, Option+←/→ on a Mac) step through your messages and branch starts and fold a branch, Enter carries on from the chosen point (a message of yours comes back into the message box to edit and send as a new branch), Ctrl+X copies, Shift+L labels a point, Shift+T shows when, typing searches, Ctrl+D/T/U/L/A filter (default, no tools, your messages, labelled, everything) and Ctrl+O cycles them. Nothing is deleted: every branch stays in the session's log. When bla changed files since that point, it asks [what should go back](#going-back): the chat, the files or both |
 | See where the session stands | `/status` (session ID, agent ID, model, context and permissions, and on Blablador's own endpoint the account's group, such as internal or external, which sets each model's requests a minute), `/context` (how full the window is) |
 | See or change settings | `/config` — each setting and which file it came from; `/autocompact` opens the window size directly |
 | See what has been spent | `/usage` (this session, and the rate limits bla has run into), `/stats` (a calendar of active days, and tokens a day by model) |
@@ -67,10 +73,12 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | View or change approval settings | Shift+Tab cycles the mode, shown under the input box; `/yolo` asks nothing. See [permissions](configuration.md#permissions). |
 | Inspect the agent | `/tools`, `/plugins` (packages, plugins, skills and recipes, agent types, MCP servers, hooks; `/skills`, `/agents` and `/mcp` open their tab), `/memory` |
 | Install and remove | `/plugins install SOURCE` (a GitHub owner/repo, a git URL or a folder; shown and asked first), `/plugins uninstall NAME`, `/plugins update NAME` (its new commits and what they add are shown and asked first) |
-| Start a task and check its plan | `/goal TEXT`, `/plan`, `/goal clear` |
+| Start a task and check its plan | `/goal TEXT`, `/plan`, `/tasks`, `/goal clear` |
 | Put a team or a recipe on a task | `/skills` lists skills and recipes; `/NAME TASK` runs one, `/a /b TASK` several; add `/swarm` to ask for a team (`/swarm TASK`, `/review /swarm TASK`); `/jobs` shows a team and `k` stops it; `/agents` lists the agent types. See [teams](plugins.md#teams) and [recipes](plugins.md#recipes) |
 | Ask the Clef decision model | `/decide`, then follow the prompts. Press Enter on an empty line to finish. |
-| Restore files changed by the last turn | `/undo` for checkpointed edits |
+| See what changed in the project | `/diff`, or `/diff PATH` for [one file or folder](#seeing-what-changed) |
+| Go back one step | `/undo` takes back your last message and, if you like, [what bla changed in the files](#going-back) since |
+| Try something else without losing this | `/fork [NAME]` carries on in a copy of the conversation. The original stays as it is, under `/resume` |
 | Summarize older messages | `/compact` |
 | Ask something on the side | `/btw QUESTION` — answered from the conversation, and kept out of it, so it costs nothing later |
 | Report a problem or suggest something | `/feedback` opens a GitHub issue with your version and platform filled in |
@@ -101,6 +109,45 @@ set (the model, endpoint, rules, plugins, environment and the files settings com
 `/context` prints its page instead of opening a window, so it can be used in a script without anything
 waiting for a key.
 
+### Seeing what changed
+
+`/diff` shows what is different in the project since the last commit, whoever changed it: a list of the files with the lines
+added and removed, then the changes. Files that Git does not know yet are included, ignored ones are not. `/diff PATH` shows
+one file or folder.
+
+It needs a Git repository, and it only looks: nothing is staged. A long result shows its first 500 lines, and a file over
+5 MB is named but not shown. What it shows does not go to the model.
+
+### Going back
+
+`/tree` and `/undo` go back in the conversation. When bla changed files after that point, it lists them and asks whether to
+put back the chat and the files, only the chat, or only the files. Going forward again in `/tree` brings the changes back.
+
+- In a Git project this covers whatever bla's tools and commands did to files that Git does not ignore. Elsewhere it covers
+  the files bla's own `write` and `edit` changed.
+- What you changed yourself stays. When you changed a file after bla did, bla names it before you decide.
+- Not covered: files over 10 MB, files outside the project, and what helpers and teams changed. Effects outside the files,
+  such as a sent request or a pushed commit, cannot be taken back.
+- It works after a restart too. bla keeps the earlier versions in `~/.bla/snapshots/`, not in your repository, and drops them
+  30 days after the last change or when you delete the session. Without `git`, `/undo` puts back only the last edits made
+  with bla's own tools, and only until bla closes.
+
+### When bla asks you something
+
+The question appears above the input box. Press the number of an answer, or move with ↑↓ and press Enter. Typing words
+answers in your own. When the question allows several answers, Space or a number picks each and Enter sends them. Esc leaves
+the decision to bla.
+
+In the interactive chat, if you don't answer within five minutes ([`questionWait`](configuration.md#settings-and-trust)), bla goes on with work that
+does not depend on it. The question stays open, and your answer still reaches bla whenever you give it. bla marks a question
+it must have an answer to: it never guesses that one, and leaves the part that needs it until you reply. Each key you press in
+the box starts the time again. Permission prompts always wait for you.
+
+### When bla was cut off
+
+If bla crashes or its terminal is closed in the middle of an answer, the conversation is kept. Open it again with `bla -c`
+or `/resume`, and bla asks whether to carry on where it stopped.
+
 ### While the agent works
 
 Enter queues a message for the next turn. Up in an empty input takes the last queued message back for
@@ -119,6 +166,29 @@ running, a command carries on after bla closes, its output is kept, and the next
 Ctrl-C all quit the same way, even during a turn: the turn is stopped, and if it has not stopped within 10
 seconds its jobs, agents and teams are stopped and bla exits. A terminal that goes away stops them too, since
 nobody is left to answer. For agents, teams and what else can run asynchronously see [agents](plugins.md#agents).
+
+## Working on another machine
+
+```sh
+bla --ssh me@cluster.example.org:projects/simulation
+```
+
+The chat, your settings and the API key stay on this computer. bla reads, edits and searches files on the other machine, and
+runs commands there. Nothing is installed there: it needs only a POSIX shell. `HOST` is whatever `ssh HOST` accepts, so
+names, keys and jump hosts from `~/.ssh/config` work. `PATH` starts at your home folder there.
+
+- **Signing in.** Your own `ssh` connects before the chat opens, and asks for a password or a one-time code if it needs
+  one. bla never sees it. Later steps share that connection (on Windows, each step signs in again, so use a key). If it is
+  lost, `/ssh` connects again.
+- **Permissions.** It starts in careful mode, because bla cannot see from here whether a command there would overwrite
+  something. `--mode default` changes that. Approvals you give with **Always** count for that machine and folder only. A
+  file inside the project is not written when a link leads it out of the project.
+- **Commands** run in a login shell, so a cluster's `module` works. Stopping one stops it there too, and so does losing the
+  connection. Put long work into the machine's own job scheduler.
+- **Coming back.** `bla --ssh HOST:PATH -c` continues the last conversation there, and `bla -r ID` connects by itself.
+- **Not available:** files in `/tree` and `/undo` (the chat still goes back), teams, audits, the Lean tools, and completing
+  file names. The project's `AGENTS.md` is read as notes. Its `.bla` settings are not used. Hooks and connected servers run
+  on this computer.
 
 ## Voice
 
@@ -181,8 +251,8 @@ add it if it was you. Start it without a list and it refuses to start at all. An
 in the terminal asks in the chat — the command is shown and nothing runs until an allowed chat replies
 `yes`, `always` or `no`, and after ten minutes with no answer it is a no.
 
-In the chat: `/new` forgets the conversation, `/speak` turns reading aloud on and off, `/whoami` gives
-the chat id, `/help` lists them. Each chat keeps its own conversation. Ctrl-C stops the bridge.
+In the chat: `/new` forgets the conversation, `/yolo` stops asking for permission and `/safe` asks again,
+`/speak` turns reading aloud on and off, `/whoami` gives the chat id, `/help` lists them. Each chat keeps its own conversation. Ctrl-C stops the bridge.
 
 `BLA_TELEGRAM_API` points it at a bot API server of your own instead of Telegram's.
 

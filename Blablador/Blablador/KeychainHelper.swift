@@ -44,6 +44,48 @@ enum KeychainHelper {
         // hundred times better than a key that is gone, and the next save updates in place.
         if Keychain.update(attributes) != errSecSuccess { _ = Keychain.add(attributes) }
     }
+
+    static func isNotFound(_ status: OSStatus) -> Bool {
+        status == errSecItemNotFound
+    }
+
+    /// Reads a security-decision value from the data-protection keychain only (no login-keychain fallback).
+    static func readProtected(_ account: String) -> (status: OSStatus, value: String?) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        let (status, data) = Keychain.copyProtected(query)
+        guard status == errSecSuccess else { return (status, nil) }
+        return (status, data.flatMap { String(data: $0, encoding: .utf8) })
+    }
+
+    /// Writes a security-decision value to the data-protection keychain only; empty removes it.
+    static func saveProtected(_ value: String, for account: String) -> OSStatus {
+        var attributes: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        guard !value.isEmpty else { return Keychain.deleteProtected(attributes) }
+        attributes[kSecValueData as String] = Data(value.utf8)
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let update = Keychain.updateProtected(attributes)
+        if update == errSecSuccess || update != errSecItemNotFound { return update }
+        return Keychain.addProtected(attributes)
+    }
+
+    static func deleteProtected(_ account: String) -> OSStatus {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        return Keychain.deleteProtected(query)
+    }
 }
 
 /// SecItem calls that, on the Mac, use the data protection keychain (the iOS-style one, shared through the app
@@ -60,7 +102,9 @@ enum KeychainHelper {
 /// app then stopped seeing its own key and its storage key — "no API key, no chats" — without losing a byte.
 enum Keychain {
 #if os(macOS)
-    private static let accessGroup = "4Q84Z7RZ3Z.de.fz-juelich.blablador"
+    static let accessGroup = "4Q84Z7RZ3Z.de.fz-juelich.blablador.keychain"
+    /// The App Group identifier older versions used as their keychain access group.
+    static let legacyAccessGroup = "4Q84Z7RZ3Z.de.fz-juelich.blablador"
 
     /// Entries of a test process, which has no keychain of its own; guarded, as tests read it from several threads.
     private static let memory = NSLock()
@@ -90,11 +134,26 @@ enum Keychain {
         return name == self.name(query)
     }
 
-    private static func modern(_ query: [String: Any]) -> [String: Any] {
+    private static func modern(_ query: [String: Any], group: String? = nil) -> [String: Any] {
         var query = query
         query[kSecUseDataProtectionKeychain as String] = true
-        query[kSecAttrAccessGroup as String] = accessGroup
+        query[kSecAttrAccessGroup as String] = group ?? accessGroup
         return query
+    }
+
+    /// Moves an item into the app's current access group: add first, delete the old copy only after success.
+    @discardableResult
+    private static func migrate(_ query: [String: Any], data: Data, accessible: CFString, from group: String) -> Bool {
+        var attributes = modern(query, group: accessGroup)
+        for key in [kSecReturnData, kSecMatchLimit] { attributes.removeValue(forKey: key as String) }
+        attributes[kSecValueData as String] = data
+        attributes[kSecAttrAccessible as String] = accessible
+        let added = SecItemAdd(attributes as CFDictionary, nil)
+        guard added == errSecSuccess || added == errSecDuplicateItem else { return false }
+        var old = modern(query, group: group)
+        for key in [kSecReturnData, kSecMatchLimit] { old.removeValue(forKey: key as String) }
+        SecItemDelete(old as CFDictionary)
+        return true
     }
 #endif
 
@@ -108,11 +167,20 @@ enum Keychain {
             return (data != nil ? errSecSuccess : errSecItemNotFound, data)
         }
         let status = SecItemCopyMatching(modern(query) as CFDictionary, &item)
+        if status == errSecSuccess { return (status, item as? Data) }
         if status != errSecItemNotFound && status != errSecMissingEntitlement { return (status, item as? Data) }
+        // An item from the older data protection group (the App Group identifier).
+        item = nil
+        let oldGroup = SecItemCopyMatching(modern(query, group: legacyAccessGroup) as CFDictionary, &item)
+        if oldGroup == errSecSuccess, let data = item as? Data {
+            migrate(query, data: data, accessible: accessible, from: legacyAccessGroup)
+            return (oldGroup, data)
+        }
+        if oldGroup != errSecItemNotFound && oldGroup != errSecMissingEntitlement { return (oldGroup, item as? Data) }
         // No entitlement this moment (or no item yet): the file-based keychain, where older versions kept things.
         item = nil
         let legacy = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecItemNotFound, legacy == errSecSuccess, let data = item as? Data {
+        if legacy == errSecSuccess, let data = item as? Data {
             var attributes = modern(query)
             for key in [kSecReturnData, kSecMatchLimit] { attributes.removeValue(forKey: key as String) }
             attributes[kSecValueData as String] = data
@@ -136,8 +204,9 @@ enum Keychain {
         guard useKeychain else {
             guard let data = attributes[kSecValueData as String] as? Data else { return errSecParam }
             memory.lock()
+            defer { memory.unlock() }
+            if memoryItems[name(attributes)] != nil { return errSecDuplicateItem }
             memoryItems[name(attributes)] = data
-            memory.unlock()
             return errSecSuccess
         }
         let status = SecItemAdd(modern(attributes) as CFDictionary, nil)
@@ -167,7 +236,30 @@ enum Keychain {
             return errSecSuccess
         }
         let status = SecItemUpdate(modern(lookup) as CFDictionary, changes as CFDictionary)
+        if status == errSecSuccess {
+            // A stale item in the old group must not shadow the current one.
+            SecItemDelete(modern(lookup, group: legacyAccessGroup) as CFDictionary)
+            return status
+        }
         if status != errSecItemNotFound && status != errSecMissingEntitlement { return status }
+        // An item in the older data protection group: move the updated value to the current group.
+        var oldRead = modern(lookup, group: legacyAccessGroup)
+        oldRead[kSecReturnData as String] = true
+        oldRead[kSecMatchLimit as String] = kSecMatchLimitOne
+        var oldItem: CFTypeRef?
+        if SecItemCopyMatching(oldRead as CFDictionary, &oldItem) == errSecSuccess, let oldData = oldItem as? Data {
+            var attributes = lookup
+            attributes[kSecValueData as String] = changes[kSecValueData as String] ?? oldData
+            if let accessible = changes[kSecAttrAccessible as String] { attributes[kSecAttrAccessible as String] = accessible }
+            let added = SecItemAdd(modern(attributes) as CFDictionary, nil)
+            if added == errSecDuplicateItem {
+                if SecItemUpdate(modern(lookup) as CFDictionary, changes as CFDictionary) != errSecSuccess { return added }
+            } else if added != errSecSuccess {
+                return added
+            }
+            SecItemDelete(modern(lookup, group: legacyAccessGroup) as CFDictionary)
+            return errSecSuccess
+        }
         // Not in the data protection keychain this moment: the item an older version left in the file keychain.
         return SecItemUpdate(lookup as CFDictionary, changes as CFDictionary)
 #else
@@ -184,8 +276,79 @@ enum Keychain {
             return
         }
         SecItemDelete(modern(query) as CFDictionary)
+        SecItemDelete(modern(query, group: legacyAccessGroup) as CFDictionary)
 #endif
         SecItemDelete(query as CFDictionary)
+    }
+
+    /// The data-protection keychain only: no fallback to, and no migration from, the file-based login keychain.
+    /// Used for security decisions (the CLI consent flag) that a same-user process could otherwise forge by
+    /// adding an ordinary login-keychain item.
+    static func copyProtected(_ query: [String: Any]) -> (status: OSStatus, data: Data?) {
+        var item: CFTypeRef?
+#if os(macOS)
+        guard useKeychain else {
+            memory.lock()
+            defer { memory.unlock() }
+            let data = memoryItems[name(query)]
+            return (data != nil ? errSecSuccess : errSecItemNotFound, data)
+        }
+        let status = SecItemCopyMatching(modern(query) as CFDictionary, &item)
+        return (status, item as? Data)
+#else
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
+#endif
+    }
+
+    static func addProtected(_ attributes: [String: Any]) -> OSStatus {
+#if os(macOS)
+        guard useKeychain else {
+            guard let data = attributes[kSecValueData as String] as? Data else { return errSecParam }
+            memory.lock()
+            memoryItems[name(attributes)] = data
+            memory.unlock()
+            return errSecSuccess
+        }
+        return SecItemAdd(modern(attributes) as CFDictionary, nil)
+#else
+        return SecItemAdd(attributes as CFDictionary, nil)
+#endif
+    }
+
+    static func updateProtected(_ attributes: [String: Any]) -> OSStatus {
+        var changes = attributes
+        var lookup = attributes
+        lookup.removeValue(forKey: kSecAttrAccessible as String)
+        lookup.removeValue(forKey: kSecValueData as String)
+#if os(macOS)
+        guard useKeychain else {
+            guard let data = attributes[kSecValueData as String] as? Data else { return errSecParam }
+            memory.lock()
+            defer { memory.unlock() }
+            guard memoryItems[name(lookup)] != nil else { return errSecItemNotFound }
+            memoryItems[name(lookup)] = data
+            return errSecSuccess
+        }
+        return SecItemUpdate(modern(lookup) as CFDictionary, changes as CFDictionary)
+#else
+        return SecItemUpdate(lookup as CFDictionary, changes as CFDictionary)
+#endif
+    }
+
+    static func deleteProtected(_ query: [String: Any]) -> OSStatus {
+#if os(macOS)
+        guard useKeychain else {
+            memory.lock()
+            defer { memory.unlock() }
+            let before = memoryItems.count
+            for key in memoryItems.keys where matches(key, query) { memoryItems.removeValue(forKey: key) }
+            return memoryItems.count < before ? errSecSuccess : errSecItemNotFound
+        }
+        return SecItemDelete(modern(query) as CFDictionary)
+#else
+        return SecItemDelete(query as CFDictionary)
+#endif
     }
 }
 
@@ -300,6 +463,8 @@ enum EncryptedStorage {
     static func removeDecryptedCopies() {
         try? FileManager.default.removeItem(at: decryptedDirectory)
         try? FileManager.default.removeItem(at: privateTemporary.appendingPathComponent("Exports"))
+        try? FileManager.default.removeItem(at: privateTemporary.appendingPathComponent("Shared"))
+        try? FileManager.default.removeItem(at: privateTemporary.appendingPathComponent("AgentOutput"))
     }
 
     static var decryptedDirectory: URL {
@@ -351,15 +516,25 @@ enum EncryptedStorage {
         let (status, data) = Keychain.copy(query(returnData: true), accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
         if status == errSecItemNotFound, let adopted = legacyKey() {
             // A key this app saved before it had an account of its own: keep the files it can still read.
-            store(adopted)
-            return adopted
+            if store(adopted, updateExisting: false) { return adopted }
+            return readValidStorageKey()
         }
         if status == errSecSuccess, let data, data.count == 32 { return SymmetricKey(data: data) }
         // Nothing usable under our account: make a new key, so saving works instead of failing quietly for good.
         // (Anything already saved is only readable with the key that is gone.)
         guard create, status == errSecSuccess || status == errSecItemNotFound else { return nil }
         let key = SymmetricKey(size: .bits256)
-        return store(key) ? key : nil
+        let replaceExisting = status == errSecSuccess
+        if store(key, updateExisting: replaceExisting) { return key }
+        if !replaceExisting, let existing = readValidStorageKey() { return existing }
+        return nil
+    }
+
+    /// Re-reads the storage key after a concurrent creator won the add race.
+    private static func readValidStorageKey() -> SymmetricKey? {
+        let (status, data) = Keychain.copy(query(returnData: true), accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
+        guard status == errSecSuccess, let data, data.count == 32 else { return nil }
+        return SymmetricKey(data: data)
     }
 
     /// The key in the old account, if it holds raw 32 bytes. A base64 value there is the desktop app's, not ours.
@@ -374,13 +549,14 @@ enum EncryptedStorage {
     /// Nothing is deleted before the new key is in place: an entry emptied by a write that could not land is the
     /// storage key gone, which asks no question — it makes every chat, memory and picture unreadable.
     @discardableResult
-    private static func store(_ key: SymmetricKey) -> Bool {
+    private static func store(_ key: SymmetricKey, updateExisting: Bool) -> Bool {
         var attributes = query(returnData: false)
         attributes.removeValue(forKey: kSecMatchLimit as String)
         attributes[kSecValueData as String] = key.withUnsafeBytes { Data($0) }
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        if Keychain.update(attributes) == errSecSuccess { return true }
-        // A key that could not be written leaves the entry as it was, so the files it opens stay readable.
+        // Compare-and-set: update only an entry we saw, otherwise add only. A duplicate add means another
+        // creator won the race; the caller re-reads that key instead of overwriting it.
+        if updateExisting { return Keychain.update(attributes) == errSecSuccess }
         return Keychain.add(attributes) == errSecSuccess
     }
 

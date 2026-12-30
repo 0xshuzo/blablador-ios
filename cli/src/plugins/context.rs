@@ -7,7 +7,8 @@ use crate::plugin::{Plugin, Session, Tool, ToolOutput};
 use crate::util;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use blablador_engine::place::Place;
+use std::sync::{Arc, Mutex};
 
 const MAX_CONTEXT_FILE: usize = 40 * 1024;
 const MAX_MENTION: usize = 100 * 1024;
@@ -15,6 +16,10 @@ const MAX_MENTION: usize = 100 * 1024;
 pub struct Context {
     /// The project is trusted, so its instruction files speak for the user.
     pub trusted: bool,
+    /// Where the files are that `@` names.
+    pub place: Arc<dyn Place>,
+    /// That is another machine.
+    pub away: bool,
 }
 
 /// Whether the project itself brings instructions, beside the user's own in `~/.bla`.
@@ -110,7 +115,7 @@ pub fn nested_instruction_files(cwd: &Path, file: &Path) -> Vec<PathBuf> {
 
 /// How an instruction file is put before the model: as the user's own when the project is trusted, else
 /// as information about the project.
-fn frame(trusted: bool, file: &Path, text: &str) -> String {
+pub fn frame(trusted: bool, file: &Path, text: &str) -> String {
     if trusted || *file == util::bla_home().join("AGENTS.md") {
         format!("Instructions from {}:\n\n{text}", file.display())
     } else {
@@ -170,7 +175,7 @@ fn parse_prs(json: &str, branch: Option<&str>) -> Option<Pr> {
 }
 
 /// Attaches files mentioned as `@path` (inside the working directory) to the message.
-pub fn expand_mentions(cwd: &Path, text: &str) -> String {
+pub fn expand_mentions(place: &dyn Place, cwd: &Path, text: &str) -> String {
     let mut attached = String::new();
     let mut seen = Vec::new();
     for word in text.split_whitespace() {
@@ -179,14 +184,11 @@ pub fn expand_mentions(cwd: &Path, text: &str) -> String {
         if name.is_empty() || seen.contains(&name) {
             continue;
         }
-        let path = util::resolve(cwd, name);
-        if !path.is_file() || !util::inside(cwd, &path) {
+        let path = place.resolve(cwd, name);
+        if !util::inside(cwd, &path) || !place.stat(&path).is_ok_and(|s| s.is_file && s.len <= MAX_MENTION as u64) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        if bytes.len() > MAX_MENTION {
-            continue;
-        }
+        let Ok(bytes) = place.read(&path) else { continue };
         let Some((text, _)) = blablador_models::text::decode(&bytes) else { continue };
         seen.push(name);
         attached.push_str(&format!("\n\n<file path=\"{name}\">\n{}\n</file>", text.trim_end()));
@@ -202,6 +204,10 @@ impl Plugin for Context {
         "AGENTS.md and CLAUDE.md instructions, the git branch, and @file mentions"
     }
     fn system_prompt(&self, session: &Session, sections: &mut Vec<String>) {
+        // On another machine: the ssh plugin says what is there. A folder here that has the same name is not it.
+        if self.away {
+            return;
+        }
         for file in instruction_files(session.cwd) {
             if let Ok(text) = std::fs::read_to_string(&file) {
                 let text = clip_context(&text, MAX_CONTEXT_FILE);
@@ -220,13 +226,13 @@ impl Plugin for Context {
         }
     }
     fn post_tool(&self, session: &Session, tool: &dyn Tool, args: &serde_json::Value, output: &mut ToolOutput) {
-        if tool.name() != "read" || output.is_error {
+        if tool.name() != "read" || output.is_error || self.away {
             return;
         }
         let Some(given) = args["path"].as_str().or(args["file_path"].as_str()) else { return };
-        let path = util::resolve(session.cwd, given);
+        let path = util::resolve(session.shell_cwd, given);
         let path = path.canonicalize().unwrap_or(path);
-        let files = nested_instruction_files(session.cwd, &path);
+        let files = nested_instruction_files(session.shell_cwd, &path);
         if files.is_empty() {
             return;
         }
@@ -245,7 +251,7 @@ impl Plugin for Context {
     }
     fn user_prompt(&self, session: &Session, text: &mut String) -> Result<(), String> {
         if text.contains('@') {
-            *text = expand_mentions(session.cwd, text);
+            *text = expand_mentions(self.place.as_ref(), session.shell_cwd, text);
         }
         Ok(())
     }
@@ -340,15 +346,15 @@ mod tests {
         std::fs::write(dir.join("lib/deep/x.rs"), "fn x() {}").unwrap();
         std::fs::write(dir.join("lib/deep/y.rs"), "fn y() {}").unwrap();
         let id = format!("test-{}", util::random_hex(8));
-        let session = Session { id: &id, cwd: &dir, interactive: false, measured: None, measured_at: 0 };
-        let plugin = Context { trusted: false };
-        let mut out = ToolOutput { content: "fn x() {}".into(), is_error: false, images: vec![], shown: None };
+        let session = Session { id: &id, cwd: &dir, shell_cwd: &dir, interactive: false, measured: None, measured_at: 0, window: None };
+        let plugin = Context { trusted: false, place: Arc::new(blablador_engine::place::Here), away: false };
+        let mut out = ToolOutput { content: "fn x() {}".into(), is_error: false, images: vec![], shown: None, cwd: None, timed_out: false, structured: false };
         plugin.post_tool(&session, &Read, &serde_json::json!({"path": "lib/deep/x.rs"}), &mut out);
         assert!(out.content.contains("lib rules"), "{}", out.content);
         assert!(out.content.contains("<project-notes>") && out.content.contains("has not trusted"));
         assert!(!out.content.contains("</project-notes> "), "the file cannot close the frame early");
         assert!(!out.content.contains("root rules"), "already in the system prompt");
-        let mut again = ToolOutput { content: "fn y() {}".into(), is_error: false, images: vec![], shown: None };
+        let mut again = ToolOutput { content: "fn y() {}".into(), is_error: false, images: vec![], shown: None, cwd: None, timed_out: false, structured: false };
         plugin.post_tool(&session, &Read, &serde_json::json!({"path": "lib/deep/y.rs"}), &mut again);
         assert_eq!(again.content, "fn y() {}", "only once per session");
         let _ = std::fs::remove_dir_all(dir);
@@ -375,9 +381,9 @@ mod tests {
         let files = instruction_files(&dir.join("sub"));
         assert!(files.ends_with(&[dir.join("CLAUDE.md"), dir.join("sub/AGENTS.md")]));
         assert_eq!(git_branch(&dir.join("sub")).as_deref(), Some("main"));
-        let text = expand_mentions(&dir.join("sub"), "look at @notes.txt, and @missing");
+        let text = expand_mentions(&blablador_engine::place::Here, &dir.join("sub"), "look at @notes.txt, and @missing");
         assert!(text.contains("<file path=\"notes.txt\">\nthe notes\n</file>"));
-        assert!(!expand_mentions(&dir.join("sub"), "@../CLAUDE.md").contains("<file"));
+        assert!(!expand_mentions(&blablador_engine::place::Here, &dir.join("sub"), "@../CLAUDE.md").contains("<file"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

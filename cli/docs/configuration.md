@@ -41,12 +41,18 @@ The key is looked up in this order, the first one that has it wins:
 2. The system keyring: macOS Keychain, GNOME Keyring/KWallet on Linux, Windows Credential Manager. The entry is
    service `de.fz-juelich.blablador`, account `apiKey` — on Windows its target name is
    `apiKey.de.fz-juelich.blablador`, visible under Control Panel → Credential Manager → Windows Credentials. The
-   desktop app writes the same entry, so the two share a key. `BLABLADOR_NO_KEYRING=1` skips it.
+   desktop app writes the same entry, so the two share a key. `BLABLADOR_NO_KEYRING=1` skips it, and so does
+   the `--no-keyring` option on the command line (before or after a subcommand, before `--`).
 3. The file `~/.bla/.apikey` (on Windows `%USERPROFILE%\.bla\.apikey`, and `BLA_HOME` moves `~/.bla`). On macOS
    and Linux it is created `0600`, so it is never readable by others, even briefly. It is the fallback for a keyring
    that rejects writes or silently drops them (the written key is read back to tell) — so a key can land here even
    where a keyring exists, and `bla login` says which place it saved to. On Windows the mode is a no-op: the file is
    protected only by the permissions it inherits in your profile.
+
+With `--no-keyring` (or `BLABLADOR_NO_KEYRING=1`) bla never asks the system keyring at all: the API key and the
+key that seals sessions, history and memories are kept in files under `~/.bla` instead. This is meant for
+development and machines whose keyring prompts for a password; anything sealed under the keyring's key cannot be
+opened without that key.
 
 `bla login` tries the key against the configured endpoint before saving it and prints how many chat models it sees;
 if the endpoint is down it says so and saves the key anyway. `bla logout` deletes both the keyring entry and the
@@ -60,7 +66,7 @@ in a command or shell history. Use the hidden prompt for manual entry.
 Default mode allows ordinary reads and edits inside the working directory. Many shell commands, including builds
 and tests, can run without a prompt. Careful mode asks before edits and commands other than read-only checks.
 Shift+Tab cycles default, careful and plan, and the line under the input box always shows the mode; yolo is on the
-way round only after `/yolo`. Use `/undo` for checkpointed file edits. It cannot reverse arbitrary shell effects.
+way round only after `/yolo`. Use `/undo` to [take back a step](terminal.md#going-back) and what it did to the project's files. Other effects of a command stay.
 
 After the chat has read something from outside, that text may be trying to steer the model. Outside means a web page,
 a search, an MCP server's answer, a download such as `curl`, or the `AGENTS.md` or `CLAUDE.md` of a project you have
@@ -127,25 +133,29 @@ Other safeguards:
 
 - **Read before change:** files have to be read before they are changed. If the content changed on disk since, a
   whole-file write is refused, and an edit goes ahead only when its old text still matches. Writes go through a temporary file and a rename, so a file is never half-written.
-- **`/undo`:** puts back the files the last turn changed (the checkpoints plugin).
+- **`/undo` and `/tree`:** put back [what bla changed in the project's files](terminal.md#going-back).
 - **Secrets:** the API key and the Telegram bot tokens never reach commands, hooks or plugins (they are removed
   from their environment) and the key is never sent over plain http except to this computer. Reading a file that
   holds credentials asks in every mode but yolo: the usual places (`.ssh`, `.aws`, `.netrc`, `.env`, `*.pem`,
   `*.key`…), bla's and the apps' own (`~/.bla/.apikey`, `telegram.json`, `mcp.json`, the desktop's `.apiKey` and
   `.storageKey`) and shell history, which holds every key ever typed at a prompt. A symlink is judged by where it
   leads, not by its name.
+- **Writing outside the project:** a shell redirection (`>`, `>>`) or `tee` to a file outside the project and the
+  temporary folder asks first.
+- **Commands over `ssh`:** `ssh HOST 'COMMAND'` is judged by the command it runs there. `squeue` runs, `rm -rf data` asks.
 - **Private files:** `~/.bla` (or `BLA_HOME`) is narrowed to `0700` at every start, so nothing in it is readable
   by other users, whatever its own mode. Sessions, the prompt history, `voice.log`, `telegram.json`, `mcp.json`
   and the key file are created `0600`, and an existing file is narrowed before it is written to (no effect on
   Windows, where the files inherit your profile's permissions). Sessions, the prompt history and the names `/rename` saves
-  are sealed with AES-256-GCM in the desktop app's `BLA1` format, under the same key (keyring entry `storageKey`, else `~/.bla/.storageKey`), so a file written by one is read by the other; session logs are sealed line by line. Without a usable key they are written as plain text rather than not at all. `bla sessions --delete ID…` or `--delete-all` removes them.
+  are sealed with AES-256-GCM in the desktop app's `BLA1` format, under the same key (keyring entry `storageKey`, else `~/.bla/.storageKey`), so a file written by one is read by the other; session logs and the logs of background jobs are sealed line by line. Without a usable key they are written as plain text rather than not at all. `bla sessions --delete ID…` or `--delete-all` removes them.
 - **Voice log:** with `BLA_VOICE_LOG=1`, `/voice` writes what was heard and said to `~/.bla/voice.log`, for
   looking into a turn that went wrong. It is off by default and starts again after 1 MB, keeping the previous
   one as `voice.log.1`.
 
 ## Settings and trust
 
-`~/.bla/settings.json`, then the project's `.bla/settings.json`. A repository you cloned shouldn't be able to run
+`~/.bla/settings.json`, then the project's `.bla/settings.json`. The environment variables `BLABLADOR_MODEL` and
+`BLABLADOR_ENDPOINT` win over both files, and `-m` wins over `BLABLADOR_MODEL`. A repository you cloned shouldn't be able to run
 code on your machine, so until you run `bla trust` in it, only its `model`, `effort` and its `deny`/`ask` rules
 are read. Its hooks, plugins, skills, agent types, recipes, allow rules and endpoint are ignored.
 Its `AGENTS.md` and `CLAUDE.md` reach the model as notes about the project, not as instructions.
@@ -165,13 +175,17 @@ the settings below that are lists rather than choices, are edited by hand.
 | `goalMaxSteps` | model requests for one message that works on a `/goal`, which settles it with `goal_status` rather than running out (1000) |
 | `autoCompact` | summarise the conversation before it outgrows the window (`true`) |
 | `autoCompactWindow` | the budget it may fill, in **tokens**, or `"auto"` to follow whichever model is in use (`"auto"`) |
-| `autoCompactRatio` | what `auto` means: this share of the model's own window, the rest being room for the system prompt, the tools and the reply (`0.75`). Old tool outputs are cleared first; the conversation is summarised only if that is not enough |
+| `autoCompactRatio` | what `auto` means: this share of the model's own window, the rest being room for the system prompt, the tools and the reply (`0.75`). The limit is lower when the model needs more room for its reply. Old tool outputs are cleared first; the conversation is summarised only if that is not enough |
 | `modelInPrompt` | tell the model which model it is, in the system prompt, again after each `/model` (`true`; `false` leaves the prompt as it was before) |
 | `onModelSwitch` | when a switch leaves the conversation too big for the new model: `"trunc"` drops the oldest messages, `"compact"` summarises them into one. Both say what they did, and the session log keeps everything either way (`"trunc"`) |
 | `maxAgents` | agents alive at once, this conversation included (8). The real governor is requests a minute, which is why this is a setting: many small fast workers and a couple of strong ones draw on different models' limits |
 | `maxAgentDepth` | how far agents may nest (3). 1 lets only this conversation start agents; 2 lets those start their own. `maxAgents` still caps how many are alive at once, however deep |
 | `teamStart` | who starts a team: `user` (only a typed `/swarm`, one team each time) or `auto` (the model may also start one team by itself for each message; the permission mode still asks first unless it is yolo) |
-| `toolGroups` | tool groups sent from the start of every session: `images`, `audio`, `models`, `lean`, `timers`, `messages`, `teams`, `artifacts`, `chats`, or `all`. Empty, the default: only the core tools; the rest come on when you type `/tools on NAME`, use a command that needs them (`/cron`, `/lean`, `/swarm`) or the model calls `enable_tools` |
+| `toolGroups` | tool groups sent from the start of every session: `images`, `audio`, `models`, `lean`, `timers`, `messages`, `teams`, `artifacts`, `chats`, `tasks`, `codemode`, `verify`, a connected MCP server's name, or `all`. Empty, the default: only the core tools; the rest come on when you type `/tools on NAME`, use a command that needs them (`/cron`, `/lean`, `/swarm`) or the model calls `enable_tools` |
+| `rateLimitRetries` | how often a request is sent again when the server says it is over its rate limit (`10`). bla waits as long as the server says each time, or a minute when it doesn't say. Longer than 45 seconds, and a [backup model](#when-a-model-cannot-answer) takes over instead. Without one, a wait of more than ten minutes ends the turn. `0`: never |
+| `backupModels` | the models that [stand in](#when-a-model-cannot-answer), in this order, when the chosen one cannot answer. Unset: `deepseek-v4.1-flash-at-hzdr`, `alias-code`, `alias-large`, `alias-huge`, `alias-fast` on Blablador, none on another endpoint. `[]`: none, and the error ends the turn |
+| `questionWait` | how many minutes a question from the model may hold up its work in the interactive chat (`5`). After that it goes on with something else and the question stays open. `0`: until you answer. A one-shot run waits for the answer when a terminal is there |
+| `skillList` | how much of the model's window the list of skills may take, in percent (`1`). Every name is listed; long descriptions are cut to fit, the longest first. `0` lists only names, `100` cuts nothing |
 | `perModel` | how many requests a team (across its whole tree of sub-teams) sends to one model at once (`0`, no limit of bla's own). A rate limit (HTTP 429) still drops that model to one at a time until it answers again, so your account's limit decides. An audit sends 2 to each model unless this is set. More agents at once also need `maxAgents` raised. Read when a team or audit starts |
 | `teamBudget` | the most requests one team may spend, its sub-teams included (`0`, no limit: it runs until its work is done or you stop it in `/jobs`). A recipe's own `budget` counts too, and the smaller applies. Read when a team starts |
 | `teamVoters` | how many reviewers must accept a team's unit that no program can check, a vote (2; at least 1). They run on the unit's models, as its worker does, one model again when its list is shorter. A recipe's `voters` or a unit's `vote:N` may ask for more, never fewer, so a package cannot lower it. Read when a team starts |
@@ -180,6 +194,7 @@ the settings below that are lists rather than choices, are edited by hand.
 | `previewLines` | how many lines of something long are shown before the rest is folded away — a tool's output, an agent's answer, a message from another session (3). Raise it when you would rather see more without clicking |
 | `compactAt` | **superseded** by `autoCompactWindow`. It counted bytes and ignored the model, so the same number meant "never compact" on a small model and "compact constantly" on a large one. Still read, and converted as the bytes it was |
 | `permissions` | above |
+| `trustedProjects` | the projects `bla trust` has trusted. Remove a folder to stop trusting it; a project's own settings cannot set it |
 | `hooks` | [Hook events](plugins.md#hooks) |
 | `plugins` | `{"disabled": ["memory"], "external": [{"name": "x", "command": ["python3", "x.py"]}]}` |
 | `packages`, `skills`, `agentTypes`, `mcpServers` | `{"disabled": ["name"]}`: what `/plugins` has turned off. Built-in skills, recipes and agent types stay on |
@@ -187,7 +202,7 @@ the settings below that are lists rather than choices, are edited by hand.
 CLI settings and sessions live in `~/.bla` (or `BLA_HOME`): `settings.json`, `sessions/`, `agents/`, `jobs/`,
 `skills/` (skills and [your recipes](plugins.md#recipes)), `memory/`, `plugins/`, `agent-types/` ([your agent
 types](plugins.md#agent-types)), `work/` (a folder per piece of work: teams, audits, recipes such as `/proof`), `recipes/` (recipe
-files from before), `AGENTS.md` (instructions for every project), `history`, `stats.jsonl` and `tokens.json`. A
+files from before), `AGENTS.md` (instructions for every project), `snapshots/` (earlier versions of files bla changed), `history`, `stats.jsonl` and `tokens.json`. A
 trusted project can add its own in `.bla/skills/`, `.bla/agent-types/` and `.bla/recipes/`. See [what each holds](../../docs/architecture/storage.md#agents-mailboxes-and-jobs).
 
 ## Running without internet
@@ -242,3 +257,54 @@ it was (`ft`, seconds to the first word, and `tps`, tokens a second after it) �
 every rate limit bla was refused by. `/stats` and `/usage` read it. It is deliberately separate from the
 session logs: deleting a session keeps the totals, and compaction rewrites a session's history while these
 lines are never rewritten. Nothing in it leaves the machine. Delete the file to forget the history.
+
+## Diagnostics
+
+- `BLA_TIMING=1` writes one `[timing]` line per model request (time to first token, streaming time, characters,
+  prompt bytes) and per tool call to standard error. It is off by default and changes no behaviour.
+- `BLA_SUBAGENT_TIMEOUT_MS` overrides the wall-clock limit of a helper started by the `agent` tool (default 20
+  minutes). At 60% of the limit the helper is sent a mailbox message asking it to finish the step in flight and
+  write its report, so a hard stop does not discard what it found. `BLA_SUBAGENT_MAX_TURNS` caps the helper's
+  model-request budget (default 200). A report longer than 1500 characters is written in full to
+  `BLA_HOME/agents/<id>/output-<stamp>-<hex>.txt`; the parent gets a 512-character preview and the path. The limit caps the
+  configured `maxSteps`/`goalMaxSteps` rather than raising them, and `BLA_MAX_STEPS` (the variable it passes to a
+  helper) is stripped from processes a helper starts.
+- A degenerate model reply (no visible answer, a tool call written as text, an announced action that never ran,
+  repeated lines or corrupted characters) is not kept in the conversation: the reply is sanitised or rebuilt, or
+  asked for again with a short hint within a small per-reply budget. An identical tool call whose output has not
+  changed three times in a row is not run a fourth time until something changes; parameterised commands share a
+  template, read-only repeats are counted too, reminders escalate at 8/32/128 runs, two timeouts ask for a
+  different approach, and the turn stops after eight blocked repeats. `BLA_REPEAT_GUARD=off` turns the guard off and
+  `BLA_REPEAT_GUARD_OBSERVE=1` only logs what it would do.
+- `BLA_ANOMALY_OBSERVE=1` and `BLA_REPEAT_GUARD_OBSERVE=1` only log what those guards would do (tag and preview on
+  standard error) and leave the reply and the calls alone, for checking for false positives.
+- A request that finds no network waits for it: in a chat until it is back or you press Esc, in a script or a helper for
+  ten minutes. Over the rate limit, it waits as [`rateLimitRetries`](#settings-and-trust) says. A connection that breaks and a server that is briefly down are tried three more times. After that a [backup model](#when-a-model-cannot-answer) takes over.
+- `BLA_VERIFY_TIMEOUT_MS` (default 45 minutes) and `BLA_VERIFY_MAX_TURNS` (default 100 model requests) limit the
+  reviewer that the `verify` tool group's `AuditSpec` starts.
+- Harness reminders (such as the plan reminder) are sent as mid-history `system` messages; a server that refuses
+  that role automatically gets them wrapped in `<system-reminder>` as a user message instead, remembered per model.
+
+## When a model cannot answer
+
+When the model is down, broken or over its rate limit for more than 45 seconds, another one takes over and carries on where
+it stopped. Nothing already done is done again. bla says which model answers, and the line under the input box shows it.
+From your next message on, the model you chose is asked again once it has rested: ten minutes, or as long as its rate limit
+lasts. `/model` chooses for good.
+
+- [`backupModels`](#settings-and-trust) sets who takes over. Only models that the endpoint serves are used.
+- Nobody takes over when that would not help: no network, a wrong API key, or a request the server does not accept.
+- It works in a chat, in `bla "question"` and in helpers. A script that must stay on one model sets `"backupModels": []`.
+- Teams and audits judge errors by the same rules, but move each agent along [their own lists](plugins.md#which-models-a-team-uses).
+
+## Restricted code and SQLite sessions
+
+- The `codemode` tool group adds `run_code` (enable with `/tools on codemode` or `BLA_TOOL_GROUPS=codemode`): a short
+  JavaScript snippet runs in a temporary directory under Node's permission model (filesystem access limited to that
+  directory, child processes refused). Network access is **not** blocked by the permission model; only the common
+  `fetch`/`WebSocket` globals are removed as a best-effort speed bump. It has a 10 s default timeout (max 60 s) and
+  output is capped while reading (20k characters). Node.js must be on `PATH`.
+- `BLA_SESSION_BACKEND=sqlite` mirrors each session into `BLA_HOME/sessions.sqlite3` (using the `sqlite3` program)
+  and lets `bla` open a session from it when the JSONL log is missing. The JSONL log remains the source of truth.
+  **The SQLite index stores full message JSON unencrypted** (owner-only file mode 0600), unlike the vault-sealed
+  JSONL log; do not copy or back it up to shared storage.

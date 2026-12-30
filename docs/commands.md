@@ -35,6 +35,7 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/autocompact` | Automatic | Automatic | Automatic | Automatic | CLI only: choose the token budget before the conversation is summarised, or `auto` to follow the model. The apps compact on their own threshold and offer no control. |
 | `/usage` | — | — | — | — | CLI only: what this session has spent, the requests bla sent in the last minute, and the rate limits it was actually refused by. Blablador sends no quota headers, so what is left cannot be shown. |
 | `/stats` | — | — | — | — | CLI only: a calendar of active days and tokens a day per model, from a local ledger. The apps keep no such history. |
+| `/ssh` | — | — | — | — | CLI only: connect again to the machine a chat started with `--ssh` works on. |
 | `/login` | Settings | Settings | Settings | Settings | Authenticate or replace a key. |
 | `/voice` | `/talk` | `/talk` | `/talk` | `/talk` | Live conversation. Audio engines and interruption rules differ. |
 | `/steer` | Steer button | — | Steer button | Steer button | CLI injects a message during the turn. The button stops the reply and sends the queued message. |
@@ -45,10 +46,13 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/safe` | — | `/default` | — | — | Return to default approval behavior. |
 | `/goal` | Yes | — | Yes | Yes | Use `/goal TEXT` to start. In apps, use the banner to end a goal. |
 | `/plan` | Plan card | — | Plan card | Plan card | Display progress. The CLI's plan permission mode (Shift+Tab) is separate. |
+| `/tasks` | Yes | — | Yes | Yes | **Different effect.** The CLI shows the agent's task list (the `tasks` tool group); the apps open scheduled tasks. |
 | `/decide` | Yes | — | Yes | Yes | CLI asks questions in sequence. The apps open the Clef form. |
 | `/audit` | via bla | via bla | — | — | A GUI starts its own audit and renders its events; one started elsewhere is that one's to show and stop. |
 | `/lean` | — | — | — | — | CLI only: what is installed for Lean's tools; `/lean setup FOLDER` installs Lean and Mathlib there. The apps reach it as `/proof setup`. |
-| `/undo` | File change review | — | — | — | CLI restores checkpoints. Mac can undo recorded file changes. |
+| `/diff` | File change review | — | — | — | CLI shows everything changed in the project since the last commit, new files included; `/diff PATH` narrows it. Mac shows the changes the agent made in a chat. |
+| `/undo` | File change review | — | — | — | CLI goes back one step, in the chat, the files bla changed, or both. Mac can undo recorded file changes. |
+| `/fork` | — | — | — | — | CLI only: carry on in a copy of the conversation. |
 | `/compact` | Automatic | — | Automatic | Automatic | Manual summarization in CLI, threshold-based in Apple and Android. |
 | `/btw` | Yes | Yes | Yes | Yes | A side question, answered from the conversation without being added to it. In the desktop app it opens only addresses the user wrote or a search found; in the phone and Mac apps any other address asks first, under the "Open pages the model chose" permission. The CLI answers it with no tools and keeps neither the question nor the answer in the session; it answers at once, also while an answer is being written. The apps answer it in a chat of their own. |
 | `/jobs` | — | — | — | — | Background shell jobs, agents, timers and teams belong to the CLI. A team starts after `/swarm` (a built-in skill, see `/skills`) and runs in its own process. `/jobs` covers the conversation, the agents it started and the shell jobs, with what each has spent, which models are rate limited, and a view per job showing what it did. |
@@ -79,7 +83,7 @@ platform integrations and alternate names for CLI features.
 | `/images` `/python` `/calendar` | Yes | — | Yes | Yes | Toggle tools. `/images` differs from `/image`. |
 | `/knowledge` | Yes | Yes | Yes | Yes | Manage or select knowledge bases. |
 | `/connect` | Yes | Yes | Yes | Yes | Open connected tools. |
-| `/permissions` `/tasks` | Yes | — | Yes | Yes | Open permissions or scheduled tasks. |
+| `/permissions` | Yes | — | Yes | Yes | Open permissions. |
 | `/room` `/proteins` | Yes | Yes | Yes | Yes | Open dedicated service panels. |
 | `/folder` | Yes | Yes | — | — | Native Mac workspace tools vs. desktop shell working folder. Both GUIs also have an "Agent mode" toolbar button that picks the folder, or stops working in it. In a normal chat both give the model `work_on_folder`: when a request needs files or commands it asks, and a card (desktop: a dialog) offers *Use this folder* (the folder the model named if it exists, else the last agent folder), *Choose another…* or *Not now*. Only a yes turns agent mode on, as the button would (on the desktop agent mode is app-wide), and carries on with the same request; *Not now* tells the model to answer without files. Never on iPhone, iPad or Android. |
 | `/telegram` | Settings | Yes | Settings | Yes | Computers configure the service. Mobile clients explain setup and open the bot. |
@@ -96,7 +100,7 @@ platform integrations and alternate names for CLI features.
 - **Shell.** `bla telegram` sets up a bot and `bla audit` runs an audit.
   In a terminal chat `/swarm` asks the main agent to run the task as a team and `/audit` starts a background job.
   In terminal chat, `/audit --publish ID` asks the agent to file confirmed issues and open fix PRs or MRs on the existing host.
-- **Telegram.** The [bot](../cli/src/telegram.rs) handles `/new`, `/speak`, `/whoami`, `/start` and `/help` itself.
+- **Telegram.** The [bot](../cli/src/telegram.rs) handles `/new`, `/yolo`, `/safe`, `/speak`, `/whoami`, `/start` and `/help` itself.
 - **Xbox.** [Chat::send](../xbox/src/chat.rs) sends text directly. There is no slash parser.
 
 ## Maintaining the map

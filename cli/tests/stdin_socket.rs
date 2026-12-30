@@ -15,7 +15,7 @@ fn a_prompt_with_an_open_socket_for_input_does_not_wait() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_bla"))
         .args(["--json", "-y", "--quiet", "-m", "m", "hello"])
         .env("BLA_HOME", &home)
-        .env("BLA_NO_KEYRING", "1")
+        .env("BLABLADOR_NO_KEYRING", "1")
         .env("BLABLADOR_API_KEY", "test")
         .env("BLABLADOR_ENDPOINT", "http://127.0.0.1:9")
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs)))

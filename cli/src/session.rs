@@ -9,8 +9,15 @@
 //! from, and `{"type":"label","node":N,"label":…}` names an entry (`null` removes the name). The model is sent
 //! the path from that point up to the root, or to the nearest replace entry on it. An entry with no `parent`
 //! follows the one before it, so a log written before the tree reads as one straight line.
+//!
+//! `{"type":"files","node":N,"from":…,"to":…}` says that at entry N bla changed the project's files, from one recorded state
+//! to another (see `snapshots`).
+//!
+//! `{"type":"turn","state":"start","pid":N}` and `"end"` stand around each turn. A log whose last one is a start, from a
+//! process that is gone, belongs to a bla that died at work.
 
 use crate::llm::Message;
+use crate::snapshots::State;
 use crate::util;
 use crate::vault;
 use serde_json::{json, Value};
@@ -21,7 +28,12 @@ use std::time::SystemTime;
 
 pub struct Session {
     pub id: String,
+    /// The project root: permissions, settings, the system prompt and the resume metadata stay anchored here.
     pub cwd: PathBuf,
+    /// The machine the project is on, as ssh takes it, when it is another one.
+    pub host: Option<String>,
+    /// The shell's current directory, changed by a successful bash `cd`; tools resolve relative paths against it.
+    pub shell_cwd: PathBuf,
     pub messages: Vec<Message>,
     path: PathBuf,
     file: Option<File>,
@@ -47,6 +59,13 @@ pub struct Session {
     next_key: u64,
     /// The node added last, which a line without `parent` follows.
     last: Option<usize>,
+    /// What bla did to the project's files, oldest first: at which node, and the states before and after.
+    pub files: Vec<(usize, State, State)>,
+    /// The log ends inside a turn: the bla that wrote it died (a crash, a closed terminal, the power) before the turn
+    /// was over.
+    pub interrupted: bool,
+    /// How many messages the SQLite index already has for this session (0 means sync it in full on the next push).
+    sqlite_synced: usize,
 }
 
 pub struct Node {
@@ -127,7 +146,18 @@ pub fn delete(id: &str) -> Result<(), String> {
     if !valid_id(id) || !Session::exists(id) {
         return Err("Only saved bla sessions can be deleted.".into());
     }
-    std::fs::remove_file(dir().join(format!("{id}.jsonl"))).map_err(|e| format!("Could not delete: {e}"))?;
+    let path = dir().join(format!("{id}.jsonl"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Could not delete: {e}")),
+    }
+    if crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available() {
+        if let Err(e) = crate::sqlite_sessions::delete(&crate::sqlite_sessions::db_path(), id) {
+            return Err(format!("Could not delete the session from the SQLite index: {e}"));
+        }
+    }
+    crate::snapshots::forget(id);
     match std::fs::remove_file(name_path(id)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -141,6 +171,14 @@ pub fn first_line(text: &str) -> Option<String> {
 }
 
 impl Session {
+    /// Which project this is about: its folder, and the machine when it is another one.
+    pub fn project(&self) -> String {
+        match &self.host {
+            Some(host) => format!("{host}:{}", self.cwd.display()),
+            None => self.cwd.display().to_string(),
+        }
+    }
+
     pub fn title(&self) -> String {
         // A name that is the title helper's refusal ("I'm sorry, I can't help with that") gives way to the first line.
         let real = |t: &String| !blablador_models::title::is_refusal(t);
@@ -175,9 +213,11 @@ impl Session {
             path: dir().join(format!("{id}.jsonl")),
             id: id.to_string(),
             cwd: cwd.to_path_buf(),
+            shell_cwd: cwd.to_path_buf(),
             messages: Vec::new(),
             file: None,
             model: model.into(),
+            host: crate::ssh::active().map(|far| far.host.clone()),
             app_chat: None,
             app_title: None,
             usage: None,
@@ -188,6 +228,9 @@ impl Session {
             keys: Default::default(),
             next_key: 0,
             last: None,
+            files: Vec::new(),
+            interrupted: false,
+            sqlite_synced: 0,
         }
     }
 
@@ -196,14 +239,33 @@ impl Session {
             return Err(format!("no session {id}"));
         }
         let path = dir().join(format!("{id}.jsonl"));
+        if !path.is_file() && crate::sqlite_sessions::enabled() {
+            let db = crate::sqlite_sessions::db_path();
+            if let Some(record) = crate::sqlite_sessions::load_record(&db, id) {
+                let messages = record.messages;
+                let mut session = Session::named(id, Path::new(&record.cwd), &record.model);
+                session.path = path.clone();
+                session.add(0, None, NodeKind::Replace(messages.clone()));
+                // Materialise the JSONL log from the SQLite record so the next push does not start a log with
+                // only the new message, and repair a session that stopped in the middle of a tool call.
+                session.ensure_file();
+                session.append(json!({"type": "replace", "id": 0, "parent": null, "at": util::timestamp(), "messages": messages}));
+                session.sqlite_synced = session.messages.len();
+                session.repair();
+                return Ok(session);
+            }
+        }
         let mut lines = vault::lines(&path).map_err(|_| format!("no session {id}"))?;
         let mut session = Session::named(id, Path::new("."), "");
         session.path = path;
+        // The last turn marker decides whether a bla died at work; only that pid is asked about, once.
+        let mut last_turn: Option<(bool, Option<u64>)> = None;
         while let Some(line) = lines.next() {
             let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue };
             match entry["type"].as_str() {
                 Some("meta") => {
                     session.cwd = PathBuf::from(entry["cwd"].as_str().unwrap_or("."));
+                    session.host = entry["host"].as_str().map(String::from);
                     session.app_title = entry["app_title"].as_str().and_then(first_line);
                     session.model = entry["model"].as_str().unwrap_or_default().into();
                 }
@@ -242,6 +304,13 @@ impl Session {
                         }
                     }
                 }
+                Some("files") => {
+                    let node = entry["node"].as_u64().and_then(|k| session.keys.get(&k).copied());
+                    if let (Some(node), Some(from), Some(to)) = (node, entry["from"].as_str(), entry["to"].as_str()) {
+                        session.files.push((node, from.into(), to.into()));
+                    }
+                }
+                Some("turn") => last_turn = Some((entry["state"].as_str() == Some("start"), entry["pid"].as_u64())),
                 Some("usage") => {
                     session.usage = entry["input"].as_u64().map(|n| (entry["model"].as_str().unwrap_or_default().into(), n));
                     // The line sits after the messages that request carried, so the count here is that prompt's.
@@ -255,8 +324,13 @@ impl Session {
         if let Some(problem) = lines.problem() {
             return Err(format!("session {id} is {problem}"));
         }
+        // Open in another window that is still at work on it: that one has not died.
+        session.interrupted = last_turn.is_some_and(|(start, pid)| {
+            start && !pid.is_some_and(|p| p != u64::from(std::process::id()) && crate::audit::alive(p as u32))
+        });
         // Written before bla sealed logs: sealed now, in one step, so the conversation is kept either way.
         vault::seal_log(&session.path);
+        session.shell_cwd = session.cwd.clone();
         session.repair();
         Ok(session)
     }
@@ -325,8 +399,8 @@ impl Session {
             }
             self.file = options.open(&self.path).ok();
             if fresh {
-                let branch = crate::plugins::context::git_branch(&self.cwd);
-                let meta = json!({"type": "meta", "id": self.id, "cwd": self.cwd, "model": self.model,
+                let branch = if self.host.is_none() { crate::plugins::context::git_branch(&self.cwd) } else { None };
+                let meta = json!({"type": "meta", "id": self.id, "cwd": self.cwd, "host": self.host, "model": self.model,
                                   "branch": branch, "app_title": self.app_title, "created": util::timestamp(), "version": env!("CARGO_PKG_VERSION")});
                 if let Some(f) = self.file.as_mut() {
                     let _ = writeln!(f, "{}", vault::seal_line(&meta.to_string()));
@@ -344,8 +418,106 @@ impl Session {
 
     pub fn push(&mut self, message: Message) {
         let key = self.next_key;
+        let for_sqlite = message.clone();
         self.append(json!({"type": "message", "id": key, "parent": self.key_of(self.leaf), "at": util::timestamp(), "message": message}));
         self.add(key, self.leaf, NodeKind::Message(message));
+        let seq = self.messages.len() - 1;
+        self.sync_sqlite_push(&for_sqlite, seq);
+    }
+
+    /// Notes at the current point what bla did to the project's files.
+    pub fn files_changed(&mut self, from: State, to: State) {
+        let Some(node) = self.leaf else { return };
+        self.append(json!({"type": "files", "node": self.nodes[node].key, "from": from, "to": to}));
+        self.files.push((node, from, to));
+    }
+
+    /// The nodes from a point up to the root, that point first.
+    fn up_from(&self, node: Option<usize>) -> Vec<usize> {
+        std::iter::successors(node, |&n| self.nodes[n].parent).collect()
+    }
+
+    /// What going from the current point to another means for the files: the changes to take back, newest first, and those
+    /// to make again, oldest first.
+    pub fn files_between(&self, to: Option<usize>) -> (Vec<(State, State)>, Vec<(State, State)>) {
+        let (here, there) = (self.up_from(self.leaf), self.up_from(to));
+        let only = |on: &[usize], off: &[usize]| -> Vec<(State, State)> {
+            self.files.iter().filter(|(n, ..)| on.contains(n) && !off.contains(n)).map(|(_, a, b)| (a.clone(), b.clone())).collect()
+        };
+        let mut undo = only(&here, &there);
+        undo.reverse();
+        (undo, only(&there, &here))
+    }
+
+    /// The last message the user typed on the way to the current point: `/undo` goes back to before it.
+    pub fn last_asked(&self) -> Option<usize> {
+        self.up_from(self.leaf).into_iter().find(|&n| matches!(&self.nodes[n].kind, NodeKind::Message(m) if m.role == "user" && !m.note))
+    }
+
+    /// The conversation up to here as a session of its own. This one stays as it is.
+    pub fn fork(&self) -> Session {
+        let mut new = Session::new(&self.cwd, &self.model);
+        let mut path = self.up_from(self.leaf);
+        path.reverse();
+        for old in path {
+            match &self.nodes[old].kind {
+                NodeKind::Message(m) => new.push(m.clone()),
+                NodeKind::Replace(list) => new.replace(list.clone()),
+            }
+            for (_, from, to) in self.files.iter().filter(|(n, ..)| *n == old) {
+                new.files_changed(from.clone(), to.clone());
+            }
+        }
+        new
+    }
+
+    pub fn turn_started(&mut self) {
+        self.append(json!({"type": "turn", "state": "start", "pid": std::process::id(), "at": util::timestamp()}));
+        self.interrupted = false;
+    }
+
+    /// The turn is over, whatever came of it. Also written when the user does not want an interrupted one carried on, so
+    /// they are asked once.
+    pub fn turn_ended(&mut self) {
+        self.append(json!({"type": "turn", "state": "end", "at": util::timestamp()}));
+        self.interrupted = false;
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Mirrors the current conversation into the optional SQLite backend (BLA_SESSION_BACKEND=sqlite).
+    fn sync_sqlite(&mut self) {
+        if crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available() {
+            if crate::sqlite_sessions::save(self, &crate::sqlite_sessions::db_path()).is_ok() {
+                self.sqlite_synced = self.messages.len();
+            }
+        }
+    }
+
+    /// Adds one message to the SQLite index, falling back to a full sync when the index is behind (first push of
+    /// an existing JSONL session).
+    fn sync_sqlite_push(&mut self, message: &Message, seq: usize) {
+        if !(crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available()) {
+            return;
+        }
+        if self.sqlite_synced == seq {
+            let record = crate::sqlite_sessions::Record {
+                id: self.id.clone(),
+                cwd: self.cwd.display().to_string(),
+                model: self.model.clone(),
+                title: self.title(),
+                messages: Vec::new(),
+            };
+            if crate::sqlite_sessions::append_message(&crate::sqlite_sessions::db_path(), &record, seq, message).is_ok() {
+                self.sqlite_synced = seq + 1;
+                return;
+            }
+        }
+        if crate::sqlite_sessions::save(self, &crate::sqlite_sessions::db_path()).is_ok() {
+            self.sqlite_synced = self.messages.len();
+        }
     }
 
     /// Adds a node under `parent` and goes on from it. Following the current point is the usual case and
@@ -417,6 +589,7 @@ impl Session {
         self.append(json!({"type": "leaf", "node": self.key_of(node)}));
         self.leaf = node;
         self.rebuild();
+        self.sqlite_synced = 0;
         self.repair();
     }
 
@@ -477,11 +650,14 @@ impl Session {
         let key = self.next_key;
         self.append(json!({"type": "replace", "id": key, "parent": self.key_of(self.leaf), "at": util::timestamp(), "messages": messages}));
         self.add(key, self.leaf, NodeKind::Replace(messages));
+        self.sync_sqlite();
     }
 
     /// Whether there is a session with this id.
     pub fn exists(id: &str) -> bool {
-        valid_id(id) && dir().join(format!("{id}.jsonl")).is_file()
+        valid_id(id)
+            && (dir().join(format!("{id}.jsonl")).is_file()
+                || (crate::sqlite_sessions::enabled() && crate::sqlite_sessions::exists(&crate::sqlite_sessions::db_path(), id)))
     }
 
     pub fn list() -> Vec<Summary> {
@@ -506,6 +682,9 @@ impl Session {
                         branch = v["branch"].as_str().map(String::from);
                         title = v["app_title"].as_str().and_then(first_line).unwrap_or_default();
                         cwd = v["cwd"].as_str().unwrap_or_default().into();
+                        if let Some(host) = v["host"].as_str() {
+                            cwd = format!("{host}:{cwd}");
+                        }
                     } else if v["type"] == "message" && v["message"]["role"] == "user" {
                         if title.is_empty() {
                             title = v["message"]["content"].as_str().and_then(first_line).unwrap_or_default();
@@ -516,6 +695,23 @@ impl Session {
             }
             let title = custom_name(&id).unwrap_or_else(|| if title.is_empty() { id.clone() } else { title });
             out.push(Summary { id, cwd, title, branch, modified });
+        }
+        // Include sessions that exist only in the optional SQLite index.
+        if crate::sqlite_sessions::enabled() && crate::sqlite_sessions::available() {
+            let known: std::collections::HashSet<String> = out.iter().map(|s| s.id.clone()).collect();
+            for (id, cwd, title, updated) in crate::sqlite_sessions::list_summaries(&crate::sqlite_sessions::db_path()) {
+                if known.contains(&id) || !valid_id(&id) {
+                    continue;
+                }
+                let title = custom_name(&id).unwrap_or_else(|| if title.is_empty() { id.clone() } else { title });
+                out.push(Summary {
+                    id,
+                    cwd,
+                    title,
+                    branch: None,
+                    modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(updated),
+                });
+            }
         }
         out.sort_by(|a, b| b.modified.cmp(&a.modified));
         out
@@ -550,8 +746,9 @@ impl Session {
         found.next().is_none().then_some(first.id)
     }
 
-    pub fn last_in(cwd: &Path) -> Option<String> {
-        Session::list().into_iter().find(|s| Path::new(&s.cwd) == cwd).map(|s| s.id)
+    /// `project`: as [`Session::project`] gives it.
+    pub fn last_in(project: &str) -> Option<String> {
+        Session::list().into_iter().find(|s| Path::new(&s.cwd) == Path::new(project)).map(|s| s.id)
     }
 }
 
@@ -655,7 +852,7 @@ mod tests {
         let before = a.path.metadata().unwrap().modified().unwrap();
         a.rename("  日本語 🥔  ").unwrap();
         b.rename("日本語 🥔").unwrap();
-        assert_eq!(Session::last_in(&cwd).as_deref(), Some(b.id.as_str()));
+        assert_eq!(Session::last_in(&cwd.to_string_lossy()).as_deref(), Some(b.id.as_str()));
         assert_eq!(Session::open(&a.id).unwrap().title(), "日本語 🥔");
         assert_eq!(Session::list().iter().filter(|s| s.cwd == cwd.to_string_lossy() && s.title == "日本語 🥔").count(), 2);
         a.rename("Changed").unwrap();
@@ -745,6 +942,69 @@ mod tests {
         s.push(Message::user("question"));
         s.replace(vec![Message::user("summary")]);
         assert_eq!(Session::open(&s.id).unwrap().title(), "Work");
+    }
+
+    /// Going to another branch takes back what was done on this one and does again what was done there; a fork keeps what
+    /// led to it.
+    #[test]
+    fn files_follow_the_tree() {
+        let mut s = Session::new(&std::env::temp_dir(), "m");
+        let change = |a: &str, b: &str| (a.to_string(), b.to_string());
+        s.push(Message::user("one"));
+        s.push(Message::assistant_text("did one"));
+        s.files_changed("0".into(), "1".into());
+        let fork = s.leaf;
+        s.push(Message::user("two"));
+        s.push(Message::tool("c", "changed"));
+        s.files_changed("1".into(), "2".into());
+        s.push(Message::note("a job ended"));
+        s.push(Message::assistant_text("did two"));
+        s.files_changed("2".into(), "3".into());
+        let two = s.leaf;
+        assert_eq!(s.last_asked().map(|n| s.nodes[n].parent), Some(fork), "a note is not something the user asked");
+        assert_eq!(s.files_between(fork), (vec![change("2", "3"), change("1", "2")], vec![]));
+        assert_eq!(s.files_between(None).0.len(), 3, "back to the start takes everything back");
+        s.go_to(fork);
+        s.push(Message::user("two, differently"));
+        s.files_changed("1".into(), "4".into());
+
+        let mut again = Session::open(&s.id).unwrap();
+        assert_eq!(again.files_between(two), (vec![change("1", "4")], vec![change("1", "2"), change("2", "3")]));
+        assert_eq!(again.files_between(again.leaf), (vec![], vec![]));
+        let new = again.fork();
+        assert_ne!(new.id, again.id);
+        assert_eq!(new.messages, again.messages);
+        assert_eq!(new.files.iter().map(|(_, a, b)| change(a, b)).collect::<Vec<_>>(), [change("0", "1"), change("1", "4")], "its own way only");
+        again.go_to(None);
+        assert_eq!(Session::open(&new.id).unwrap().messages.len(), 3, "the fork does not follow the original");
+    }
+
+    /// Only a bla that died leaves a turn open: one that ended, however it ended, closed it, and so did an answer of "not
+    /// now".
+    #[test]
+    fn a_log_that_ends_inside_a_turn_was_interrupted() {
+        let dir = std::env::temp_dir();
+        let mut s = Session::new(&dir, "m");
+        s.turn_started();
+        s.push(Message::user("build it"));
+        let mut call = Message::assistant_text("");
+        call.tool_calls = vec![crate::llm::ToolCall { id: "c1".into(), name: "bash".into(), arguments: "{}".into() }];
+        s.push(call);
+        let mut again = Session::open(&s.id).unwrap();
+        assert!(again.interrupted, "the turn was started and never ended");
+        assert_eq!(again.messages.last().map(|m| m.role.as_str()), Some("tool"), "and the call it left open has an answer");
+        again.turn_ended();
+        assert!(!Session::open(&s.id).unwrap().interrupted, "asked once");
+        let mut before = Session::new(&dir, "m");
+        before.push(Message::user("hello"));
+        assert!(!Session::open(&before.id).unwrap().interrupted, "a log from before the marks is not taken for one");
+        // Another bla (here: this test's parent process) is still at work on it.
+        #[cfg(unix)]
+        {
+            let parent = std::os::unix::process::parent_id();
+            before.append(json!({"type": "turn", "state": "start", "pid": parent}));
+            assert!(!Session::open(&before.id).unwrap().interrupted, "open and working in another window");
+        }
     }
 
     #[test]

@@ -143,7 +143,7 @@ impl Hooks {
         for hook in hooks.iter().filter(|h| tool.map(|t| matches(&h.matcher, t)).unwrap_or(true)) {
             let (shell, flag) = util::shell();
             let mut cmd = Command::new(shell);
-            cmd.arg(flag).arg(&hook.command).current_dir(cwd).env("BLA_PROJECT_DIR", cwd).env("CLAUDE_PROJECT_DIR", cwd);
+            cmd.arg(flag).arg(&hook.command).current_dir(crate::ssh::here(cwd)).env("BLA_PROJECT_DIR", cwd).env("CLAUDE_PROJECT_DIR", cwd);
             let done = match util::run(cmd, payload.as_bytes(), Duration::from_secs(hook.timeout), &cancel) {
                 Ok(d) => d,
                 Err(e) => {
@@ -311,7 +311,7 @@ mod tests {
             return;
         }
         let cwd = std::env::temp_dir();
-        let session = Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
+        let session = Session { id: "s", cwd: &cwd, shell_cwd: &cwd, interactive: false, measured: None, measured_at: 0, window: None };
         let hooks = Hooks::with_source(
             &json!({
                 "PreToolUse": [
@@ -341,7 +341,7 @@ mod tests {
             return;
         }
         let cwd = std::env::temp_dir();
-        let session = Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
+        let session = Session { id: "s", cwd: &cwd, shell_cwd: &cwd, interactive: false, measured: None, measured_at: 0, window: None };
         let plan = crate::plugins::plan::Plan::new();
         let hooks = Hooks::with_source(
             &json!({"Stop": [{"hooks": [{"command": "grep -q '\"goal\":\"tests pass\"' && { echo 'tests still fail' >&2; exit 2; } || exit 0"}]}]}),

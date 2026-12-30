@@ -4,12 +4,14 @@
 //! permissions and screen.
 #![forbid(unsafe_code)]
 
+pub mod anomaly;
 pub mod calls;
 pub mod compaction;
 pub mod context;
 pub mod files;
 pub mod llm;
 pub mod openai;
+pub mod place;
 pub mod prompt;
 pub mod search;
 pub mod tool;

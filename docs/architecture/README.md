@@ -86,8 +86,10 @@ flowchart LR
   stop, language and the model's `end_voice` tool.
   Each client uses a subset.
 - bla and the desktop app share one agent engine, [blablador-engine](../../shared/engine/src/lib.rs): the
-  [turn loop](../../shared/engine/src/turn.rs), the message types and `Provider` seam, forgiving tool-call parsing,
-  read, write, edit, glob and grep, context windows, [compaction](../../shared/engine/src/compaction.rs) and the
+  [turn loop](../../shared/engine/src/turn.rs), the message types and `Provider` seam, forgiving tool-call parsing
+  and literal-call rebuilding, the [output anomaly guard](../../shared/engine/src/anomaly.rs) (sanitising,
+  degenerate-output retries, cross-turn blocking of unchanged repeated calls), read, write, edit, glob and grep,
+  context windows, [compaction](../../shared/engine/src/compaction.rs) with pinned verbatim task instructions, and the
   [OpenAI-compatible wire](../../shared/engine/src/openai.rs) with its retries. It knows no terminal or window: what
   the user sees goes through its `Events` trait, and each host supplies its tools, permission rules and HTTP
   `Transport` through `Harness`. bla keeps its plugins, approvals, jobs and `bash`; the desktop app keeps its own
@@ -113,6 +115,7 @@ flowchart LR
 | Question | Follow |
 | --- | --- |
 | Why does a slash command only work in Terminal? | [Command map](../commands.md) and [dispatch paths](agent-engine.md) |
+| What happens between a message and bla's answer? | [Inside bla](bla-core.md) |
 | What happens to a queued message, edit, goal or side question? | [Conversation lifecycle](conversations.md) |
 | Who holds the key, history, memories and indexes? | [Storage and external data](storage.md) |
 | Where do documents, media, jobs and device actions run? | [Service and device integrations](integrations.md) |

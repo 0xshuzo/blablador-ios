@@ -2,8 +2,8 @@
 
 [Back to the evals](../README.md)
 
-Graded tasks for measuring the harness (prompts, tools, the agent loop) by outcome. Run them before and after a
-change. Each task in [tasks/](tasks) has:
+33 graded tasks for measuring the harness (prompts, tools, the agent loop) by outcome, with one agent. Run them before
+and after a change. Each task in [tasks/](tasks) has:
 
 - `prompt.txt`: what bla is asked
 - `fixture/`: the folder it works in (a small repository or data set)
@@ -39,11 +39,27 @@ python3 evals/bench/run.py --tasks 04,12 --keep                           # keep
 Each run copies the fixture to a temporary folder and runs `bla --json -y --quiet [-m MODEL] PROMPT` there. The
 default permission mode applies, with `-y`. Each run gets its own `BLA_HOME`, so nothing reaches your sessions,
 history or settings. The key comes from bla's usual lookup: `BLABLADOR_API_KEY`, the system keyring, or a link
-to `~/.bla/.apikey`. The table shows passes per task and binary, a note for each failure and the overall pass
-rate. `--out results.json` keeps everything. Models are not deterministic, so use `--runs` before trusting a
+to `~/.bla/.apikey`. The table shows passes per task and binary, a note for each failure, the overall pass
+rate, and what a run took on average: model requests, tokens in and out, and seconds. Two binaries that pass equally often
+can differ a lot in what they send. A run the service cut short is tried again and otherwise left ungraded. `--out results.json` keeps everything. Models are not deterministic, so use `--runs` before trusting a
 small difference.
 
+The Lean task (12) is skipped where plain `lean --version` fails. An `elan` with no default toolchain does that: name the one
+you have, for example `ELAN_TOOLCHAIN=leanprover/lean4:v4.37.0`. Check the table for `skip` before you trust a score.
+
 These runs call a real model, so they never run in CI.
+
+## Results over time
+
+[RESULTS.md](RESULTS.md) has one line for each full run worth keeping: date, bla's version and commit, model, score, and what
+a run cost on average. The runner writes it:
+
+```sh
+python3 evals/bench/run.py --bla target/release/bla --model alias-code --runs 3 --log "$(git rev-parse --short HEAD)"
+```
+
+Log a release, or a model that is new behind an alias. Only the whole set counts, with three tries or more and every run
+graded. Compare lines with care: good models pass nearly everything here, so look at the cost as well as the score.
 
 ## Self-test
 

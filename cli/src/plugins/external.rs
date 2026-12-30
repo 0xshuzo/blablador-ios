@@ -155,6 +155,7 @@ impl Tool for ExternalTool {
                 is_error: r["is_error"].as_bool().unwrap_or(false),
                 images: Vec::new(),
                 shown: None,
+                cwd: None, timed_out: false, structured: false,
             },
             Err(e) => ToolOutput::err(e),
         }
@@ -343,11 +344,11 @@ mod tests {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/guard/guard.py");
         let cwd = std::env::temp_dir();
         let plugin = External::start("guard", "", &["python3".into(), example.display().to_string()], &cwd).unwrap();
-        let session = Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
+        let session = Session { id: "s", cwd: &cwd, shell_cwd: &cwd, interactive: false, measured: None, measured_at: 0, window: None };
         let tools = plugin.tools();
         let count = tools.iter().find(|t| t.name() == "word_count").unwrap();
         let cancel = AtomicBool::new(false);
-        let out = count.run(&json!({"text": "one two three"}), &ToolCtx { cwd: &cwd, cancel: &cancel });
+        let out = count.run(&json!({"text": "one two three"}), &ToolCtx { cwd: &cwd, root: &cwd, cancel: &cancel, interactive: false });
         assert_eq!(out.content, "3 words");
         let core = CoreTools::new().tools();
         let bash = core.iter().find(|t| t.name() == "bash").unwrap();

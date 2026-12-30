@@ -12,3 +12,7 @@ build-mac/
 
 # Release files and pictures made while trying things
 /dist/
+
+# Python bytecode from running the eval scripts
+__pycache__/
+*.pyc

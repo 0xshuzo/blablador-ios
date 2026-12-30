@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Style guide · Blablador</title>
+  <meta name="description" content="The Blablador style guide (Horizon): logo, colour, typography, shape, components, voice and tokens for anyone publishing for Blablador.">
+  <link rel="icon" href="logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/horizon.css">
+  <link rel="stylesheet" href="assets/guides.css">
+  <style>
+    .lead { font-size: 18px; line-height: 1.55; color: var(--muted); max-width: 70ch; margin-top: .8rem; }
+    .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 1.2rem 0; }
+    .tile { position: relative; aspect-ratio: 4/3; display: grid; place-items: center; border: 1px solid var(--line); border-radius: var(--r); padding: 12px; }
+    .tile img { width: 64px; }
+    .tile .label { position: absolute; left: 10px; bottom: 8px; }
+    .tile.neg { background: var(--ink); border-color: var(--ink); }
+    .tile.neg .label { color: var(--fog); }
+    .ramp { height: 64px; border-radius: var(--r-tail); background: var(--gradient); margin: 1rem 0 .6rem; }
+    .swatches { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 8px; margin: .6rem 0 1rem; }
+    .sw { font-size: 12px; color: var(--muted); }
+    .sw i { display: block; height: 44px; border: 1px solid var(--line); border-radius: 2px; margin-bottom: 4px; }
+    .sw b { display: block; color: var(--text); font-weight: 600; }
+    .sw code { font-size: 11px; background: none; padding: 0; }
+    .specimens { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin: 1.2rem 0; }
+    .specimens > div { border-top: 1px solid var(--strong); padding-top: 12px; }
+    .specimens .aa { font-size: 64px; line-height: 1.1; margin: 8px 0; color: var(--text); }
+    .demo { border: 1px solid var(--line); border-radius: var(--r); padding: 20px; margin: 1rem 0; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    .corners { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+    .corners span { width: 88px; height: 52px; border: 1px solid var(--strong); border-radius: var(--r-tail); display: inline-block; }
+    .corners span.fill { background: var(--step-4); }
+    .corners span.shadow { box-shadow: var(--shadow-hard); }
+    .voice { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 1rem 0; }
+    .voice > div { border-top: 3px solid var(--ok); padding-top: 10px; }
+    .voice > div.no { border-color: var(--err); }
+    .voice ul { margin: .4rem 0 0; padding-left: 18px; color: var(--body); font-size: 14px; }
+    .voice li { margin-block: .3rem; }
+    .micro { display: flex; flex-wrap: wrap; gap: 12px 24px; margin: 1rem 0; }
+    @media (max-width: 680px) {
+      .specimens, .voice { grid-template-columns: 1fr; }
+      .tiles { grid-template-columns: 1fr 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="index.html"><img src="logo.svg" alt="">Blablador</a>
+      <nav aria-label="Main">
+        <a href="index.html#install">Install</a>
+        <a href="guide.html">Documentation</a>
+        <a href="model-shims.html">API reference</a>
+        <a href="privacy.html">Privacy</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <h1>Style guide</h1>
+    <p class="lead">How Blablador looks, sounds and behaves, for anyone publishing for Blablador: the apps, the
+      documentation and the web pages. It is the <strong>Horizon</strong> design system. Source:
+      <a href="https://blablador-horizon.netlify.app/">Horizon brand guidelines</a> ·
+      <a href="https://github.com/jonieldasilva/blablador-horizon">blablador-horizon</a>.</p>
+
+    <h2 id="principles">Principles</h2>
+    <ol>
+      <li><strong>Scientific.</strong> Show the method. Label figures, cite sources, keep units and numbers visible.</li>
+      <li><strong>Calm and open.</strong> White space, one accent at a time, plain words. Nothing shouts.</li>
+      <li><strong>Playful, with an edge.</strong> Potato greetings and a square corner where you expect a round one.</li>
+    </ol>
+    <p>Text does the heavy lifting: white pages with long, readable Inter copy. Colour appears as an accent,
+      a thin bar or a highlighted word, never as a wall.</p>
+
+    <h2 id="logo">Logo</h2>
+    <p>The mark is a speech bubble with a dog's face: two dot eyes and a T-shaped nose. Its tail points down
+      and to the right, which is why interactive elements keep one square corner in the same place. The
+      wordmark is set in Space Grotesk Bold.</p>
+    <div class="tiles">
+      <div class="tile"><img src="logo.svg" alt="Blablador mark"><span class="label">Black &amp; white · default</span></div>
+      <div class="tile"><img src="logo.svg" alt="" style="filter: invert(1)"><span class="label">Black · solid</span></div>
+      <div class="tile neg"><img src="logo.svg" alt="" style="filter: invert(1)"><span class="label">Negative · dark</span></div>
+    </div>
+    <ul>
+      <li><strong>Black and white only.</strong> Use the black mark on light surfaces and the white (negative)
+        mark on dark surfaces. There is no yellow or coloured variant; do not recolour the mark.</li>
+      <li>Clear space around the lockup is the height of “Bla”.</li>
+      <li><strong>Don't:</strong> stretch or squash the mark, put it on the gradient, recolour it, or rotate it.
+        The tail always points down-right.</li>
+    </ul>
+
+    <h2 id="colour">Colour</h2>
+    <p>One ramp, working colours. The Horizon ramp runs from Pale to Violet, interpolated in OKLab so the
+      steps are evenly spaced to the eye. Blablador uses the blue-to-violet steps (Haze to Violet) for UI,
+      charts, tags and card bars; the yellow end of the ramp is not used. Use the full gradient sparingly
+      (progress lines, a highlighted word).</p>
+    <div class="ramp" role="img" aria-label="Horizon gradient from blue to violet"></div>
+    <div class="swatches">
+      <div class="sw"><i style="background:#A1D0D8"></i><b>2 Haze</b><code>#A1D0D8</code></div>
+      <div class="sw"><i style="background:#6CBFE0"></i><b>3 Sky</b><code>#6CBFE0</code></div>
+      <div class="sw"><i style="background:#11ADE7"></i><b>4 AI blue</b><code>#11ADE7</code></div>
+      <div class="sw"><i style="background:#479BEC"></i><b>5 Cornflower</b><code>#479BEC</code></div>
+      <div class="sw"><i style="background:#5F87F0"></i><b>6 Periwinkle</b><code>#5F87F0</code></div>
+      <div class="sw"><i style="background:#6F72F4"></i><b>7 Iris</b><code>#6F72F4</code></div>
+      <div class="sw"><i style="background:#7A5AF8"></i><b>8 Violet</b><code>#7A5AF8</code></div>
+    </div>
+    <div class="swatches">
+      <div class="sw"><i style="background:#121212"></i><b>Ink</b><code>#121212</code></div>
+      <div class="sw"><i style="background:#2E3338"></i><b>Graphite</b><code>#2E3338</code></div>
+      <div class="sw"><i style="background:#5B636B"></i><b>Slate</b><code>#5B636B</code></div>
+      <div class="sw"><i style="background:#9AA3AD"></i><b>Fog</b><code>#9AA3AD</code></div>
+      <div class="sw"><i style="background:#D5DBE0"></i><b>Line</b><code>#D5DBE0</code></div>
+      <div class="sw"><i style="background:#F4F6F8"></i><b>Paper</b><code>#F4F6F8</code></div>
+      <div class="sw"><i style="background:#0E1013"></i><b>Night</b><code>#0E1013</code></div>
+      <div class="sw"><i style="background:#005A9E"></i><b>Helmholtz</b><code>#005A9E</code></div>
+    </div>
+    <p>A typical page is mostly white and ink. Violet is the one accent for actions and highlights; the other
+      steps appear in data and small details.</p>
+    <div class="table">
+      <table>
+        <thead><tr><th scope="col">Pairing</th><th scope="col">Contrast</th><th scope="col">Use</th></tr></thead>
+        <tbody>
+          <tr><td>Ink on AI blue</td><td>7 : 1</td><td>Tags and chart labels</td></tr>
+          <tr><td>White on Violet</td><td>4.5 : 1</td><td>Accent buttons and “new” tags (AA for text 14 px+ semibold)</td></tr>
+          <tr><td>Slate on White</td><td>6.2 : 1</td><td>Secondary text and mono labels</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>White on Violet is exactly 4.5 : 1: keep it for 14 px semibold or larger, and use a darker violet for
+      smaller text on white or on the soft violet surface.</p>
+
+    <h2 id="type">Typography</h2>
+    <p>Three open-source typefaces (SIL Open Font Licence), three jobs. Halyard, from the earlier identity,
+      is retired.</p>
+    <div class="specimens">
+      <div><span class="label">Titles · Space Grotesk Bold</span><div class="aa" style="font-family:var(--f-title);font-weight:700">Aa</div><p>Headlines, the wordmark, big numbers. Never for body text. Tracking −2 %.</p></div>
+      <div><span class="label">Body · Inter</span><div class="aa" style="font-family:var(--f-body);font-weight:400">Aa</div><p>Everything you read: paragraphs, UI, tables, buttons. 16 px minimum, line height 1.6.</p></div>
+      <div><span class="label">Labels · IBM Plex Mono</span><div class="aa" style="font-family:var(--f-mono);font-weight:400">Aa</div><p>Section marks, figure numbers, units, coordinates and data. Uppercase, 11 px, tracking +6 %.</p></div>
+    </div>
+    <div class="table">
+      <table>
+        <thead><tr><th scope="col">Style</th><th scope="col">Font · size / line</th></tr></thead>
+        <tbody>
+          <tr><td>Display</td><td>Space Grotesk 700 · 64 / 1.05</td></tr>
+          <tr><td>H2</td><td>Space Grotesk 700 · 44 / 1.1</td></tr>
+          <tr><td>H3</td><td>Space Grotesk 700 · 22 / 1.2</td></tr>
+          <tr><td>Lede</td><td>Inter 400 · 20 / 1.55</td></tr>
+          <tr><td>Body</td><td>Inter 400 · 16 / 1.6</td></tr>
+          <tr><td>Label</td><td>IBM Plex Mono 400 · 11 / 1.4 · caps</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="shape">Shape and line</h2>
+    <ul>
+      <li>Corners are 4 px. Interactive elements — buttons, inputs, message bubbles — keep the bottom-right
+        corner square, echoing the tail of the speech bubble: <code>4px 4px 0 4px</code>.</li>
+      <li>Lines are 1 px. Ink lines mark structure; grey lines separate content.</li>
+      <li>Elevation is a hard offset shadow (<code>8px 8px 0</code>), never a blur.</li>
+    </ul>
+    <div class="demo corners">
+      <span></span><span class="fill"></span><span class="shadow"></span>
+      <span class="label">4 / 4 / 0 / 4 · hard shadow 8 px</span>
+    </div>
+
+    <h2 id="micrographics">Micrographics</h2>
+    <p>Small scientific marks frame content, never decorate it: every mark means something (a section, a
+      figure, a measure).</p>
+    <div class="micro">
+      <span class="label">§02 · Catalogue</span>
+      <span class="label">FIG. 1 · Listening, with a data layer</span>
+      <span class="label">50.9049° N · 6.4128° E</span>
+      <span class="label">Step 4 · #11ADE7</span>
+    </div>
+
+    <h2 id="components">Components</h2>
+    <p>Building blocks of the website and the apps. These are live examples.</p>
+    <div class="demo">
+      <a class="button primary" href="index.html#install">Start chatting</a>
+      <a class="button secondary" href="guide.html">Read the docs</a>
+      <a class="button accent" href="guide.html#cli">Try it in the browser</a>
+    </div>
+    <div class="demo">
+      <span class="tag solid">Issue 01</span>
+      <span class="tag">Open weights</span>
+      <span class="tag new">New</span>
+      <span class="tag">Online</span>
+    </div>
+    <div class="banner">
+      <span class="mono">Notice · maintenance</span>
+      <span>Some models will be offline on Tuesday, 15 Dec, 08:00–10:00 CET while we update the cluster.</span>
+    </div>
+    <p>Modals use the same black header strip as infoboxes, a 1 px ink border and a hard offset shadow. They
+      close with Esc, the ✕ or a click outside. Code blocks have a header strip and a copy button; charts are
+      smooth ridgelines with a mono <code>FIG.</code> caption. Illustrative charts say so.</p>
+
+    <h2 id="voice">Voice</h2>
+    <p>Blablador talks like a good colleague in the lab: clear, honest about limits, never selling.</p>
+    <div class="voice">
+      <div><strong>Say</strong>
+        <ul>
+          <li>“Speak your mind, not your data.”</li>
+          <li>“Your prompts stay in Jülich and are not used for training.”</li>
+          <li>“For some frontier tasks, not yet.”</li>
+          <li>“Midday fries and smiles.”</li>
+        </ul>
+      </div>
+      <div class="no"><strong>Avoid</strong>
+        <ul>
+          <li>“Revolutionary AI that transforms everything.”</li>
+          <li>Raw model IDs in the interface — use friendly names, show IDs on request.</li>
+          <li>Unexplained jargon — say “how much text it can read” before “context window”.</li>
+          <li>Promises the service cannot keep.</li>
+        </ul>
+      </div>
+    </div>
+
+    <h2 id="tokens">Tokens</h2>
+    <p>One set of tokens drives the web (CSS), the macOS app (SwiftUI), Android (Compose) and the desktop app
+      (egui). This site uses the same values in <code>assets/horizon.css</code>; download
+      <a href="https://blablador-horizon.netlify.app/assets/horizon.css">horizon.css</a> and
+      <a href="https://blablador-horizon.netlify.app/assets/tokens.json">tokens.json</a> from the guidelines site.</p>
+    <pre><code>:root {
+  --step-2: #A1D0D8; --step-4: #11ADE7; --step-8: #7A5AF8;
+  --ink: #121212; --paper: #F4F6F8; --line: #D5DBE0;
+  --accent: var(--step-8);
+  --f-title: 'Space Grotesk'; --f-body: 'Inter'; --f-mono: 'IBM Plex Mono';
+  --r-tail: 4px 4px 0 4px; --shadow-hard: 8px 8px 0 var(--ink);
+}
+@media (prefers-color-scheme: dark) { :root { --bg: #0E1013; --text: #F2F2F0; --btn-bg: #FFFFFF; } }</code></pre>
+
+    <h2 id="applying">Applying it here</h2>
+    <ul>
+      <li>Keep the logo black and white, use the Horizon palette and typefaces for new UI, and write copy in
+        the voice above.</li>
+      <li>The Markdown version for the repository is <a href="https://github.com/surak/blablador-ios/blob/main/docs/style-guide.md">docs/style-guide.md</a>.</li>
+      <li>When the Horizon guidelines and this page disagree, the guidelines site and Figma are the source;
+        update this page and the tokens together.</li>
+    </ul>
+  </main>
+  <footer class="wrap links">
+    <a href="index.html">Home</a>
+    <a href="guide.html">Documentation</a>
+    <a href="privacy.html">Privacy</a>
+    <a href="https://github.com/surak/blablador-ios">Source on GitHub</a>
+  </footer>
+</body>
+</html>

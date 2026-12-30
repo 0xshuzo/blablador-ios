@@ -33,6 +33,8 @@ pub const IDENTITY_ENV: &[&str] = &[
     "BLA_PROJECT",
     // An agent type's limits belong to the agent, not to whatever it runs.
     "BLA_AGENT_PROFILE",
+    // A helper's turn limit belongs to that helper, not to anything it starts.
+    "BLA_MAX_STEPS",
     "BLA_AGENT_TOOLS",
     "BLA_AGENT_DISALLOWED",
     // An audit child's scoped secret-read list: commands and nested bla processes must not inherit it.
@@ -207,6 +209,11 @@ pub fn shell() -> (String, &'static str) {
     }
 }
 
+/// The exit code of a finished process, or 128 + the signal number when a signal ended it.
+pub fn exit_code_of(status: &std::process::ExitStatus) -> Option<i32> {
+    blablador_engine::util::exit_code_of(status)
+}
+
 pub struct Finished {
     /// None when killed: timed out or cancelled.
     pub code: Option<i32>,
@@ -264,7 +271,7 @@ pub fn run(mut command: Command, input: &[u8], timeout: Duration, cancel: &Atomi
     let pid = child.id();
     let code = loop {
         if let Some(status) = child.try_wait()? {
-            break status.code();
+            break exit_code_of(&status);
         }
         timed_out = start.elapsed() > timeout;
         if timed_out || cancel.load(Ordering::Relaxed) {
